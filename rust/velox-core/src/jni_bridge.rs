@@ -1,0 +1,2326 @@
+//! Zero-Copy JNI bridge exposing the Velox Rust Core to Kotlin (`jni` 0.22 + Rust Edition 2024).
+
+use crate::fs_ops;
+use crate::image_decoder;
+use crate::pdf_viewer::PdfDocumentHandle;
+use crate::pool::{UFS_IO_POOL, bump_scroll_generation, current_scroll_generation};
+use crate::search_index::GlobalSearchIndex;
+use crate::soa::{DirectorySnapshot, SortMode};
+use crate::text_viewer::MappedDocument;
+use crate::thumb_cache::ThumbnailCache;
+use crate::watcher::DirectoryWatcher;
+use jni::errors::ThrowRuntimeExAndDefault;
+use jni::objects::{JByteBuffer, JClass, JIntArray, JObjectArray, JString, JValue};
+use jni::refs::Reference as _;
+use jni::sys::{
+    JNI_FALSE, JNI_TRUE, jboolean, jbyteArray, jfloat, jfloatArray, jint, jintArray, jlong,
+    jlongArray, jobject, jobjectArray, jstring,
+};
+use jni::{Env, EnvUnowned, jni_sig, jni_str};
+use once_cell::sync::Lazy;
+use parking_lot::{Mutex, RwLock};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+use velox_doclayout::{DisplayDocument, DocOpenError};
+use velox_sheet::WorkbookHandle;
+
+static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
+
+struct EngineRegistry {
+    dirs: RwLock<HashMap<i64, Arc<Mutex<DirectorySnapshot>>>>,
+    docs: RwLock<HashMap<i64, Arc<MappedDocument>>>,
+    pdfs: RwLock<HashMap<i64, Arc<PdfDocumentHandle>>>,
+    sheets: RwLock<HashMap<i64, Arc<WorkbookHandle>>>,
+    office_docs: RwLock<HashMap<i64, Arc<DisplayDocument>>>,
+    staged_files: RwLock<HashMap<i64, (Arc<velox_doclayout::SafeMappedFile>, String)>>,
+    watches: RwLock<HashMap<i64, Arc<DirectoryWatcher>>>,
+    thumb_cache: RwLock<Option<Arc<ThumbnailCache>>>,
+    search_index: RwLock<Option<Arc<GlobalSearchIndex>>>,
+    cache_dir: RwLock<Option<PathBuf>>,
+}
+
+static REGISTRY: Lazy<EngineRegistry> = Lazy::new(|| EngineRegistry {
+    dirs: RwLock::new(HashMap::new()),
+    docs: RwLock::new(HashMap::new()),
+    pdfs: RwLock::new(HashMap::new()),
+    sheets: RwLock::new(HashMap::new()),
+    office_docs: RwLock::new(HashMap::new()),
+    staged_files: RwLock::new(HashMap::new()),
+    watches: RwLock::new(HashMap::new()),
+    thumb_cache: RwLock::new(None),
+    search_index: RwLock::new(None),
+    cache_dir: RwLock::new(None),
+});
+
+#[inline]
+fn next_handle() -> i64 {
+    NEXT_HANDLE.fetch_add(1, Ordering::Relaxed)
+}
+
+#[inline]
+fn get_string(env: &Env<'_>, s: &JString<'_>) -> Option<String> {
+    s.try_to_string(env).ok()
+}
+
+#[inline]
+fn new_jstring(env: &mut Env<'_>, s: &str) -> jstring {
+    env.new_string(s)
+        .map(|js| js.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[inline]
+fn with_env_safe<'local, T: Default, F>(mut unowned_env: EnvUnowned<'local>, f: F) -> T
+where
+    F: FnOnce(&mut Env<'local>) -> T,
+{
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<T> { Ok(f(env)) })
+        .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+#[inline]
+fn make_string_array(env: &mut Env<'_>, items: &[String]) -> jobjectArray {
+    let Ok(empty) = env.new_string("") else {
+        return std::ptr::null_mut();
+    };
+    let Ok(arr) = JObjectArray::<JString>::new(env, items.len(), &empty) else {
+        return std::ptr::null_mut();
+    };
+    for (i, s) in items.iter().enumerate() {
+        if let Ok(js) = env.new_string(s) {
+            let _ = arr.set_element(env, i, &js);
+        }
+    }
+    arr.into_raw()
+}
+
+#[inline]
+fn make_long_array(env: &mut Env<'_>, vals: &[jlong]) -> jlongArray {
+    let Ok(arr) = env.new_long_array(vals.len()) else {
+        return std::ptr::null_mut();
+    };
+    let _ = arr.set_region(env, 0, vals);
+    arr.into_raw()
+}
+
+#[inline]
+fn make_int_array(env: &mut Env<'_>, vals: &[jint]) -> jintArray {
+    let Ok(arr) = env.new_int_array(vals.len()) else {
+        return std::ptr::null_mut();
+    };
+    let _ = arr.set_region(env, 0, vals);
+    arr.into_raw()
+}
+
+#[inline]
+fn make_float_array(env: &mut Env<'_>, vals: &[jfloat]) -> jfloatArray {
+    let Ok(arr) = env.new_float_array(vals.len()) else {
+        return std::ptr::null_mut();
+    };
+    let _ = arr.set_region(env, 0, vals);
+    arr.into_raw()
+}
+
+/// Allocates a JVM-owned `DirectByteBuffer` via `ByteBuffer.allocateDirect(len)` and copies
+/// `data` into it. Because ART's GC owns the backing native memory, concurrent `closeDirectory` /
+/// `closeWorkbook` or rapid overlapping viewport calls can NEVER cause a Use-After-Free.
+fn alloc_jvm_direct_buffer(env: &mut Env<'_>, data: &[u8]) -> jobject {
+    if data.is_empty() || data.len() > i32::MAX as usize {
+        return std::ptr::null_mut();
+    }
+    let Ok(cls) = env.find_class(jni_str!("java/nio/ByteBuffer")) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(val) = env.call_static_method(
+        &cls,
+        jni_str!("allocateDirect"),
+        jni_sig!("(I)Ljava/nio/ByteBuffer;"),
+        &[JValue::Int(data.len() as jint)],
+    ) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(obj) = val.l() else {
+        return std::ptr::null_mut();
+    };
+    if obj.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Ok(jbuf) = env.cast_local::<JByteBuffer>(obj) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(ptr) = env.get_direct_buffer_address(&jbuf) else {
+        return std::ptr::null_mut();
+    };
+    if ptr.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `ByteBuffer.allocateDirect(data.len())` allocated a valid non-null native buffer
+    // of `data.len()` bytes, non-overlapping with `data`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+    }
+    jbuf.into_raw()
+}
+
+// ============================================================================
+// Engine Lifecycle & Diagnostics
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_initEngine<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    cache_dir: JString<'local>,
+    index_dir: JString<'local>,
+) -> jboolean {
+    with_env_safe(unowned_env, |env| {
+        #[cfg(target_os = "android")]
+        {
+            android_logger::init_once(
+                android_logger::Config::default()
+                    .with_max_level(log::LevelFilter::Info)
+                    .with_tag("VeloxCore"),
+            );
+        }
+
+        // Touch UFS worker pool eagerly so threads are warm before first directory open
+        let _ = UFS_IO_POOL.worker_count();
+
+        if let Some(cdir) = get_string(env, &cache_dir) {
+            *REGISTRY.cache_dir.write() = Some(PathBuf::from(&cdir));
+            if let Ok(tc) = ThumbnailCache::open(Path::new(&cdir)) {
+                *REGISTRY.thumb_cache.write() = Some(Arc::new(tc));
+            }
+        }
+
+        if let Some(idir) = get_string(env, &index_dir) {
+            if let Ok(idx) = GlobalSearchIndex::open(Path::new(&idir)) {
+                *REGISTRY.search_index.write() = Some(Arc::new(idx));
+            }
+        }
+
+        JNI_TRUE
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getEngineStats<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> jstring {
+    with_env_safe(unowned_env, |env| {
+        let (cache_entries, cache_bytes) = REGISTRY
+            .thumb_cache
+            .read()
+            .as_ref()
+            .map(|c| {
+                let s = c.stats();
+                (s.entries, s.db_bytes)
+            })
+            .unwrap_or((0, 0));
+
+        let (index_docs, is_indexing) = REGISTRY
+            .search_index
+            .read()
+            .as_ref()
+            .map(|idx| (idx.doc_count(), idx.is_indexing()))
+            .unwrap_or((0, false));
+
+        let ufs_threads = UFS_IO_POOL.worker_count();
+        let root_fast_path = fs_ops::is_data_media_accessible();
+
+        #[cfg(unix)]
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        #[cfg(not(unix))]
+        let page_size = 4096i64;
+
+        let arch = std::env::consts::ARCH;
+        let payload = format!(
+            "{cache_entries}|{cache_bytes}|{index_docs}|{}|{ufs_threads}|{}|{arch}|{page_size}",
+            if is_indexing { 1 } else { 0 },
+            if root_fast_path { 1 } else { 0 }
+        );
+        new_jstring(env, &payload)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_clearThumbnailCache<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> jboolean {
+    let ok = REGISTRY
+        .thumb_cache
+        .read()
+        .as_ref()
+        .map(|c| c.clear().is_ok())
+        .unwrap_or(false);
+    if ok { JNI_TRUE } else { JNI_FALSE }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_bumpScrollGeneration<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> jlong {
+    bump_scroll_generation() as jlong
+}
+
+// ============================================================================
+// SoA Directory Engine & Zero-Copy DirectByteBuffer Window
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_openDirectory<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    path: JString<'local>,
+    sort_mode: jint,
+    descending: jboolean,
+    folders_first: jboolean,
+    show_hidden: jboolean,
+) -> jlong {
+    with_env_safe(unowned_env, |env| {
+        let Some(path_str) = get_string(env, &path) else {
+            return 0;
+        };
+        let Ok(mut snap) = DirectorySnapshot::scan(&path_str, show_hidden) else {
+            return 0;
+        };
+        snap.apply_sort_and_filter(
+            SortMode::from_i32(sort_mode),
+            descending,
+            folders_first,
+            "",
+        );
+        // Eagerly stat only the first visible screen (~36 entries) in parallel
+        snap.stat_visible_window(0, 36, 12);
+
+        let id = next_handle();
+        REGISTRY.dirs.write().insert(id, Arc::new(Mutex::new(snap)));
+        id
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_closeDirectory<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    session_id: jlong,
+) {
+    REGISTRY.dirs.write().remove(&session_id);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getDirectoryStats<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    session_id: jlong,
+) -> jlongArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(entry) = REGISTRY.dirs.read().get(&session_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let snap = entry.lock();
+        let vals: [jlong; 4] = [
+            snap.total_count() as jlong,
+            snap.visible_count() as jlong,
+            snap.scan_micros as jlong,
+            snap.sort_micros as jlong,
+        ];
+        make_long_array(env, &vals)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_sortAndFilterDirectory<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    session_id: jlong,
+    sort_mode: jint,
+    descending: jboolean,
+    folders_first: jboolean,
+    filter: JString<'local>,
+) -> jint {
+    with_env_safe(unowned_env, |env| {
+        let filter_str = get_string(env, &filter).unwrap_or_default();
+        let Some(entry) = REGISTRY.dirs.read().get(&session_id).cloned() else {
+            return 0;
+        };
+        let mut snap = entry.lock();
+        snap.apply_sort_and_filter(
+            SortMode::from_i32(sort_mode),
+            descending,
+            folders_first,
+            &filter_str,
+        );
+        snap.visible_count() as jint
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_statVisibleWindow<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    session_id: jlong,
+    start: jint,
+    count: jint,
+    margin: jint,
+) -> jint {
+    let Some(entry) = REGISTRY.dirs.read().get(&session_id).cloned() else {
+        return 0;
+    };
+    let mut snap = entry.lock();
+    snap.stat_visible_window(
+        start.max(0) as usize,
+        count.max(0) as usize,
+        margin.max(0) as usize,
+    ) as jint
+}
+
+/// Memory-safe JVM-owned `DirectByteBuffer` window: copies the packed viewport (~5–40 KB) into
+/// a JVM-managed direct buffer while holding the lock, eliminating any Use-After-Free risk.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getVisibleWindowBuffer<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    session_id: jlong,
+    start: jint,
+    count: jint,
+) -> jobject {
+    with_env_safe(unowned_env, |env| {
+        let Some(entry) = REGISTRY.dirs.read().get(&session_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let mut snap = entry.lock();
+        let slice = snap.pack_visible_window_slice(start.max(0) as usize, count.max(0) as usize);
+        alloc_jvm_direct_buffer(env, slice)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getEntryFullPath<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    session_id: jlong,
+    entry_id: jint,
+) -> jstring {
+    with_env_safe(unowned_env, |env| {
+        let Some(entry) = REGISTRY.dirs.read().get(&session_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let snap = entry.lock();
+        match snap.full_path_for_entry(entry_id.max(0) as usize) {
+            Some(p) => new_jstring(env, &p),
+            None => std::ptr::null_mut(),
+        }
+    })
+}
+
+// ============================================================================
+// Real-time `rustix::fs::inotify` Watcher
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_watchDirectory<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    path: JString<'local>,
+) -> jlong {
+    with_env_safe(unowned_env, |env| {
+        let Some(p) = get_string(env, &path) else {
+            return 0;
+        };
+        let watcher = Arc::new(DirectoryWatcher::start(&p));
+        let id = next_handle();
+        REGISTRY.watches.write().insert(id, watcher);
+        id
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getWatchEpoch<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    watch_id: jlong,
+) -> jlong {
+    REGISTRY
+        .watches
+        .read()
+        .get(&watch_id)
+        .map(|w| w.change_epoch() as jlong)
+        .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_stopWatch<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    watch_id: jlong,
+) {
+    if let Some(w) = REGISTRY.watches.write().remove(&watch_id) {
+        w.stop();
+    }
+}
+
+// ============================================================================
+// POSIX Filesystem Operations
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getStorageSpace<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    path: JString<'local>,
+) -> jlongArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(p) = get_string(env, &path) else {
+            return std::ptr::null_mut();
+        };
+        let Ok(sp) = fs_ops::storage_space(&p) else {
+            return std::ptr::null_mut();
+        };
+        let vals: [jlong; 3] = [
+            sp.total_bytes as jlong,
+            sp.available_bytes as jlong,
+            sp.free_bytes as jlong,
+        ];
+        make_long_array(env, &vals)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_createDirectory<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    path: JString<'local>,
+) -> jboolean {
+    with_env_safe(unowned_env, |env| {
+        let Some(p) = get_string(env, &path) else {
+            return JNI_FALSE;
+        };
+        if fs_ops::create_dir(&p).is_ok() {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_renameEntry<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    from: JString<'local>,
+    to: JString<'local>,
+) -> jboolean {
+    with_env_safe(unowned_env, |env| {
+        let (Some(f), Some(t)) = (get_string(env, &from), get_string(env, &to)) else {
+            return JNI_FALSE;
+        };
+        if fs_ops::rename_entry(&f, &t).is_ok() {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_deleteEntry<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    path: JString<'local>,
+) -> jboolean {
+    with_env_safe(unowned_env, |env| {
+        let Some(p) = get_string(env, &path) else {
+            return JNI_FALSE;
+        };
+        if fs_ops::delete_entry(&p).is_ok() {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_copyEntry<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    src: JString<'local>,
+    dst: JString<'local>,
+) -> jboolean {
+    with_env_safe(unowned_env, |env| {
+        let (Some(s), Some(d)) = (get_string(env, &src), get_string(env, &dst)) else {
+            return JNI_FALSE;
+        };
+        if fs_ops::copy_entry(&s, &d).is_ok() {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_moveEntry<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    src: JString<'local>,
+    dst: JString<'local>,
+) -> jboolean {
+    with_env_safe(unowned_env, |env| {
+        let (Some(s), Some(d)) = (get_string(env, &src), get_string(env, &dst)) else {
+            return JNI_FALSE;
+        };
+        if fs_ops::move_entry(&s, &d).is_ok() {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_inspectFile<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    path: JString<'local>,
+) -> jstring {
+    with_env_safe(unowned_env, |env| {
+        let Some(p) = get_string(env, &path) else {
+            return std::ptr::null_mut();
+        };
+        let Ok(d) = fs_ops::inspect_file(&p) else {
+            return std::ptr::null_mut();
+        };
+        let payload = format!(
+            "{}|{}|{}|{}|{}|{:o}|{}|{}",
+            d.size,
+            d.mtime,
+            d.inode,
+            if d.is_dir { 1 } else { 0 },
+            if d.is_symlink { 1 } else { 0 },
+            d.mode & 0o7777,
+            if d.is_binary { 1 } else { 0 },
+            d.quick_hash_hex
+        );
+        new_jstring(env, &payload)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_isDataMediaAccessible<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> jboolean {
+    if fs_ops::is_data_media_accessible() {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+// ============================================================================
+// Massive `mmap` + NEON Text & Hex Viewer
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_openTextDocument<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    path: JString<'local>,
+) -> jlong {
+    with_env_safe(unowned_env, |env| {
+        let Some(p) = get_string(env, &path) else {
+            return 0;
+        };
+        let Ok(doc) = MappedDocument::open(&p) else {
+            return 0;
+        };
+        let id = next_handle();
+        REGISTRY.docs.write().insert(id, Arc::new(doc));
+        id
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_openTextDocumentFd<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    fd: jint,
+) -> jlong {
+    let cache_dir = REGISTRY.cache_dir.read().clone();
+    let Ok(doc) = MappedDocument::open_fd(fd, cache_dir.as_deref()) else {
+        return 0;
+    };
+    let id = next_handle();
+    REGISTRY.docs.write().insert(id, Arc::new(doc));
+    id
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_closeTextDocument<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_id: jlong,
+) {
+    REGISTRY.docs.write().remove(&doc_id);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getTextDocumentInfo<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_id: jlong,
+) -> jlongArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(doc) = REGISTRY.docs.read().get(&doc_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let vals: [jlong; 7] = [
+            doc.file_size as jlong,
+            doc.line_count() as jlong,
+            if doc.is_binary { 1 } else { 0 },
+            if doc.is_index_complete() { 1 } else { 0 },
+            doc.open_micros as jlong,
+            doc.index_micros() as jlong,
+            doc.indexed_bytes() as jlong,
+        ];
+        make_long_array(env, &vals)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_readTextLines<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_id: jlong,
+    start_line: jlong,
+    count: jint,
+    max_line_bytes: jint,
+) -> jobjectArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(doc) = REGISTRY.docs.read().get(&doc_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let lines = doc.read_lines(
+            start_line.max(0) as u64,
+            count.max(0) as usize,
+            max_line_bytes.max(64) as usize,
+        );
+        make_string_array(env, &lines)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_readHexSlice<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_id: jlong,
+    offset: jlong,
+    length: jint,
+) -> jbyteArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(doc) = REGISTRY.docs.read().get(&doc_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let bytes = doc.read_raw_slice(offset.max(0) as u64, length.max(0) as usize);
+        env.byte_array_from_slice(&bytes)
+            .map(|a| a.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_startTextSearch<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_id: jlong,
+    query: JString<'local>,
+    case_sensitive: jboolean,
+    whole_word: jboolean,
+    is_regex: jboolean,
+    ignore_accents: jboolean,
+) -> jlong {
+    with_env_safe(unowned_env, |env| {
+        let Some(q) = get_string(env, &query) else {
+            return 0;
+        };
+        let Some(doc) = REGISTRY.docs.read().get(&doc_id).cloned() else {
+            return 0;
+        };
+        doc.start_search_async(
+            q,
+            case_sensitive,
+            whole_word,
+            is_regex,
+            ignore_accents,
+        ) as jlong
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_cancelTextSearch<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_id: jlong,
+) {
+    if let Some(doc) = REGISTRY.docs.read().get(&doc_id).cloned() {
+        doc.cancel_search();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getTextSearchStatus<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_id: jlong,
+    search_gen: jlong,
+) -> jlongArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(doc) = REGISTRY.docs.read().get(&doc_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let (count, complete) = doc.get_search_status(search_gen.max(0) as u64);
+        let vals: [jlong; 2] = [count as jlong, if complete { 1 } else { 0 }];
+        make_long_array(env, &vals)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getTextSearchHit<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_id: jlong,
+    search_gen: jlong,
+    hit_index: jint,
+) -> jlongArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(doc) = REGISTRY.docs.read().get(&doc_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let Some(hit) = doc.get_search_hit(search_gen.max(0) as u64, hit_index.max(0) as usize)
+        else {
+            return std::ptr::null_mut();
+        };
+        let vals: [jlong; 5] = [
+            hit.byte_offset as jlong,
+            hit.match_byte_len as jlong,
+            hit.line_number as jlong,
+            hit.col_char_start as jlong,
+            hit.col_char_end as jlong,
+        ];
+        make_long_array(env, &vals)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getTextLineHighlights<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_id: jlong,
+    search_gen: jlong,
+    start_line: jlong,
+    line_count: jint,
+    active_hit_index: jint,
+) -> jlongArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(doc) = REGISTRY.docs.read().get(&doc_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let flat = doc.get_line_highlights(
+            search_gen.max(0) as u64,
+            start_line.max(0) as u64,
+            line_count.max(0) as u64,
+            active_hit_index as i64,
+        );
+        make_long_array(env, &flat)
+    })
+}
+
+// ============================================================================
+// Image Decoder (`zune-jpeg`, `png`, `AImageDecoder` + `AHardwareBuffer`, `redb`+`lz4_flex`)
+// ============================================================================
+
+/// Returns `[w: u32, h: u32, origW: u32, origH: u32, decodeMicros: u32, flags: u32]` (24 bytes LE)
+/// followed directly by RGBA8888 pixels. `flags & 1` = cache hit.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_decodeImageRgba<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    path: JString<'local>,
+    max_dim: jint,
+    use_cache: jboolean,
+    expected_scroll_gen: jlong,
+) -> jbyteArray {
+    with_env_safe(unowned_env, |env| {
+        if expected_scroll_gen > 0 && (expected_scroll_gen as u64) < current_scroll_generation() {
+            return std::ptr::null_mut();
+        }
+        let Some(p) = get_string(env, &path) else {
+            return std::ptr::null_mut();
+        };
+        let cache = REGISTRY.thumb_cache.read().clone();
+        let Ok(img) = image_decoder::decode_image_or_thumb(
+            &p,
+            max_dim.max(0) as u32,
+            use_cache,
+            cache.as_deref(),
+        ) else {
+            return std::ptr::null_mut();
+        };
+
+        let mut out = Vec::with_capacity(24 + img.rgba.len());
+        out.extend_from_slice(&img.width.to_le_bytes());
+        out.extend_from_slice(&img.height.to_le_bytes());
+        out.extend_from_slice(&img.orig_width.to_le_bytes());
+        out.extend_from_slice(&img.orig_height.to_le_bytes());
+        out.extend_from_slice(&(img.decode_micros.min(u32::MAX as u64) as u32).to_le_bytes());
+        let flags: u32 = if img.from_cache { 1 } else { 0 };
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&img.rgba);
+
+        env.byte_array_from_slice(&out)
+            .map(|a| a.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_decodeImageFdRgba<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    fd: jint,
+    max_dim: jint,
+) -> jbyteArray {
+    with_env_safe(unowned_env, |env| {
+        let Ok(img) = image_decoder::decode_image_fd_rgba(fd, max_dim.max(0) as u32) else {
+            return std::ptr::null_mut();
+        };
+        let mut out = Vec::with_capacity(24 + img.rgba.len());
+        out.extend_from_slice(&img.width.to_le_bytes());
+        out.extend_from_slice(&img.height.to_le_bytes());
+        out.extend_from_slice(&img.orig_width.to_le_bytes());
+        out.extend_from_slice(&img.orig_height.to_le_bytes());
+        out.extend_from_slice(&(img.decode_micros.min(u32::MAX as u64) as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&img.rgba);
+
+        env.byte_array_from_slice(&out)
+            .map(|a| a.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    })
+}
+
+/// Zero-copy GPU HardwareBuffer decode path (`AImageDecoder` + `AHardwareBuffer_toHardwareBuffer`).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_decodeImageHardwareBuffer<
+    'local,
+>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    path: JString<'local>,
+    max_dim: jint,
+    out_meta: JIntArray<'local>,
+) -> jobject {
+    #[cfg(target_os = "android")]
+    {
+        return with_env_safe(unowned_env, |env| {
+            let Some(p) = get_string(env, &path) else {
+                return std::ptr::null_mut();
+            };
+            let raw_env = env.get_raw();
+            let res = unsafe {
+                image_decoder::android_ndk_decode::decode_to_hardware_buffer(
+                    raw_env,
+                    &p,
+                    max_dim.max(0) as u32,
+                )
+            };
+            if let Some((java_hb, w, h, ow, oh)) = res {
+                let meta = [w as jint, h as jint, ow as jint, oh as jint];
+                let _ = env.set_int_array_region(&out_meta, 0, &meta);
+                return java_hb;
+            }
+            std::ptr::null_mut()
+        });
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (unowned_env, path, max_dim, out_meta);
+        std::ptr::null_mut()
+    }
+}
+
+/// Zero-copy GPU HardwareBuffer decode directly from a `content://` raw File Descriptor!
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_decodeImageFdHardwareBuffer<
+    'local,
+>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    fd: jint,
+    max_dim: jint,
+    out_meta: JIntArray<'local>,
+) -> jobject {
+    #[cfg(target_os = "android")]
+    {
+        return with_env_safe(unowned_env, |env| {
+            let raw_env = env.get_raw();
+            let res = unsafe {
+                image_decoder::android_ndk_decode::decode_fd_to_hardware_buffer(
+                    raw_env,
+                    fd,
+                    max_dim.max(0) as u32,
+                )
+            };
+            if let Some((java_hb, w, h, ow, oh)) = res {
+                let meta = [w as jint, h as jint, ow as jint, oh as jint];
+                let _ = env.set_int_array_region(&out_meta, 0, &meta);
+                return java_hb;
+            }
+            std::ptr::null_mut()
+        });
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (unowned_env, fd, max_dim, out_meta);
+        std::ptr::null_mut()
+    }
+}
+
+// ============================================================================
+// Pure-Rust `hayro` PDF Vector Viewport Renderer + Text Search (Zero-Copy mmap + FD)
+// ============================================================================
+
+const PDF_ERR_PASSWORD_REQUIRED: jlong = -2;
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_openPdfDocument<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    path: JString<'local>,
+    password: JString<'local>,
+) -> jlong {
+    with_env_safe(unowned_env, |env| {
+        let Some(p) = get_string(env, &path) else {
+            return 0;
+        };
+        let pw = get_string(env, &password).unwrap_or_default();
+        match PdfDocumentHandle::open_with_password(&p, &pw) {
+            Ok(pdf) => {
+                let id = next_handle();
+                REGISTRY.pdfs.write().insert(id, Arc::new(pdf));
+                id
+            }
+            Err(crate::pdf_viewer::PdfOpenError::PasswordRequired) => PDF_ERR_PASSWORD_REQUIRED,
+            Err(_) => 0,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_openPdfDocumentFd<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    fd: jint,
+    password: JString<'local>,
+) -> jlong {
+    with_env_safe(unowned_env, |env| {
+        let pw = get_string(env, &password).unwrap_or_default();
+        let cache_dir = REGISTRY.cache_dir.read().clone();
+        match PdfDocumentHandle::open_fd_with_password(fd, &pw, cache_dir.as_deref()) {
+            Ok(pdf) => {
+                let id = next_handle();
+                REGISTRY.pdfs.write().insert(id, Arc::new(pdf));
+                id
+            }
+            Err(crate::pdf_viewer::PdfOpenError::PasswordRequired) => PDF_ERR_PASSWORD_REQUIRED,
+            Err(_) => 0,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_closePdfDocument<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    pdf_id: jlong,
+) {
+    REGISTRY.pdfs.write().remove(&pdf_id);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getPdfPageCount<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    pdf_id: jlong,
+) -> jint {
+    REGISTRY
+        .pdfs
+        .read()
+        .get(&pdf_id)
+        .map(|p| p.page_count() as jint)
+        .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getPdfGeometry<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    pdf_id: jlong,
+) -> jfloatArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(pdf) = REGISTRY.pdfs.read().get(&pdf_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let flat = pdf.flat_geometry();
+        make_float_array(env, &flat)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getPdfPageSize<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    pdf_id: jlong,
+    page_index: jint,
+) -> jfloatArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(pdf) = REGISTRY.pdfs.read().get(&pdf_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let Some((w, h)) = pdf.page_size_points(page_index.max(0) as usize) else {
+            return std::ptr::null_mut();
+        };
+        make_float_array(env, &[w, h])
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_renderPdfFullPage<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    pdf_id: jlong,
+    page_index: jint,
+    target_width: jint,
+) -> jbyteArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(pdf) = REGISTRY.pdfs.read().get(&pdf_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let Ok(bmp) = pdf.render_full_page(page_index.max(0) as usize, target_width.max(64) as u32)
+        else {
+            return std::ptr::null_mut();
+        };
+        pack_pdf_bitmap(env, &bmp)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_renderPdfRegion<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    pdf_id: jlong,
+    page_index: jint,
+    scale: jfloat,
+    viewport_x: jfloat,
+    viewport_y: jfloat,
+    viewport_w: jint,
+    viewport_h: jint,
+) -> jbyteArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(pdf) = REGISTRY.pdfs.read().get(&pdf_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let Ok(bmp) = pdf.render_region(
+            page_index.max(0) as usize,
+            scale,
+            viewport_x,
+            viewport_y,
+            viewport_w.max(16) as u32,
+            viewport_h.max(16) as u32,
+        ) else {
+            return std::ptr::null_mut();
+        };
+        pack_pdf_bitmap(env, &bmp)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_startPdfSearch<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    pdf_id: jlong,
+    query: JString<'local>,
+    priority_page: jint,
+    case_sensitive: jboolean,
+    whole_word: jboolean,
+    ignore_accents: jboolean,
+) -> jlong {
+    with_env_safe(unowned_env, |env| {
+        let Some(q) = get_string(env, &query) else {
+            return 0;
+        };
+        let Some(pdf) = REGISTRY.pdfs.read().get(&pdf_id).cloned() else {
+            return 0;
+        };
+        pdf.start_search_async(
+            q,
+            priority_page.max(0) as usize,
+            case_sensitive,
+            whole_word,
+            ignore_accents,
+        ) as jlong
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_cancelPdfSearch<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    pdf_id: jlong,
+) {
+    if let Some(pdf) = REGISTRY.pdfs.read().get(&pdf_id).cloned() {
+        pdf.cancel_search();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getPdfSearchStatus<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    pdf_id: jlong,
+    search_gen: jlong,
+) -> jlongArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(pdf) = REGISTRY.pdfs.read().get(&pdf_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let (hits, idx_pages, total_pages, complete) =
+            pdf.get_search_status(search_gen.max(0) as u64);
+        let vals: [jlong; 4] = [
+            hits as jlong,
+            idx_pages as jlong,
+            total_pages as jlong,
+            if complete { 1 } else { 0 },
+        ];
+        make_long_array(env, &vals)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getPdfPageHighlights<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    pdf_id: jlong,
+    search_gen: jlong,
+    page_index: jint,
+    active_hit_index: jint,
+) -> jfloatArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(pdf) = REGISTRY.pdfs.read().get(&pdf_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let flat = pdf.get_page_highlights(
+            search_gen.max(0) as u64,
+            page_index.max(0) as u32,
+            active_hit_index,
+        );
+        make_float_array(env, &flat)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getPdfSearchHitFocus<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    pdf_id: jlong,
+    search_gen: jlong,
+    hit_index: jint,
+) -> jfloatArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(pdf) = REGISTRY.pdfs.read().get(&pdf_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let Some(focus) =
+            pdf.get_search_hit_focus(search_gen.max(0) as u64, hit_index.max(0) as usize)
+        else {
+            return std::ptr::null_mut();
+        };
+        make_float_array(env, &focus)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getPdfSearchHitSnippets<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    pdf_id: jlong,
+    search_gen: jlong,
+    start_index: jint,
+    count: jint,
+) -> jobjectArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(pdf) = REGISTRY.pdfs.read().get(&pdf_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let items = pdf.get_search_hit_snippets(
+            search_gen.max(0) as u64,
+            start_index.max(0) as usize,
+            count.clamp(0, 500) as usize,
+        );
+        make_string_array(env, &items)
+    })
+}
+
+fn pack_pdf_bitmap(env: &mut Env<'_>, bmp: &crate::pdf_viewer::RenderedPdfBitmap) -> jbyteArray {
+    let mut out = Vec::with_capacity(16 + bmp.rgba.len());
+    out.extend_from_slice(&bmp.width.to_le_bytes());
+    out.extend_from_slice(&bmp.height.to_le_bytes());
+    out.extend_from_slice(&(bmp.render_micros.min(u32::MAX as u64) as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&bmp.rgba);
+
+    env.byte_array_from_slice(&out)
+        .map(|a| a.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+// ============================================================================
+// Pure-Rust `tantivy` Global Search Index
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_rebuildGlobalIndex<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    root_path: JString<'local>,
+    max_entries: jint,
+) -> jlong {
+    with_env_safe(unowned_env, |env| {
+        let Some(root) = get_string(env, &root_path) else {
+            return 0;
+        };
+        let Some(idx) = REGISTRY.search_index.read().clone() else {
+            return 0;
+        };
+        idx.rebuild_from_root(&root, max_entries.clamp(1000, 500_000) as usize)
+            .unwrap_or(0) as jlong
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_searchGlobalIndex<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    query: JString<'local>,
+    limit: jint,
+) -> jobjectArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(q) = get_string(env, &query) else {
+            return std::ptr::null_mut();
+        };
+        let Some(idx) = REGISTRY.search_index.read().clone() else {
+            return std::ptr::null_mut();
+        };
+        let hits = idx.search(&q, limit.clamp(1, 500) as usize);
+        let encoded: Vec<String> = hits
+            .iter()
+            .map(|h| {
+                format!(
+                    "{}|{}|{}|{}|{}|{}",
+                    if h.is_dir { 1 } else { 0 },
+                    h.category,
+                    h.size,
+                    h.mtime,
+                    h.name.replace('|', "_"),
+                    h.path
+                )
+            })
+            .collect();
+        make_string_array(env, &encoded)
+    })
+}
+
+// ============================================================================
+// Fase 1: Binary Sniffer & OOXML Encrypted Type Probe (`DocumentRouterActivity`)
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_sniffFilePath<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    path: JString<'local>,
+) -> jint {
+    with_env_safe(unowned_env, |env| {
+        let Some(p) = get_string(env, &path) else {
+            return 0;
+        };
+        velox_doclayout::sniff_path(&p) as jint
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_sniffFileFd<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    fd: jint,
+    name_hint: JString<'local>,
+) -> jint {
+    with_env_safe(unowned_env, |env| {
+        let hint = get_string(env, &name_hint).unwrap_or_default();
+        let cdir = REGISTRY.cache_dir.read().clone();
+        velox_doclayout::sniff_fd(fd, &hint, cdir.as_deref()) as jint
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_sniffEncryptedOoxmlPath<
+    'local,
+>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    path: JString<'local>,
+    password: JString<'local>,
+) -> jint {
+    with_env_safe(unowned_env, |env| {
+        let Some(p) = get_string(env, &path) else {
+            return -1;
+        };
+        let pw = get_string(env, &password).unwrap_or_default();
+        let cdir = REGISTRY.cache_dir.read().clone();
+        let Ok(mapped) = velox_doclayout::SafeMappedFile::from_path(&p) else {
+            return -1;
+        };
+        match velox_doclayout::decrypt_ooxml_to_mapped(mapped.as_bytes(), &pw, cdir.as_deref()) {
+            Ok(dec) => velox_doclayout::sniff_bytes(dec.as_bytes(), &p) as jint,
+            Err(velox_doclayout::DecryptError::WrongPassword) => -2,
+            Err(_) => -1,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_sniffEncryptedOoxmlFd<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    fd: jint,
+    password: JString<'local>,
+) -> jint {
+    with_env_safe(unowned_env, |env| {
+        let pw = get_string(env, &password).unwrap_or_default();
+        let cdir = REGISTRY.cache_dir.read().clone();
+        let Ok(mapped) = velox_doclayout::SafeMappedFile::from_fd(fd, cdir.as_deref()) else {
+            return -1;
+        };
+        match velox_doclayout::decrypt_ooxml_to_mapped(mapped.as_bytes(), &pw, cdir.as_deref()) {
+            Ok(dec) => velox_doclayout::sniff_bytes(dec.as_bytes(), "") as jint,
+            Err(velox_doclayout::DecryptError::WrongPassword) => -2,
+            Err(_) => -1,
+        }
+    })
+}
+
+// ============================================================================
+// Secure In-Memory Staged Handoff Registry (Zero Plaintext Password in Intent,
+// Zero Double-Decryption, Safe for One-Shot Non-Reopenable `content://` Pipes)
+// ============================================================================
+
+/// Maps a POSIX file path once, sniffs its binary kind, and registers an opaque handoff token.
+/// Returns `[sniffedKind, token]`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_stageFilePath<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    path: JString<'local>,
+) -> jlongArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(p) = get_string(env, &path) else {
+            return std::ptr::null_mut();
+        };
+        let Ok(mapped) = velox_doclayout::SafeMappedFile::from_path(&p) else {
+            return std::ptr::null_mut();
+        };
+        let kind = velox_doclayout::sniff_bytes(mapped.as_bytes(), &p) as jlong;
+        let token = next_handle();
+        REGISTRY.staged_files.write().insert(token, (Arc::new(mapped), p));
+        make_long_array(env, &[kind, token])
+    })
+}
+
+/// Maps or streams a raw `content://` FD once (safe for one-shot pipes!), sniffs its binary kind,
+/// and registers an opaque handoff token. Returns `[sniffedKind, token]`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_stageFileFd<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    fd: jint,
+    name_hint: JString<'local>,
+) -> jlongArray {
+    with_env_safe(unowned_env, |env| {
+        let hint = get_string(env, &name_hint).unwrap_or_default();
+        let cdir = REGISTRY.cache_dir.read().clone();
+        let Ok(mapped) = velox_doclayout::SafeMappedFile::from_fd(fd, cdir.as_deref()) else {
+            return std::ptr::null_mut();
+        };
+        let kind = velox_doclayout::sniff_bytes(mapped.as_bytes(), &hint) as jlong;
+        let token = next_handle();
+        REGISTRY
+            .staged_files
+            .write()
+            .insert(token, (Arc::new(mapped), hint));
+        make_long_array(env, &[kind, token])
+    })
+}
+
+/// Decrypts an encrypted OOXML staged token ONCE in Rust, replacing the staged backing with the
+/// decrypted `SafeMappedFile` on success. Never exposes the password via Android `Intent` extras!
+/// Returns `[decryptedKind, token]` on success, `[-2, token]` on wrong password (keeping token alive
+/// for retry), or `[-1, token]` on fatal error.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_stageDecryptToken<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    token: jlong,
+    password: JString<'local>,
+) -> jlongArray {
+    with_env_safe(unowned_env, |env| {
+        let pw = get_string(env, &password).unwrap_or_default();
+        let Some((mapped, hint)) = REGISTRY.staged_files.read().get(&token).cloned() else {
+            return make_long_array(env, &[-1, token]);
+        };
+        let cdir = REGISTRY.cache_dir.read().clone();
+        match velox_doclayout::decrypt_ooxml_to_mapped(mapped.as_bytes(), &pw, cdir.as_deref()) {
+            Ok(dec) => {
+                let kind = velox_doclayout::sniff_bytes(dec.as_bytes(), &hint) as jlong;
+                REGISTRY
+                    .staged_files
+                    .write()
+                    .insert(token, (Arc::new(dec), hint));
+                make_long_array(env, &[kind, token])
+            }
+            Err(velox_doclayout::DecryptError::WrongPassword) => make_long_array(env, &[-2, token]),
+            Err(_) => make_long_array(env, &[-1, token]),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_releaseStagedToken<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    token: jlong,
+) {
+    if token > 0 {
+        REGISTRY.staged_files.write().remove(&token);
+    }
+}
+
+/// Returns a seekable POSIX path backing `token` (for `BitmapRegionDecoder` HD zoom or Android
+/// `PdfRenderer` fallback when opened via `DocumentRouterActivity` from a `content://` pipe).
+/// Materializes into a private temp file on demand ONLY if the staged entry has no path yet,
+/// replacing the staged backing so the temp file is deleted deterministically on `releaseStagedToken`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getStagedBackingPath<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    token: jlong,
+) -> jstring {
+    with_env_safe(unowned_env, |env| {
+        let Some((mapped, hint)) = REGISTRY.staged_files.read().get(&token).cloned() else {
+            return std::ptr::null_mut();
+        };
+        if let Some(p) = mapped.backing_path() {
+            return new_jstring(env, &p.to_string_lossy());
+        }
+        let cdir = REGISTRY.cache_dir.read().clone();
+        let Ok(materialized) =
+            velox_doclayout::SafeMappedFile::from_bytes_via_temp(mapped.as_bytes(), cdir.as_deref())
+        else {
+            return std::ptr::null_mut();
+        };
+        let path_str = materialized
+            .backing_path()
+            .map(|p| p.to_string_lossy().into_owned());
+        REGISTRY
+            .staged_files
+            .write()
+            .insert(token, (Arc::new(materialized), hint));
+        match path_str {
+            Some(s) => new_jstring(env, &s),
+            None => std::ptr::null_mut(),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_openWorkbookStaged<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    token: jlong,
+    force_csv: jboolean,
+) -> jlong {
+    let Some((mapped, hint)) = REGISTRY.staged_files.read().get(&token).cloned() else {
+        return -1;
+    };
+    match WorkbookHandle::open_shared_bytes(mapped, &hint, force_csv) {
+        Ok(wb) => {
+            let id = next_handle();
+            REGISTRY.sheets.write().insert(id, Arc::new(wb));
+            id
+        }
+        Err(_) => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_openDocxStaged<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    token: jlong,
+    mobile_width_pt: jfloat,
+) -> jlong {
+    let Some((mapped, _hint)) = REGISTRY.staged_files.read().get(&token).cloned() else {
+        return -1;
+    };
+    let cdir = REGISTRY.cache_dir.read().clone();
+    register_office_doc(velox_doclayout::open_docx_bytes(
+        mapped.as_bytes(),
+        None,
+        mobile_width_pt,
+        cdir.as_deref(),
+    ))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_openPptxStaged<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    token: jlong,
+) -> jlong {
+    let Some((mapped, _hint)) = REGISTRY.staged_files.read().get(&token).cloned() else {
+        return -1;
+    };
+    let cdir = REGISTRY.cache_dir.read().clone();
+    register_office_doc(velox_doclayout::open_pptx_bytes(
+        mapped.as_bytes(),
+        None,
+        cdir.as_deref(),
+    ))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_openPdfStaged<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    token: jlong,
+    password: JString<'local>,
+) -> jlong {
+    with_env_safe(unowned_env, |env| {
+        let Some((mapped, hint)) = REGISTRY.staged_files.read().get(&token).cloned() else {
+            return 0;
+        };
+        let pw = get_string(env, &password).unwrap_or_default();
+        let shared: Arc<dyn AsRef<[u8]> + Send + Sync> = mapped;
+        match PdfDocumentHandle::open_shared_bytes(shared, hint, &pw) {
+            Ok(pdf) => {
+                let id = next_handle();
+                REGISTRY.pdfs.write().insert(id, Arc::new(pdf));
+                id
+            }
+            Err(crate::pdf_viewer::PdfOpenError::PasswordRequired) => PDF_ERR_PASSWORD_REQUIRED,
+            Err(_) => 0,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_openTextStaged<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    token: jlong,
+) -> jlong {
+    let Some((mapped, hint)) = REGISTRY.staged_files.read().get(&token).cloned() else {
+        return 0;
+    };
+    let shared: Arc<dyn AsRef<[u8]> + Send + Sync> = mapped;
+    let Ok(doc) = MappedDocument::open_shared_bytes(shared, hint) else {
+        return 0;
+    };
+    let id = next_handle();
+    REGISTRY.docs.write().insert(id, Arc::new(doc));
+    id
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_decodeImageStagedRgba<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    token: jlong,
+    max_dim: jint,
+) -> jbyteArray {
+    with_env_safe(unowned_env, |env| {
+        let Some((mapped, _hint)) = REGISTRY.staged_files.read().get(&token).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let Ok(img) =
+            image_decoder::decode_image_bytes_rgba(mapped.as_bytes(), max_dim.max(0) as u32)
+        else {
+            return std::ptr::null_mut();
+        };
+        let mut out = Vec::with_capacity(24 + img.rgba.len());
+        out.extend_from_slice(&img.width.to_le_bytes());
+        out.extend_from_slice(&img.height.to_le_bytes());
+        out.extend_from_slice(&img.orig_width.to_le_bytes());
+        out.extend_from_slice(&img.orig_height.to_le_bytes());
+        out.extend_from_slice(&(img.decode_micros.min(u32::MAX as u64) as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&img.rgba);
+
+        env.byte_array_from_slice(&out)
+            .map(|a| a.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    })
+}
+
+// ============================================================================
+// Fase 2: Excel / ODS / CSV Pure-Rust Sheet Engine (`velox-sheet`)
+// ============================================================================
+
+const OFFICE_ERR_PASSWORD_REQUIRED: jlong = -2;
+
+fn open_workbook_from_mapped(
+    mapped: velox_doclayout::SafeMappedFile,
+    name_hint: &str,
+    password: &str,
+    force_csv: bool,
+    cache_dir: Option<&Path>,
+) -> jlong {
+    let raw = mapped.as_bytes();
+    let res = if !force_csv && velox_doclayout::is_encrypted_ooxml(raw) {
+        if password.is_empty() {
+            return OFFICE_ERR_PASSWORD_REQUIRED;
+        }
+        match velox_doclayout::decrypt_ooxml_to_mapped(raw, password, cache_dir) {
+            Ok(dec) => WorkbookHandle::open_shared_bytes(Arc::new(dec), name_hint, false),
+            Err(velox_doclayout::DecryptError::WrongPassword) => {
+                return OFFICE_ERR_PASSWORD_REQUIRED;
+            }
+            Err(_) => return -1,
+        }
+    } else {
+        WorkbookHandle::open_shared_bytes(Arc::new(mapped), name_hint, force_csv)
+    };
+
+    match res {
+        Ok(wb) => {
+            let id = next_handle();
+            REGISTRY.sheets.write().insert(id, Arc::new(wb));
+            id
+        }
+        Err(_) => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_openWorkbook<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    path: JString<'local>,
+    password: JString<'local>,
+    force_csv: jboolean,
+) -> jlong {
+    with_env_safe(unowned_env, |env| {
+        let Some(p) = get_string(env, &path) else {
+            return -1;
+        };
+        let pw = get_string(env, &password).unwrap_or_default();
+        let cdir = REGISTRY.cache_dir.read().clone();
+        let Ok(mapped) = velox_doclayout::SafeMappedFile::from_path(&p) else {
+            return -1;
+        };
+        open_workbook_from_mapped(mapped, &p, &pw, force_csv, cdir.as_deref())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_openWorkbookFd<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    fd: jint,
+    name_hint: JString<'local>,
+    password: JString<'local>,
+    force_csv: jboolean,
+) -> jlong {
+    with_env_safe(unowned_env, |env| {
+        let hint = get_string(env, &name_hint).unwrap_or_default();
+        let pw = get_string(env, &password).unwrap_or_default();
+        let cdir = REGISTRY.cache_dir.read().clone();
+        let Ok(mapped) = velox_doclayout::SafeMappedFile::from_fd(fd, cdir.as_deref()) else {
+            return -1;
+        };
+        open_workbook_from_mapped(mapped, &hint, &pw, force_csv, cdir.as_deref())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_closeWorkbook<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    wb_id: jlong,
+) {
+    if let Some(wb) = REGISTRY.sheets.write().remove(&wb_id) {
+        wb.cancel_search();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getWorkbookSheetNames<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    wb_id: jlong,
+) -> jobjectArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(wb) = REGISTRY.sheets.read().get(&wb_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        make_string_array(env, &wb.sheet_names)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getSheetDimensions<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    wb_id: jlong,
+    sheet_index: jint,
+) -> jintArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(wb) = REGISTRY.sheets.read().get(&wb_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let (mr, mc, fr, fc) = wb.get_sheet_dimensions(sheet_index.max(0) as usize);
+        let data = [mr as jint, mc as jint, fr as jint, fc as jint];
+        make_int_array(env, &data)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getSheetColWidths<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    wb_id: jlong,
+    sheet_index: jint,
+    start_col: jint,
+    count: jint,
+) -> jfloatArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(wb) = REGISTRY.sheets.read().get(&wb_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let start = start_col.max(0) as usize;
+        let cnt = count.clamp(0, 1024) as usize;
+        let all = wb.get_col_widths(sheet_index.max(0) as usize, start + cnt);
+        let widths = if start < all.len() { &all[start..] } else { &[] };
+        make_float_array(env, widths)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getSheetRowHeights<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    wb_id: jlong,
+    sheet_index: jint,
+    start_row: jint,
+    count: jint,
+) -> jfloatArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(wb) = REGISTRY.sheets.read().get(&wb_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let heights = wb.get_row_heights(
+            sheet_index.max(0) as usize,
+            start_row.max(0) as u32,
+            count.clamp(0, 2048) as usize,
+        );
+        make_float_array(env, &heights)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getSheetViewportBuffer<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    wb_id: jlong,
+    sheet_index: jint,
+    first_row: jint,
+    row_count: jint,
+    first_col: jint,
+    col_count: jint,
+) -> jobject {
+    with_env_safe(unowned_env, |env| {
+        let Some(wb) = REGISTRY.sheets.read().get(&wb_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let Some(bytes) = wb.pack_viewport_window_bytes(
+            sheet_index.max(0) as usize,
+            first_row.max(0) as u32,
+            row_count.clamp(1, 512) as u32,
+            first_col.max(0) as u32,
+            col_count.clamp(1, 128) as u32,
+        ) else {
+            return std::ptr::null_mut();
+        };
+        alloc_jvm_direct_buffer(env, &bytes)
+    })
+}
+
+fn col_to_letters(mut col: u32) -> String {
+    let mut chars = Vec::new();
+    loop {
+        chars.push((b'A' + (col % 26) as u8) as char);
+        if col < 26 {
+            break;
+        }
+        col = col / 26 - 1;
+    }
+    chars.into_iter().rev().collect()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getSheetCellDetail<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    wb_id: jlong,
+    sheet_index: jint,
+    row: jint,
+    col: jint,
+) -> jobjectArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(wb) = REGISTRY.sheets.read().get(&wb_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let r_u32 = row.max(0) as u32;
+        let c_u32 = col.max(0) as u32;
+        let (display, formula) = wb.get_cell_detail(sheet_index.max(0) as usize, r_u32, c_u32);
+        let a1 = format!("{}{}", col_to_letters(c_u32), r_u32 + 1);
+        make_string_array(env, &[display, formula, a1])
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_startSheetSearch<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    wb_id: jlong,
+    query: JString<'local>,
+    sheet_index: jint,
+    case_sensitive: jboolean,
+    search_formulas: jboolean,
+) -> jlong {
+    with_env_safe(unowned_env, |env| {
+        let Some(wb) = REGISTRY.sheets.read().get(&wb_id).cloned() else {
+            return 0;
+        };
+        let q = get_string(env, &query).unwrap_or_default();
+        wb.start_search(q, sheet_index, search_formulas, case_sensitive) as jlong
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_cancelSheetSearch<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    wb_id: jlong,
+) {
+    if let Some(wb) = REGISTRY.sheets.read().get(&wb_id).cloned() {
+        wb.cancel_search();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getSheetSearchStatus<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    wb_id: jlong,
+    search_gen: jlong,
+) -> jintArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(wb) = REGISTRY.sheets.read().get(&wb_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let (count, done) = wb.get_search_status(search_gen.max(0) as u64);
+        make_int_array(env, &[count as jint, if done { 1 } else { 0 }])
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getSheetSearchHit<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    wb_id: jlong,
+    search_gen: jlong,
+    index: jint,
+) -> jintArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(wb) = REGISTRY.sheets.read().get(&wb_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let Some(hit) = wb.get_search_hit(search_gen.max(0) as u64, index.max(0) as usize) else {
+            return std::ptr::null_mut();
+        };
+        make_int_array(
+            env,
+            &[hit.sheet_index as jint, hit.row as jint, hit.col as jint],
+        )
+    })
+}
+
+// ============================================================================
+// Fases 3-5: Unified `vello_cpu` + `usvg` Office Engine (DOCX & PPTX)
+// ============================================================================
+
+fn register_office_doc(res: Result<Arc<DisplayDocument>, DocOpenError>) -> jlong {
+    match res {
+        Ok(doc) => {
+            let id = next_handle();
+            REGISTRY.office_docs.write().insert(id, doc);
+            id
+        }
+        Err(DocOpenError::PasswordRequired) => OFFICE_ERR_PASSWORD_REQUIRED,
+        Err(_) => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_openDocx<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    path: JString<'local>,
+    password: JString<'local>,
+    mobile_width_pt: jfloat,
+) -> jlong {
+    with_env_safe(unowned_env, |env| {
+        let Some(p) = get_string(env, &path) else {
+            return -1;
+        };
+        let pw = get_string(env, &password).unwrap_or_default();
+        let pw_opt = if pw.is_empty() { None } else { Some(pw.as_str()) };
+        let cdir = REGISTRY.cache_dir.read().clone();
+        register_office_doc(velox_doclayout::open_docx_path(
+            &p,
+            pw_opt,
+            mobile_width_pt,
+            cdir.as_deref(),
+        ))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_openDocxFd<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    fd: jint,
+    password: JString<'local>,
+    mobile_width_pt: jfloat,
+) -> jlong {
+    with_env_safe(unowned_env, |env| {
+        let pw = get_string(env, &password).unwrap_or_default();
+        let pw_opt = if pw.is_empty() { None } else { Some(pw.as_str()) };
+        let cdir = REGISTRY.cache_dir.read().clone();
+        register_office_doc(velox_doclayout::open_docx_fd(
+            fd,
+            pw_opt,
+            mobile_width_pt,
+            cdir.as_deref(),
+        ))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_openPptx<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    path: JString<'local>,
+    password: JString<'local>,
+) -> jlong {
+    with_env_safe(unowned_env, |env| {
+        let Some(p) = get_string(env, &path) else {
+            return -1;
+        };
+        let pw = get_string(env, &password).unwrap_or_default();
+        let pw_opt = if pw.is_empty() { None } else { Some(pw.as_str()) };
+        let cdir = REGISTRY.cache_dir.read().clone();
+        register_office_doc(velox_doclayout::open_pptx_path(&p, pw_opt, cdir.as_deref()))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_openPptxFd<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    fd: jint,
+    password: JString<'local>,
+) -> jlong {
+    with_env_safe(unowned_env, |env| {
+        let pw = get_string(env, &password).unwrap_or_default();
+        let pw_opt = if pw.is_empty() { None } else { Some(pw.as_str()) };
+        let cdir = REGISTRY.cache_dir.read().clone();
+        register_office_doc(velox_doclayout::open_pptx_fd(fd, pw_opt, cdir.as_deref()))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_closeOfficeDoc<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_id: jlong,
+) {
+    if let Some(doc) = REGISTRY.office_docs.write().remove(&doc_id) {
+        doc.cancel_search();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getOfficePageCount<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_id: jlong,
+) -> jint {
+    REGISTRY
+        .office_docs
+        .read()
+        .get(&doc_id)
+        .map(|d| d.page_count() as jint)
+        .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getOfficeGeometry<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_id: jlong,
+) -> jfloatArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(doc) = REGISTRY.office_docs.read().get(&doc_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let geom = doc.geometry_flat();
+        make_float_array(env, &geom)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getOfficeSlideNotes<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_id: jlong,
+    page_index: jint,
+) -> jstring {
+    with_env_safe(unowned_env, |env| {
+        let Some(doc) = REGISTRY.office_docs.read().get(&doc_id).cloned() else {
+            return new_jstring(env, "");
+        };
+        new_jstring(env, doc.slide_notes(page_index.max(0) as usize))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_renderOfficeFullPage<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_id: jlong,
+    page_index: jint,
+    target_width: jint,
+) -> jbyteArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(doc) = REGISTRY.office_docs.read().get(&doc_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let idx = page_index.max(0) as usize;
+        let Some(page) = doc.pages.get(idx) else {
+            return std::ptr::null_mut();
+        };
+        let t0 = std::time::Instant::now();
+        let w = target_width.clamp(64, 2560) as u32;
+        let h = ((w as f32) * (page.height_pt / page.width_pt.max(1.0)))
+            .round()
+            .clamp(64.0, 3840.0) as u32;
+        let Some(rgba) = doc.render_full_page(idx, w, h) else {
+            return std::ptr::null_mut();
+        };
+        let micros = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+        // Same 16-byte header format as `renderPdfFullPage`: [w, h, renderMicros, 0] + premul RGBA8888
+        let mut out = Vec::with_capacity(16 + rgba.len());
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&h.to_le_bytes());
+        out.extend_from_slice(&micros.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&rgba);
+        env.byte_array_from_slice(&out)
+            .map(|a| a.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_renderOfficeRegion<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_id: jlong,
+    page_index: jint,
+    scale: jfloat,
+    vx: jfloat,
+    vy: jfloat,
+    vw: jint,
+    vh: jint,
+) -> jbyteArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(doc) = REGISTRY.office_docs.read().get(&doc_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let t0 = std::time::Instant::now();
+        let w = vw.clamp(16, 4096) as u32;
+        let h = vh.clamp(16, 4096) as u32;
+        let Some(rgba) = doc.render_region(
+            page_index.max(0) as usize,
+            scale,
+            vx.round() as i32,
+            vy.round() as i32,
+            w,
+            h,
+        ) else {
+            return std::ptr::null_mut();
+        };
+        let micros = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+        let mut out = Vec::with_capacity(16 + rgba.len());
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&h.to_le_bytes());
+        out.extend_from_slice(&micros.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&rgba);
+        env.byte_array_from_slice(&out)
+            .map(|a| a.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_startOfficeSearch<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_id: jlong,
+    query: JString<'local>,
+    case_sensitive: jboolean,
+    whole_word: jboolean,
+) -> jlong {
+    with_env_safe(unowned_env, |env| {
+        let Some(doc) = REGISTRY.office_docs.read().get(&doc_id).cloned() else {
+            return 0;
+        };
+        let q = get_string(env, &query).unwrap_or_default();
+        doc.start_search_async(&q, case_sensitive, whole_word) as jlong
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_cancelOfficeSearch<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_id: jlong,
+) {
+    if let Some(doc) = REGISTRY.office_docs.read().get(&doc_id).cloned() {
+        doc.cancel_search();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getOfficeSearchStatus<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_id: jlong,
+    search_gen: jlong,
+) -> jintArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(doc) = REGISTRY.office_docs.read().get(&doc_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let st = doc.search_status(search_gen.max(0) as u64);
+        make_int_array(env, &st)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getOfficePageHighlights<
+    'local,
+>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_id: jlong,
+    search_gen: jlong,
+    page_index: jint,
+    active_hit_index: jint,
+) -> jfloatArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(doc) = REGISTRY.office_docs.read().get(&doc_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let rects = doc.page_highlights(
+            search_gen.max(0) as u64,
+            page_index.max(0) as usize,
+            active_hit_index,
+        );
+        make_float_array(env, &rects)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getOfficeSearchHitFocus<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_id: jlong,
+    search_gen: jlong,
+    hit_index: jint,
+) -> jfloatArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(doc) = REGISTRY.office_docs.read().get(&doc_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let Some(focus) = doc.search_hit_focus(search_gen.max(0) as u64, hit_index.max(0) as usize)
+        else {
+            return std::ptr::null_mut();
+        };
+        make_float_array(env, &focus)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getOfficeSearchHitSnippets<
+    'local,
+>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_id: jlong,
+    search_gen: jlong,
+    start_index: jint,
+    count: jint,
+) -> jobjectArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(doc) = REGISTRY.office_docs.read().get(&doc_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let snips = doc.search_hit_snippets(
+            search_gen.max(0) as u64,
+            start_index.max(0) as usize,
+            count.clamp(0, 500) as usize,
+        );
+        make_string_array(env, &snips)
+    })
+}

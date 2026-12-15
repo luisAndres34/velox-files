@@ -1,0 +1,25 @@
+# Android / Gradle
+.gradle/
+.kotlin/
+build/
+app/build/
+local.properties
+keystore.properties
+*.jks
+*.keystore
+*.iml
+.idea/
+captures/
+.cxx/
+
+# Rust
+rust/target/
+rust/velox-core/target/
+app/src/main/jniLibs/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Scratch / Exports
+velox_code_dump.md

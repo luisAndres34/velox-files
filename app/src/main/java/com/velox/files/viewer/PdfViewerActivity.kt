@@ -1,0 +1,789 @@
+package com.velox.files.viewer
+
+import android.graphics.Bitmap
+import android.graphics.Matrix
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.pdf.PdfRenderer
+import android.os.Bundle
+import android.os.ParcelFileDescriptor
+import android.text.Editable
+import android.text.InputType
+import android.text.TextUtils
+import android.text.TextWatcher
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.lifecycleScope
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
+import com.velox.files.nativecore.VeloxNative
+import com.velox.files.ui.FloatingDock
+import com.velox.files.ui.FloatingDockButton
+import com.velox.files.ui.FloatingIcon
+import com.velox.files.ui.FloatingMenuKit
+import com.velox.files.ui.FloatingPalette
+import com.velox.files.ui.FloatingSearchCapsule
+import com.velox.files.ui.FloatingTopBar
+import com.velox.files.ui.setFloatingVisible
+import com.velox.files.util.OpenedSource
+import com.velox.files.util.UriOpener
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+/**
+ * Full-featured Continuous-Scroll Vector PDF Viewer:
+ * - Zero-Copy `content://` FD `mmap` + Persistent `hayro::RenderCache` + Password decryption (RC4/AES).
+ * - True continuous 2D scrolling across variable-size pages (`ContinuousPdfView`) with multi-page LRU
+ *   and 1:1 display-pixel HD vector overlays across page boundaries.
+ * - Ergonomic `DocumentScrubberView` with live `Página X / N` bubble, quick thumbnail preview, and haptics.
+ * - Live cancelable full-document PDF search (including invisible OCR layers, ligatures, hyphenation,
+ *   and accent-insensitivity) with exact geometric highlight boxes, focal zoom centering, and a
+ *   collapsible match results list with context snippets!
+ */
+class PdfViewerActivity : AppCompatActivity() {
+
+    companion object {
+        const val EXTRA_PATH = "extra_path"
+    }
+
+    private lateinit var pdfView: ContinuousPdfView
+    private lateinit var scrubberView: DocumentScrubberView
+    private lateinit var floatingTopBar: FloatingTopBar
+    private lateinit var floatingDock: FloatingDock
+    private lateinit var searchDockBtn: FloatingDockButton
+    private lateinit var searchCapsule: FloatingSearchCapsule
+    private lateinit var searchInput: EditText
+    private lateinit var searchResultText: TextView
+    private lateinit var listToggleChip: TextView
+    private lateinit var resultsDrawer: LinearLayout
+    private lateinit var resultsRecycler: RecyclerView
+    private lateinit var resultsAdapter: PdfResultsAdapter
+
+    private var chromeVisible: Boolean = true
+    private var navBottomInsetPx: Int = 0
+
+    private var source: OpenedSource? = null
+    private var rustPdfId: Long = 0L
+    private var nativeRenderer: PdfRenderer? = null
+    private var useRustHayro: Boolean = true
+    private var pageCount: Int = 0
+    private var currentPage: Int = 0
+
+    // Live PDF search state
+    private var activeSearchGen: Long = 0L
+    private var totalSearchHits: Int = 0
+    private var currentHitIdx: Int = -1
+    private var optCaseSensitive: Boolean = false
+    private var optWholeWord: Boolean = false
+    private var searchDebounceJob: Job? = null
+    private var searchPollJob: Job? = null
+    private var previewJob: Job? = null
+    private var lastPreviewBmp: Bitmap? = null
+
+    private val dp: Float get() = resources.displayMetrics.density
+    private fun Int.dpPx(): Int = (this * dp).toInt()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        FloatingMenuKit.enableVeloxEdgeToEdge(this)
+        super.onCreate(savedInstanceState)
+        source = UriOpener.openFromIntent(this, intent, EXTRA_PATH)
+        if (source == null) {
+            Toast.makeText(this, "No se pudo abrir el documento PDF", Toast.LENGTH_SHORT).show()
+            finish()
+            return
+        }
+        buildUi()
+        openDocument(password = "")
+    }
+
+    override fun onDestroy() {
+        searchDebounceJob?.cancel()
+        searchPollJob?.cancel()
+        previewJob?.cancel()
+        lastPreviewBmp = null
+        pdfView.release()
+        if (rustPdfId != 0L) {
+            VeloxNative.closePdfDocument(rustPdfId)
+            rustPdfId = 0L
+        }
+        runCatching { nativeRenderer?.close() }
+        source?.close(releaseStaged = !isChangingConfigurations)
+        super.onDestroy()
+    }
+
+    private fun buildUi() {
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(0xFF0A0D12.toInt())
+        }
+
+        // 1. Edge-to-Edge Continuous 2D PDF Viewport + Scrubber
+        pdfView = ContinuousPdfView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            onScrollChanged = { page, total, frac ->
+                currentPage = page
+                if (total > 0) {
+                    floatingTopBar.setSubtitle("Página ${page + 1} de $total")
+                    scrubberView.updateFromDocumentScroll(frac)
+                }
+            }
+            onSingleTap = {
+                if (searchCapsule.visibility != View.VISIBLE && resultsDrawer.visibility != View.VISIBLE) {
+                    toggleChrome()
+                }
+            }
+        }
+        root.addView(pdfView)
+
+        scrubberView = DocumentScrubberView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            onScrubMove = { frac ->
+                val p = pdfView.scrollToFraction(frac, deferRender = true)
+                currentPage = p
+                floatingTopBar.setSubtitle("Página ${p + 1} de $pageCount")
+                DocumentScrubberView.ScrubFeedback("Página ${p + 1} / $pageCount", p)
+            }
+            onScrubSettled = { frac, isReleased ->
+                val p = pdfView.scrollToFraction(frac, deferRender = !isReleased)
+                currentPage = p
+                if (isReleased) {
+                    previewJob?.cancel()
+                    scrubberView.setPreviewBitmap(null)
+                }
+            }
+            onRequestPreview = { frac ->
+                requestScrubPreview(frac)
+            }
+        }
+        root.addView(scrubberView)
+
+        // 2. Floating Top Capsule Bar
+        floatingTopBar = FloatingTopBar(
+            this,
+            title = source?.displayName ?: "PDF",
+            subtitle = "Abriendo documento…",
+            onBack = { finish() }
+        ).apply {
+            setOnClickListener { if (pageCount > 1) showJumpPageDialog() }
+        }
+        root.addView(floatingTopBar, FloatingMenuKit.topFloatingBarLayoutParams(this))
+
+        // 3. Collapsible Floating Search Capsule
+        searchCapsule = FloatingSearchCapsule(
+            this,
+            hint = "Buscar en el PDF…",
+            showNavArrows = true,
+            onClose = { closeSearch() }
+        ).apply {
+            visibility = View.GONE
+            prevBtn.setOnClickListener { stepSearchHit(-1) }
+            nextBtn.setOnClickListener { stepSearchHit(1) }
+            addChip("Aa", activeInitially = false) { active ->
+                optCaseSensitive = active
+                scheduleLiveSearch(immediate = true)
+            }
+            addChip("Palabra", activeInitially = false) { active ->
+                optWholeWord = active
+                scheduleLiveSearch(immediate = true)
+            }
+            listToggleChip = addChip("Lista de resultados", activeInitially = false) { _ ->
+                toggleResultsDrawer()
+            }
+            setOnQueryChanged { scheduleLiveSearch() }
+            input.setOnEditorActionListener { _, _, _ ->
+                stepSearchHit(1)
+                true
+            }
+        }
+        searchInput = searchCapsule.input
+        searchResultText = searchCapsule.countTv
+        root.addView(
+            searchCapsule,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP
+            ).apply {
+                marginStart = 12.dpPx()
+                marginEnd = 12.dpPx()
+                topMargin = 70.dpPx()
+            }
+        )
+
+        // 4. Floating Search Results Card (stacked above Bottom Dock)
+        resultsDrawer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            elevation = 12f * dp
+            clipToOutline = true
+            background = FloatingMenuKit.createCapsuleBackground(
+                this@PdfViewerActivity,
+                FloatingPalette.DOCK_ELEVATED,
+                FloatingPalette.DOCK_BORDER,
+                radiusDp = 22f,
+                strokeDp = 1f
+            )
+            visibility = View.GONE
+        }
+        val drawerHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(16.dpPx(), 10.dpPx(), 12.dpPx(), 8.dpPx())
+        }
+        drawerHeader.addView(TextView(this).apply {
+            text = "Coincidencias en el documento"
+            setTextColor(FloatingPalette.TEXT_PRIMARY)
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        drawerHeader.addView(makeChip("Ocultar") {
+            resultsDrawer.setFloatingVisible(false, animate = true, fromTop = false)
+            updateOptionChips()
+        })
+        resultsDrawer.addView(drawerHeader)
+
+        resultsAdapter = PdfResultsAdapter { hitIndex ->
+            currentHitIdx = hitIndex
+            jumpToHitIndex(hitIndex)
+            resultsDrawer.setFloatingVisible(false, animate = true, fromTop = false)
+            updateOptionChips()
+        }
+        resultsRecycler = RecyclerView(this).apply {
+            layoutManager = LinearLayoutManager(this@PdfViewerActivity)
+            adapter = resultsAdapter
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+        }
+        resultsDrawer.addView(resultsRecycler)
+        root.addView(
+            resultsDrawer,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                (resources.displayMetrics.heightPixels * 0.36f).toInt(),
+                Gravity.BOTTOM
+            ).apply {
+                marginStart = 12.dpPx()
+                marginEnd = 12.dpPx()
+                bottomMargin = 82.dpPx()
+            }
+        )
+
+        // 5. Floating Bottom Tool Dock
+        floatingDock = FloatingDock(this).apply {
+            searchDockBtn = addAction(FloatingIcon.SEARCH, "Buscar") { toggleSearchBar() }
+            addAction(FloatingIcon.JUMP, "Ir a pág.") { if (pageCount > 1) showJumpPageDialog() }
+            addAction(FloatingIcon.ZOOM_FIT, "Ajustar") { pdfView.resetZoom() }
+            addAction(FloatingIcon.SHARE, "Compartir") {
+                source?.let { UriOpener.share(this@PdfViewerActivity, it, "application/pdf") }
+            }
+        }
+        root.addView(
+            floatingDock,
+            FloatingMenuKit.bottomFloatingDockLayoutParams(this, bottomMarginDp = 14)
+        )
+
+        setContentView(root)
+        updateOptionChips()
+
+        FloatingMenuKit.applySystemAndImeInsets(root) { top, bottom, imeBottom ->
+            navBottomInsetPx = bottom
+            (floatingTopBar.layoutParams as FrameLayout.LayoutParams).topMargin = top + 10.dpPx()
+            floatingTopBar.requestLayout()
+
+            (searchCapsule.layoutParams as FrameLayout.LayoutParams).topMargin = top + 66.dpPx()
+            searchCapsule.requestLayout()
+
+            (floatingDock.layoutParams as FrameLayout.LayoutParams).bottomMargin = imeBottom + 14.dpPx()
+            floatingDock.requestLayout()
+
+            (resultsDrawer.layoutParams as FrameLayout.LayoutParams).bottomMargin = imeBottom + 80.dpPx()
+            resultsDrawer.requestLayout()
+
+            pdfView.setContentInsets((top + 64.dpPx()).toFloat(), (bottom + 84.dpPx()).toFloat())
+            scrubberView.setPadding(0, top + 64.dpPx(), 0, bottom + 82.dpPx())
+        }
+    }
+
+    private fun toggleChrome() {
+        chromeVisible = !chromeVisible
+        floatingTopBar.setFloatingVisible(chromeVisible, animate = true, fromTop = true)
+        floatingDock.setFloatingVisible(chromeVisible, animate = true, fromTop = false)
+        scrubberView.visibility = if (chromeVisible) View.VISIBLE else View.GONE
+    }
+
+    private fun makeChip(label: String, onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = label
+            setTextColor(FloatingPalette.TEXT_PRIMARY)
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(10.dpPx(), 5.dpPx(), 10.dpPx(), 5.dpPx())
+            background = FloatingMenuKit.createCapsuleBackground(
+                this@PdfViewerActivity,
+                FloatingPalette.CHIP_BG,
+                FloatingPalette.DOCK_BORDER,
+                radiusDp = 14f,
+                strokeDp = 1f
+            )
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun styleToggle(view: TextView, active: Boolean) {
+        view.setTextColor(if (active) FloatingPalette.ACCENT else FloatingPalette.TEXT_SECONDARY)
+        view.background = FloatingMenuKit.createCapsuleBackground(
+            this,
+            if (active) FloatingPalette.DOCK_ACTIVE_BG else FloatingPalette.CHIP_BG,
+            if (active) FloatingPalette.ACCENT else FloatingPalette.DOCK_BORDER,
+            radiusDp = 14f,
+            strokeDp = 1f
+        )
+    }
+
+    private fun updateOptionChips() {
+        styleToggle(listToggleChip, resultsDrawer.visibility == View.VISIBLE)
+    }
+
+    private fun openDocument(password: String) {
+        val src = source ?: return
+        lifecycleScope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                val id = when {
+                    src.stagedToken > 0L -> VeloxNative.openPdfStaged(src.stagedToken, password)
+                    src.path != null -> VeloxNative.openPdfDocument(src.path, password)
+                    src.rawFd >= 0 -> VeloxNative.openPdfDocumentFd(src.rawFd, password)
+                    else -> 0L
+                }
+                if (id == VeloxNative.PDF_ERR_PASSWORD_REQUIRED) {
+                    return@withContext OpenResult.PasswordRequired
+                }
+                if (id > 0L) {
+                    val count = VeloxNative.getPdfPageCount(id)
+                    val geom = VeloxNative.getPdfGeometry(id)
+                    if (count > 0 && geom != null) {
+                        rustPdfId = id
+                        useRustHayro = true
+                        return@withContext OpenResult.Ready(count, geom)
+                    }
+                    VeloxNative.closePdfDocument(id)
+                }
+
+                // Fallback to Android native PdfRenderer if exotic/unsupported format
+                useRustHayro = false
+                openNativeRendererWithGeometry(src)
+            }
+
+            when (outcome) {
+                is OpenResult.PasswordRequired -> promptForPdfPassword(retry = password.isNotEmpty())
+                is OpenResult.Failed -> {
+                    Toast.makeText(this@PdfViewerActivity, "No se pudo abrir el PDF", Toast.LENGTH_SHORT).show()
+                    finish()
+                }
+                is OpenResult.Ready -> {
+                    pageCount = outcome.pageCount
+                    floatingTopBar.setSubtitle("Página 1 de $pageCount")
+                    scrubberView.setScrubEnabled(pageCount > 1)
+                    pdfView.bindDocument(pageCount, outcome.flatGeometry, buildPageRenderer())
+                }
+            }
+        }
+    }
+
+    private fun promptForPdfPassword(retry: Boolean) {
+        val input = EditText(this).apply {
+            hint = "Contraseña del PDF"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setSingleLine(true)
+        }
+        AlertDialog.Builder(this)
+            .setTitle(if (retry) "Contraseña incorrecta" else "Documento protegido")
+            .setMessage("Ingresa la contraseña para desbloquear este PDF:")
+            .setView(input)
+            .setCancelable(false)
+            .setPositiveButton("Abrir") { _, _ ->
+                openDocument(input.text.toString())
+            }
+            .setNegativeButton("Cancelar") { _, _ -> finish() }
+            .show()
+    }
+
+    private fun openNativeRendererWithGeometry(src: OpenedSource): OpenResult {
+        return try {
+            val rendererPfd = when {
+                src.pfd != null -> src.pfd.dup()
+                src.stagedToken > 0L -> {
+                    val p = VeloxNative.getStagedBackingPath(src.stagedToken) ?: return OpenResult.Failed
+                    ParcelFileDescriptor.open(java.io.File(p), ParcelFileDescriptor.MODE_READ_ONLY)
+                }
+                else -> return OpenResult.Failed
+            }
+            val renderer = PdfRenderer(rendererPfd)
+            nativeRenderer = renderer
+            val count = renderer.pageCount
+            if (count <= 0) return OpenResult.Failed
+            val geom = FloatArray(count * 3)
+            var curY = 0f
+            for (i in 0 until count) {
+                val p = renderer.openPage(i)
+                val pw = p.width.toFloat().coerceAtLeast(1f)
+                val ph = p.height.toFloat().coerceAtLeast(1f)
+                p.close()
+                geom[i * 3] = pw
+                geom[i * 3 + 1] = ph
+                geom[i * 3 + 2] = curY
+                curY += ph + if (i + 1 < count) 12f else 0f
+            }
+            OpenResult.Ready(count, geom)
+        } catch (_: Exception) {
+            OpenResult.Failed
+        }
+    }
+
+    private fun buildPageRenderer(): ContinuousPdfView.PageRenderer {
+        return object : ContinuousPdfView.PageRenderer {
+            override fun renderBasePage(pageIndex: Int, targetWidthPx: Int): Bitmap? {
+                if (useRustHayro && rustPdfId != 0L) {
+                    val bytes = VeloxNative.renderPdfFullPage(rustPdfId, pageIndex, targetWidthPx)
+                        ?: return null
+                    return decodePdfRgbaPayload(bytes)
+                }
+                val nr = nativeRenderer ?: return null
+                return synchronized(nr) {
+                    val page = nr.openPage(pageIndex)
+                    val h = ((page.height.toFloat() / page.width.coerceAtLeast(1)) * targetWidthPx)
+                        .toInt().coerceAtLeast(64)
+                    val bmp = Bitmap.createBitmap(targetWidthPx, h, Bitmap.Config.ARGB_8888)
+                    bmp.eraseColor(0xFFFFFFFF.toInt())
+                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    page.close()
+                    bmp
+                }
+            }
+
+            override fun renderPageRegion(
+                pageIndex: Int,
+                scalePxPerPt: Float,
+                viewportX: Float,
+                viewportY: Float,
+                viewportW: Int,
+                viewportH: Int
+            ): Bitmap? {
+                if (useRustHayro && rustPdfId != 0L) {
+                    val bytes = VeloxNative.renderPdfRegion(
+                        rustPdfId, pageIndex, scalePxPerPt, viewportX, viewportY, viewportW, viewportH
+                    ) ?: return null
+                    return decodePdfRgbaPayload(bytes)
+                }
+                val nr = nativeRenderer ?: return null
+                return synchronized(nr) {
+                    val page = nr.openPage(pageIndex)
+                    val bmp = Bitmap.createBitmap(viewportW, viewportH, Bitmap.Config.ARGB_8888)
+                    bmp.eraseColor(0xFFFFFFFF.toInt())
+                    val m = Matrix().apply {
+                        setScale(scalePxPerPt, scalePxPerPt)
+                        postTranslate(-viewportX, -viewportY)
+                    }
+                    page.render(bmp, null, m, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    page.close()
+                    bmp
+                }
+            }
+
+            override fun getPageHighlights(pageIndex: Int): FloatArray? {
+                if (!useRustHayro || rustPdfId == 0L || activeSearchGen == 0L) return null
+                return VeloxNative.getPdfPageHighlights(rustPdfId, activeSearchGen, pageIndex, currentHitIdx)
+            }
+        }
+    }
+
+    private fun requestScrubPreview(fraction: Float) {
+        if (pageCount <= 1) return
+        val targetPage = (fraction * (pageCount - 1)).toInt().coerceIn(0, pageCount - 1)
+        previewJob?.cancel()
+        previewJob = lifecycleScope.launch {
+            val bmp = withContext(Dispatchers.IO) {
+                if (useRustHayro && rustPdfId != 0L) {
+                    VeloxNative.renderPdfFullPage(rustPdfId, targetPage, 160)?.let { decodePdfRgbaPayload(it) }
+                } else null
+            } ?: return@launch
+            if (scrubberView.isScrubbing()) {
+                lastPreviewBmp = bmp
+                scrubberView.setPreviewBitmap(bmp)
+            }
+        }
+    }
+
+    private fun decodePdfRgbaPayload(bytes: ByteArray): Bitmap? {
+        if (bytes.size <= 16) return null
+        val hdr = ByteBuffer.wrap(bytes, 0, 16).order(ByteOrder.LITTLE_ENDIAN)
+        val w = hdr.getInt(0)
+        val h = hdr.getInt(4)
+        if (w <= 0 || h <= 0 || bytes.size < 16 + w * h * 4) return null
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        bmp.copyPixelsFromBuffer(ByteBuffer.wrap(bytes, 16, w * h * 4))
+        return bmp
+    }
+
+    private fun toggleSearchBar() {
+        if (!useRustHayro || rustPdfId == 0L) {
+            Toast.makeText(this, "Búsqueda no disponible para este PDF", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (searchCapsule.visibility == View.VISIBLE) {
+            closeSearch()
+        } else {
+            if (!chromeVisible) toggleChrome()
+            searchDockBtn.setActive(true)
+            searchCapsule.setFloatingVisible(true, animate = true, fromTop = true)
+            searchInput.requestFocus()
+        }
+    }
+
+    private fun closeSearch() {
+        searchDebounceJob?.cancel()
+        searchPollJob?.cancel()
+        if (rustPdfId != 0L) VeloxNative.cancelPdfSearch(rustPdfId)
+        activeSearchGen = 0L
+        totalSearchHits = 0
+        currentHitIdx = -1
+        searchResultText.text = ""
+        searchInput.setText("")
+        searchDockBtn.setActive(false)
+        searchCapsule.setFloatingVisible(false, animate = true, fromTop = true)
+        resultsDrawer.setFloatingVisible(false, animate = true, fromTop = false)
+        resultsAdapter.submit(emptyList())
+        pdfView.invalidateHighlights()
+        updateOptionChips()
+    }
+
+    private fun toggleResultsDrawer() {
+        if (totalSearchHits <= 0) return
+        val show = resultsDrawer.visibility != View.VISIBLE
+        resultsDrawer.setFloatingVisible(show, animate = true, fromTop = false)
+        if (show) {
+            refreshResultsDrawerItems()
+        }
+        updateOptionChips()
+    }
+
+    private fun scheduleLiveSearch(immediate: Boolean = false) {
+        searchDebounceJob?.cancel()
+        searchPollJob?.cancel()
+        val query = searchInput.text?.toString()?.trim().orEmpty()
+        if (rustPdfId == 0L || query.isEmpty()) {
+            if (rustPdfId != 0L) VeloxNative.cancelPdfSearch(rustPdfId)
+            activeSearchGen = 0L
+            totalSearchHits = 0
+            currentHitIdx = -1
+            searchResultText.text = ""
+            resultsAdapter.submit(emptyList())
+            resultsDrawer.visibility = View.GONE
+            pdfView.invalidateHighlights()
+            updateOptionChips()
+            return
+        }
+
+        searchDebounceJob = lifecycleScope.launch {
+            if (!immediate) delay(110L)
+            val gen = VeloxNative.startPdfSearch(
+                rustPdfId,
+                query,
+                pdfView.getCurrentPage(),
+                optCaseSensitive,
+                optWholeWord,
+                !optCaseSensitive // Accent-insensitive by default unless case-sensitive enabled
+            )
+            activeSearchGen = gen
+            totalSearchHits = 0
+            currentHitIdx = -1
+            searchResultText.text = "…"
+            pollPdfSearchLive(gen)
+        }
+    }
+
+    private fun pollPdfSearchLive(gen: Long) {
+        searchPollJob?.cancel()
+        searchPollJob = lifecycleScope.launch {
+            var jumpedFirst = false
+            var lastCount = -1
+            while (isActive && activeSearchGen == gen && rustPdfId != 0L) {
+                val st = VeloxNative.getPdfSearchStatus(rustPdfId, gen) ?: break
+                val count = st[0].toInt()
+                val complete = st[3] == 1L
+                totalSearchHits = count
+
+                if (count > 0 && !jumpedFirst) {
+                    jumpedFirst = true
+                    currentHitIdx = 0
+                    jumpToHitIndex(0)
+                } else if (count != lastCount) {
+                    pdfView.invalidateHighlights()
+                }
+                lastCount = count
+                updateSearchCounter(complete)
+
+                if (resultsDrawer.visibility == View.VISIBLE) {
+                    refreshResultsDrawerItems()
+                }
+
+                if (complete) {
+                    if (count == 0) {
+                        searchResultText.text = "0"
+                        pdfView.invalidateHighlights()
+                    }
+                    break
+                }
+                delay(80L)
+            }
+        }
+    }
+
+    private fun updateSearchCounter(complete: Boolean) {
+        if (totalSearchHits == 0) {
+            searchResultText.text = if (complete) "0" else "…"
+        } else {
+            val suffix = if (complete) "" else "+"
+            val displayIdx = if (currentHitIdx >= 0) currentHitIdx + 1 else 1
+            searchResultText.text = "$displayIdx/$totalSearchHits$suffix"
+        }
+    }
+
+    private fun stepSearchHit(delta: Int) {
+        if (totalSearchHits <= 0 || activeSearchGen == 0L) return
+        currentHitIdx = if (currentHitIdx < 0) 0 else (currentHitIdx + delta + totalSearchHits) % totalSearchHits
+        jumpToHitIndex(currentHitIdx)
+    }
+
+    private fun jumpToHitIndex(index: Int) {
+        if (rustPdfId == 0L || activeSearchGen == 0L) return
+        val focus = VeloxNative.getPdfSearchHitFocus(rustPdfId, activeSearchGen, index) ?: return
+        if (focus.size < 5) return
+        val pageIdx = focus[0].toInt()
+        pdfView.scrollToHighlight(pageIdx, focus[1], focus[2], focus[3], focus[4])
+        val st = VeloxNative.getPdfSearchStatus(rustPdfId, activeSearchGen)
+        updateSearchCounter(st?.getOrNull(3) == 1L)
+    }
+
+    private fun refreshResultsDrawerItems() {
+        if (rustPdfId == 0L || activeSearchGen == 0L || totalSearchHits <= 0) {
+            resultsAdapter.submit(emptyList())
+            return
+        }
+        val raw = VeloxNative.getPdfSearchHitSnippets(rustPdfId, activeSearchGen, 0, totalSearchHits.coerceAtMost(400))
+            ?: emptyArray()
+        val parsed = raw.mapIndexedNotNull { idx, entry ->
+            val sep = entry.indexOf('|')
+            if (sep <= 0) return@mapIndexedNotNull null
+            val p = entry.substring(0, sep).toIntOrNull() ?: 0
+            val snip = entry.substring(sep + 1)
+            PdfResultItem(idx, p, snip)
+        }
+        resultsAdapter.submit(parsed)
+    }
+
+    private fun showJumpPageDialog() {
+        val input = EditText(this).apply {
+            hint = "Página 1..$pageCount"
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setSingleLine(true)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Ir a página")
+            .setView(input)
+            .setPositiveButton("Ir") { _, _ ->
+                val p = input.text.toString().trim().toIntOrNull()
+                if (p != null && p in 1..pageCount) {
+                    pdfView.jumpToPage(p - 1)
+                }
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private sealed class OpenResult {
+        data class Ready(val pageCount: Int, val flatGeometry: FloatArray) : OpenResult()
+        data object PasswordRequired : OpenResult()
+        data object Failed : OpenResult()
+    }
+
+    private data class PdfResultItem(
+        val hitIndex: Int,
+        val pageIndex: Int,
+        val snippet: String
+    )
+
+    private inner class PdfResultsAdapter(
+        private val onClickHit: (Int) -> Unit
+    ) : RecyclerView.Adapter<PdfResultsAdapter.VH>() {
+
+        private var items: List<PdfResultItem> = emptyList()
+
+        inner class VH(
+            val container: LinearLayout,
+            val pageTv: TextView,
+            val snippetTv: TextView
+        ) : RecyclerView.ViewHolder(container)
+
+        fun submit(list: List<PdfResultItem>) {
+            items = list
+            notifyDataSetChanged()
+        }
+
+        override fun getItemCount(): Int = items.size
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
+            val container = LinearLayout(parent.context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(14.dpPx(), 9.dpPx(), 14.dpPx(), 9.dpPx())
+                layoutParams = RecyclerView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            }
+            val pageTv = TextView(parent.context).apply {
+                setTextColor(0xFF38BDF8.toInt())
+                textSize = 11.5f
+                typeface = Typeface.DEFAULT_BOLD
+            }
+            val snippetTv = TextView(parent.context).apply {
+                setTextColor(0xFFE6EDF3.toInt())
+                textSize = 13f
+                maxLines = 2
+            }
+            container.addView(pageTv)
+            container.addView(snippetTv)
+            return VH(container, pageTv, snippetTv)
+        }
+
+        override fun onBindViewHolder(holder: VH, position: Int) {
+            val item = items[position]
+            holder.pageTv.text = "Página ${item.pageIndex + 1}"
+            holder.snippetTv.text = item.snippet
+            holder.container.setBackgroundColor(
+                if (item.hitIndex == currentHitIdx) 0xFF1C3144.toInt() else 0x00000000
+            )
+            holder.container.setOnClickListener { onClickHit(item.hitIndex) }
+        }
+    }
+}

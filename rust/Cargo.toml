@@ -1,0 +1,42 @@
+[workspace]
+resolver = "3"
+members = [
+    "velox-core",
+    "velox-sheet",
+    "velox-doclayout",
+]
+
+# Mandatory Cargo rule: release profiles MUST live at the workspace root so cargo-ndk honors them.
+# Size-optimize parsers/serializers (`opt-level = "z"`) while keeping SIMD, rasterizer, and I/O hot paths at `-O3`.
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.release.package.velox-core]
+opt-level = 3
+
+[profile.release.package."vello_cpu@0.3"]
+opt-level = 3
+
+[profile.release.package."vello_cpu@0.4"]
+opt-level = 3
+
+[profile.release.package."vello_common@0.3"]
+opt-level = 3
+
+[profile.release.package."vello_common@0.4"]
+opt-level = 3
+
+[profile.release.package.hayro]
+opt-level = 3
+
+[profile.release.package.zune-jpeg]
+opt-level = 3
+
+[profile.release-with-debug]
+inherits = "release"
+debug = true
+strip = "none"

@@ -1,0 +1,45 @@
+[package]
+name = "velox-doclayout"
+version = "1.0.0"
+edition = "2024"
+description = "Unified vello_cpu + usvg vector display list, OOXML crypto, DOCX & PPTX engines for VeloxFiles"
+
+[dependencies]
+# Safe OPC container with anti-Zip Bomb & path-traversal guards + lean DOCX / PPTX parsers (ZERO tiny-skia/resvg/CJK/edit bloat!)
+betteroffice-opc = "0.6"
+betteroffice-base-latin = "0.6"
+betteroffice-docx-parse = "0.6"
+betteroffice-pptx-parse = "0.6"
+betteroffice-drawingml = "0.6"
+
+# Pure-Rust OOXML Chart -> SVG renderer & SVG parser (rendered via shared vello_cpu backend)
+duke-office-charts = "0.4"
+usvg = { version = "0.50", default-features = false }
+vello_cpu = "0.4"
+kurbo = "0.13.1"
+skrifa = "0.50"
+
+# Pure-Rust CFB + OOXML Encryption (Agile AES-CBC/HMAC & Standard AES-ECB)
+cfb = "0.17"
+aes = "0.9"
+cbc = "0.2"
+ecb = "0.2"
+sha1 = "0.11"
+sha2 = "0.11"
+hmac = "0.13"
+base64 = "0.23"
+
+# Core parsing, image decoding & parallelism
+libc = "0.2.191"
+quick-xml = "0.42"
+memmap2 = "0.9.12"
+memchr = "2.8"
+rayon = "1.12"
+parking_lot = "0.13"
+zune-jpeg = "0.5"
+png = "0.18"
+image = { version = "0.25.10", default-features = false, features = ["webp", "gif", "bmp", "ico"] }
+
+[dev-dependencies]
+tempfile = "3.27"
+zip = { version = "9", default-features = false, features = ["deflate"] }

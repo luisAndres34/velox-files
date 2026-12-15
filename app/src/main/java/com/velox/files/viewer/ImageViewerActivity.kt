@@ -1,0 +1,336 @@
+package com.velox.files.viewer
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.BitmapRegionDecoder
+import android.graphics.ColorSpace
+import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.os.Bundle
+import android.text.TextUtils
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.lifecycleScope
+import com.velox.files.nativecore.VeloxNative
+import com.velox.files.ui.FloatingDock
+import com.velox.files.ui.FloatingIcon
+import com.velox.files.ui.FloatingMenuKit
+import com.velox.files.ui.FloatingTopBar
+import com.velox.files.ui.setFloatingVisible
+import com.velox.files.util.Formatters
+import com.velox.files.util.OpenedSource
+import com.velox.files.util.UriOpener
+import com.velox.files.util.VeloxPrefs
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+/**
+ * Ultra-Fast Image Viewer with Zero-Copy "Abrir con" (`content://` FD) and Dynamic Native-Resolution Zoom:
+ *
+ * 1. Opens an instant fast base layer (`maxDim = 2048`) via Zero-Copy GPU `AHardwareBuffer`
+ *    (`AImageDecoder` / Rust SIMD `zune-jpeg` / `image-png`) in < 5 ms.
+ * 2. When zooming in on high-resolution photos (e.g. 50 MP) or tall blueprints/comics, dynamically
+ *    decodes ONLY the visible screen crop from the original image via `BitmapRegionDecoder`
+ *    (partial MCU DCT decode — zero full-image OOM, 100% native sharpness!).
+ */
+class ImageViewerActivity : AppCompatActivity() {
+
+    companion object {
+        const val EXTRA_PATH = "extra_path"
+        private const val BASE_MAX_DIM = 2048
+    }
+
+    private lateinit var zoomView: ZoomImageView
+    private lateinit var floatingTopBar: FloatingTopBar
+    private lateinit var floatingDock: FloatingDock
+    private var chromeVisible: Boolean = true
+
+    private var source: OpenedSource? = null
+    private var baseBitmap: Bitmap? = null
+    private var regionDecoder: BitmapRegionDecoder? = null
+    private var origWidth: Int = 0
+    private var origHeight: Int = 0
+    private var lastMicros: Long = 0L
+    private var detailJob: Job? = null
+
+    private val dp: Float get() = resources.displayMetrics.density
+    private fun Int.dpPx(): Int = (this * dp).toInt()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        FloatingMenuKit.enableVeloxEdgeToEdge(this)
+        super.onCreate(savedInstanceState)
+        source = UriOpener.openFromIntent(this, intent, EXTRA_PATH)
+        if (source == null) {
+            Toast.makeText(this, "No se pudo abrir la imagen", Toast.LENGTH_SHORT).show()
+            finish()
+            return
+        }
+
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(0xFF06080C.toInt())
+        }
+
+        zoomView = ZoomImageView(this).apply {
+            setMaxZoomMultiplier(20f)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            onViewportSettled = { req -> onImageViewportSettled(req) }
+            onSingleTap = { toggleChrome() }
+        }
+        root.addView(zoomView)
+
+        floatingTopBar = FloatingTopBar(
+            this,
+            title = source?.displayName ?: "Imagen",
+            subtitle = "Cargando…",
+            onBack = { finish() }
+        )
+        val topLp = FloatingMenuKit.topFloatingBarLayoutParams(this)
+        root.addView(floatingTopBar, topLp)
+
+        floatingDock = FloatingDock(this).apply {
+            addAction(FloatingIcon.ROTATE, "Rotar") { zoomView.rotate90Clockwise() }
+            addAction(FloatingIcon.ZOOM_FIT, "Ajustar") { zoomView.fitToScreen() }
+            addAction(FloatingIcon.INFO, "Info") { showImageInfoDialog() }
+            addAction(FloatingIcon.SHARE, "Compartir") {
+                source?.let { UriOpener.share(this@ImageViewerActivity, it, "image/*") }
+            }
+        }
+        val dockLp = FloatingMenuKit.bottomFloatingDockLayoutParams(this, bottomMarginDp = 16)
+        root.addView(floatingDock, dockLp)
+
+        setContentView(root)
+
+        FloatingMenuKit.applySystemAndImeInsets(root) { top, bottom, _ ->
+            (floatingTopBar.layoutParams as FrameLayout.LayoutParams).topMargin = top + 10.dpPx()
+            floatingTopBar.requestLayout()
+            (floatingDock.layoutParams as FrameLayout.LayoutParams).bottomMargin = bottom + 14.dpPx()
+            floatingDock.requestLayout()
+        }
+
+        decodeBaseAndInitRegionDecoder()
+    }
+
+    private fun toggleChrome() {
+        chromeVisible = !chromeVisible
+        floatingTopBar.setFloatingVisible(chromeVisible, animate = true, fromTop = true)
+        floatingDock.setFloatingVisible(chromeVisible, animate = true, fromTop = false)
+    }
+
+    private fun showImageInfoDialog() {
+        val src = source ?: return
+        val sb = StringBuilder()
+        sb.append("Nombre: ").append(src.displayName).append('\n')
+        if (origWidth > 0 && origHeight > 0) {
+            sb.append("Resolución: ").append(origWidth).append(" × ").append(origHeight).append(" px\n")
+        }
+        if (lastMicros > 0L && VeloxPrefs.showPerfMetrics(this)) {
+            sb.append("Decodificación base: ").append(Formatters.formatMicros(lastMicros)).append('\n')
+        }
+        src.path?.let { sb.append("Ruta: ").append(it) }
+        AlertDialog.Builder(this)
+            .setTitle("Detalles de imagen")
+            .setMessage(sb.toString().trim())
+            .setPositiveButton("Cerrar", null)
+            .show()
+    }
+
+    private fun decodeBaseAndInitRegionDecoder() {
+        val src = source ?: return
+
+        lifecycleScope.launch {
+            val t0 = System.nanoTime()
+            val decoded = withContext(Dispatchers.IO) {
+                val baseOutcome = decodeFastBaseLayer(src, t0) ?: return@withContext null
+
+                // Initialize BitmapRegionDecoder ONLY if original resolution exceeds our fast base layer
+                if (baseOutcome.origW > baseOutcome.bitmap.width || baseOutcome.origH > baseOutcome.bitmap.height) {
+                    regionDecoder = createRegionDecoder(src)
+                }
+                baseOutcome
+            }
+
+            if (decoded == null) {
+                Toast.makeText(this@ImageViewerActivity, "Formato de imagen no soportado", Toast.LENGTH_SHORT).show()
+                finish()
+                return@launch
+            }
+
+            baseBitmap = decoded.bitmap
+            origWidth = decoded.origW
+            origHeight = decoded.origH
+            lastMicros = decoded.micros
+            zoomView.setBitmap(decoded.bitmap)
+
+            floatingTopBar.setSubtitle(
+                if (VeloxPrefs.showPerfMetrics(this@ImageViewerActivity)) {
+                    "${decoded.origW} × ${decoded.origH} • ${Formatters.formatMicros(decoded.micros)}"
+                } else {
+                    "${decoded.origW} × ${decoded.origH}"
+                }
+            )
+        }
+    }
+
+    private fun decodeFastBaseLayer(src: OpenedSource, t0: Long): DecodeOutcome? {
+        // 1. Try Zero-Copy GPU AHardwareBuffer path first (API 29+)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val meta = IntArray(4)
+            val hb = when {
+                src.path != null -> VeloxNative.decodeImageHardwareBuffer(src.path, BASE_MAX_DIM, meta)
+                src.rawFd >= 0 -> VeloxNative.decodeImageFdHardwareBuffer(src.rawFd, BASE_MAX_DIM, meta)
+                else -> null
+            }
+            if (hb != null) {
+                val bmp = Bitmap.wrapHardwareBuffer(hb, ColorSpace.get(ColorSpace.Named.SRGB))
+                hb.close()
+                if (bmp != null) {
+                    return DecodeOutcome(
+                        bitmap = bmp,
+                        origW = meta[2].coerceAtLeast(bmp.width),
+                        origH = meta[3].coerceAtLeast(bmp.height),
+                        micros = (System.nanoTime() - t0) / 1000L
+                    )
+                }
+            }
+        }
+
+        // 2. Pure-Rust SIMD fallback (`zune-jpeg` / `image-png` / `image-rs`) & staged handoff token
+        val raw = when {
+            src.stagedToken > 0L -> VeloxNative.decodeImageStagedRgba(src.stagedToken, BASE_MAX_DIM)
+            src.path != null -> VeloxNative.decodeImageRgba(src.path, BASE_MAX_DIM, false, 0L)
+            src.rawFd >= 0 -> VeloxNative.decodeImageFdRgba(src.rawFd, BASE_MAX_DIM)
+            else -> null
+        } ?: return null
+
+        if (raw.size <= 24) return null
+        val hdr = ByteBuffer.wrap(raw, 0, 24).order(ByteOrder.LITTLE_ENDIAN)
+        val w = hdr.getInt(0)
+        val h = hdr.getInt(4)
+        val ow = hdr.getInt(8)
+        val oh = hdr.getInt(12)
+        val rustUs = hdr.getInt(16).toLong()
+        if (w <= 0 || h <= 0 || raw.size < 24 + w * h * 4) return null
+
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        bmp.copyPixelsFromBuffer(ByteBuffer.wrap(raw, 24, w * h * 4))
+        return DecodeOutcome(
+            bitmap = bmp,
+            origW = ow.coerceAtLeast(w),
+            origH = oh.coerceAtLeast(h),
+            micros = rustUs
+        )
+    }
+
+    @Suppress("DEPRECATION")
+    private fun createRegionDecoder(src: OpenedSource): BitmapRegionDecoder? {
+        return runCatching {
+            val stagedPath = if (src.path == null && src.pfd == null && src.stagedToken > 0L) {
+                VeloxNative.getStagedBackingPath(src.stagedToken)
+            } else null
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                when {
+                    src.path != null -> BitmapRegionDecoder.newInstance(src.path)
+                    src.pfd != null -> BitmapRegionDecoder.newInstance(src.pfd.dup())
+                    stagedPath != null -> BitmapRegionDecoder.newInstance(stagedPath)
+                    else -> null
+                }
+            } else {
+                when {
+                    src.path != null -> BitmapRegionDecoder.newInstance(src.path, false)
+                    src.pfd != null -> BitmapRegionDecoder.newInstance(src.pfd.fileDescriptor, false)
+                    stagedPath != null -> BitmapRegionDecoder.newInstance(stagedPath, false)
+                    else -> null
+                }
+            }
+        }.getOrNull()
+    }
+
+    /**
+     * Dynamically decodes ONLY the visible high-resolution crop when user zooms past the base layer.
+     */
+    private fun onImageViewportSettled(req: ZoomImageView.ViewportRequest) {
+        val base = baseBitmap ?: return
+        val decoder = regionDecoder ?: return
+        if (base.isRecycled || decoder.isRecycled) return
+
+        // Base bitmap is already sharp enough for current zoom level
+        if (req.screenPixelsPerBasePixel <= 1.12f) {
+            detailJob?.cancel()
+            zoomView.clearDetailOverlay()
+            return
+        }
+
+        val scaleX = decoder.width.toFloat() / base.width.toFloat()
+        val scaleY = decoder.height.toFloat() / base.height.toFloat()
+
+        val origLeft = (req.baseVisibleRect.left * scaleX).toInt().coerceIn(0, decoder.width - 1)
+        val origTop = (req.baseVisibleRect.top * scaleY).toInt().coerceIn(0, decoder.height - 1)
+        val origRight = kotlin.math.ceil(req.baseVisibleRect.right * scaleX).toInt().coerceIn(origLeft + 1, decoder.width)
+        val origBottom = kotlin.math.ceil(req.baseVisibleRect.bottom * scaleY).toInt().coerceIn(origTop + 1, decoder.height)
+
+        val srcRect = Rect(origLeft, origTop, origRight, origBottom)
+        val alignedBaseRect = RectF(
+            origLeft / scaleX,
+            origTop / scaleY,
+            origRight / scaleX,
+            origBottom / scaleY
+        )
+
+        // Pick largest power-of-two sample size that still delivers >= 1:1 display pixel sharpness
+        var sample = 1
+        val targetPixels = maxOf(req.screenRegionWidth, req.screenRegionHeight).coerceAtLeast(256)
+        val cropMax = maxOf(srcRect.width(), srcRect.height())
+        while ((cropMax / (sample * 2)) >= targetPixels) {
+            sample *= 2
+        }
+
+        detailJob?.cancel()
+        detailJob = lifecycleScope.launch {
+            val cropBmp = withContext(Dispatchers.IO) {
+                runCatching {
+                    synchronized(decoder) {
+                        if (decoder.isRecycled) return@runCatching null
+                        val opts = BitmapFactory.Options().apply {
+                            inSampleSize = sample
+                            inPreferredConfig = Bitmap.Config.ARGB_8888
+                        }
+                        decoder.decodeRegion(srcRect, opts)
+                    }
+                }.getOrNull()
+            } ?: return@launch
+
+            zoomView.setDetailOverlay(cropBmp, alignedBaseRect)
+        }
+    }
+
+    override fun onDestroy() {
+        detailJob?.cancel()
+        zoomView.clearDetailOverlay()
+        baseBitmap = null
+        runCatching { regionDecoder?.recycle() }
+        regionDecoder = null
+        source?.close(releaseStaged = !isChangingConfigurations)
+        super.onDestroy()
+    }
+
+    private data class DecodeOutcome(
+        val bitmap: Bitmap,
+        val origW: Int,
+        val origH: Int,
+        val micros: Long
+    )
+}

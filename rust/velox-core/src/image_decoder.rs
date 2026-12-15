@@ -1,0 +1,794 @@
+//! Ultra-fast native image decoder & thumbnail generator.
+//!
+//! - **JPEG**: `zune-jpeg` (pure-Rust SIMD IDCT)
+//! - **PNG**: `png` (`image-png`, NEON-optimized in-place unfiltering)
+//! - **WebP/GIF/BMP/ICO**: `image` crate (0.25+)
+//! - **HEIF/AVIF & Zero-Copy GPU HardwareBitmap (Android API 29+/30+)**: Direct NDK `AImageDecoder`
+//!   + `AHardwareBuffer` (`libjnigraphics.so` + `libandroid.so`) from either POSIX path OR raw `fd`!
+//! - **Packed Thumbnail Cache**: non-blocking batched `redb` (`Durability::None`) + `lz4_flex`.
+
+use crate::thumb_cache::ThumbnailCache;
+use std::fs::File;
+use std::io::{self, Read};
+use std::time::Instant;
+
+#[derive(Debug, Clone)]
+pub struct DecodedImage {
+    pub width: u32,
+    pub height: u32,
+    pub orig_width: u32,
+    pub orig_height: u32,
+    pub rgba: Vec<u8>,
+    pub decoder_name: &'static str,
+    pub decode_micros: u64,
+    pub from_cache: bool,
+}
+
+/// Decodes a thumbnail (checking `redb` + `lz4_flex` cache first) or full image bounded by `max_dim`.
+pub fn decode_image_or_thumb(
+    path: &str,
+    max_dim: u32,
+    use_cache: bool,
+    cache: Option<&ThumbnailCache>,
+) -> io::Result<DecodedImage> {
+    let t0 = Instant::now();
+    let meta = std::fs::metadata(path)?;
+    let size = meta.len();
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+
+    #[cfg(unix)]
+    let inode = {
+        use std::os::unix::fs::MetadataExt;
+        // Mix st_dev into inode so identical inodes across internal storage and SD/USB never collide!
+        meta.ino() ^ (meta.dev().rotate_left(32))
+    };
+    #[cfg(not(unix))]
+    let inode = {
+        let mut h = 0xcbf29ce484222325u64;
+        for b in path.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    };
+
+    if use_cache {
+        if let Some(c) = cache {
+            if let Some(hit) = c.get(inode, mtime, size, max_dim) {
+                return Ok(DecodedImage {
+                    width: hit.width,
+                    height: hit.height,
+                    orig_width: hit.width,
+                    orig_height: hit.height,
+                    rgba: hit.rgba,
+                    decoder_name: "redb+lz4_flex",
+                    decode_micros: t0.elapsed().as_micros() as u64,
+                    from_cache: true,
+                });
+            }
+        }
+    }
+
+    if size > 96 * 1024 * 1024 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Image exceeds 96 MB limit",
+        ));
+    }
+
+    let mut file = File::open(path)?;
+    let mut raw = Vec::with_capacity(size as usize);
+    file.read_to_end(&mut raw)?;
+
+    let mut decoded = decode_bytes_fast(&raw, max_dim, Some(path), None)?;
+    decoded.decode_micros = t0.elapsed().as_micros() as u64;
+
+    if use_cache && max_dim <= 512 {
+        if let Some(c) = cache {
+            let _ = c.put(
+                inode,
+                mtime,
+                size,
+                max_dim,
+                decoded.width,
+                decoded.height,
+                &decoded.rgba,
+            );
+        }
+    }
+
+    Ok(decoded)
+}
+
+/// Decodes an image directly from an Android `ParcelFileDescriptor` raw `fd` without copying to cache.
+#[cfg(unix)]
+pub fn decode_image_fd_rgba(raw_fd: i32, max_dim: u32) -> io::Result<DecodedImage> {
+    use std::io::{Seek, SeekFrom};
+    use std::os::unix::io::FromRawFd;
+
+    if raw_fd < 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid fd"));
+    }
+    let t0 = Instant::now();
+    let dup_fd = unsafe { libc::dup(raw_fd) };
+    if dup_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut file = unsafe { File::from_raw_fd(dup_fd) };
+    let _ = file.seek(SeekFrom::Start(0));
+
+    let mut raw = Vec::new();
+    file.by_ref().take(96 * 1024 * 1024).read_to_end(&mut raw)?;
+
+    let mut decoded = decode_bytes_fast(&raw, max_dim, None, Some(raw_fd))?;
+    decoded.decode_micros = t0.elapsed().as_micros() as u64;
+    Ok(decoded)
+}
+
+#[cfg(not(unix))]
+pub fn decode_image_fd_rgba(_raw_fd: i32, _max_dim: u32) -> io::Result<DecodedImage> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "decode_image_fd_rgba is only supported on Unix/Android",
+    ))
+}
+
+/// Decodes an image directly from an in-memory/mmap byte slice (used by staged handoff tokens).
+pub fn decode_image_bytes_rgba(raw: &[u8], max_dim: u32) -> io::Result<DecodedImage> {
+    if raw.len() > 96 * 1024 * 1024 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Image exceeds 96 MB limit",
+        ));
+    }
+    let t0 = Instant::now();
+    let mut decoded = decode_bytes_fast(raw, max_dim, None, None)?;
+    decoded.decode_micros = t0.elapsed().as_micros() as u64;
+    Ok(decoded)
+}
+
+fn decode_bytes_fast(
+    raw: &[u8],
+    max_dim: u32,
+    path: Option<&str>,
+    raw_fd: Option<i32>,
+) -> io::Result<DecodedImage> {
+    if raw.len() < 8 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "File too small to be an image",
+        ));
+    }
+
+    // 1. Magic-byte dispatch: JPEG (FF D8 FF) -> `zune-jpeg` SIMD decoder
+    if raw[0] == 0xFF && raw[1] == 0xD8 && raw[2] == 0xFF {
+        if let Ok(img) = decode_jpeg_zune(raw, max_dim) {
+            return Ok(img);
+        }
+    }
+
+    // 2. Magic-byte dispatch: PNG (89 50 4E 47) -> `png` (`image-png` NEON unfilter)
+    if raw[0..8] == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] {
+        if let Ok(img) = decode_png_fast(raw, max_dim) {
+            return Ok(img);
+        }
+    }
+
+    // 3. Other formats (WebP, GIF, BMP, ICO) -> `image` crate
+    if let Ok(img) = decode_generic_image(raw, max_dim) {
+        return Ok(img);
+    }
+
+    // 4. Exotic Android formats (HEIF/HEIC/AVIF/DNG) -> Android NDK `AImageDecoder`
+    #[cfg(target_os = "android")]
+    {
+        if let Some(fd) = raw_fd {
+            if let Ok(img) = android_ndk_decode::decode_fd_via_aimagedecoder_rgba(fd, max_dim) {
+                return Ok(img);
+            }
+        }
+        if let Some(p) = path {
+            if let Ok(img) = android_ndk_decode::decode_via_aimagedecoder_rgba(p, max_dim) {
+                return Ok(img);
+            }
+        }
+    }
+
+    let _ = (path, raw_fd);
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "Unsupported image format",
+    ))
+}
+
+fn decode_jpeg_zune(raw: &[u8], max_dim: u32) -> io::Result<DecodedImage> {
+    use std::io::Cursor;
+    use zune_jpeg::zune_core::colorspace::ColorSpace;
+    use zune_jpeg::zune_core::options::DecoderOptions;
+    use zune_jpeg::JpegDecoder;
+
+    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
+    let mut decoder = JpegDecoder::new_with_options(Cursor::new(raw), options);
+    let pixels = decoder
+        .decode()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
+    let info = decoder
+        .info()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Missing JPEG header"))?;
+
+    let orig_w = info.width as u32;
+    let orig_h = info.height as u32;
+
+    let (w, h, rgba) = maybe_downscale_rgba(pixels, orig_w, orig_h, max_dim);
+    Ok(DecodedImage {
+        width: w,
+        height: h,
+        orig_width: orig_w,
+        orig_height: orig_h,
+        rgba,
+        decoder_name: "zune-jpeg (SIMD)",
+        decode_micros: 0,
+        from_cache: false,
+    })
+}
+
+fn decode_png_fast(raw: &[u8], max_dim: u32) -> io::Result<DecodedImage> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(raw));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    let buf_size = reader
+        .output_buffer_size()
+        .filter(|&sz| sz <= 256 * 1024 * 1024)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid PNG buffer size"))?;
+    let mut buf = vec![0u8; buf_size];
+    let info = reader
+        .next_frame(&mut buf)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    let bytes = &buf[..info.buffer_size()];
+    let orig_w = info.width;
+    let orig_h = info.height;
+
+    let rgba_full = match info.color_type {
+        png::ColorType::Rgba => bytes.to_vec(),
+        png::ColorType::Rgb => {
+            let px_count = (orig_w as usize) * (orig_h as usize);
+            let mut out = Vec::with_capacity(px_count * 4);
+            for chunk in bytes.chunks_exact(3) {
+                out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let px_count = (orig_w as usize) * (orig_h as usize);
+            let mut out = Vec::with_capacity(px_count * 4);
+            for chunk in bytes.chunks_exact(2) {
+                out.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            let px_count = (orig_w as usize) * (orig_h as usize);
+            let mut out = Vec::with_capacity(px_count * 4);
+            for &g in bytes {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Unsupported PNG color type",
+            ))
+        }
+    };
+
+    let (w, h, rgba) = maybe_downscale_rgba(rgba_full, orig_w, orig_h, max_dim);
+    Ok(DecodedImage {
+        width: w,
+        height: h,
+        orig_width: orig_w,
+        orig_height: orig_h,
+        rgba,
+        decoder_name: "image-png (NEON)",
+        decode_micros: 0,
+        from_cache: false,
+    })
+}
+
+fn decode_generic_image(raw: &[u8], max_dim: u32) -> io::Result<DecodedImage> {
+    let dyn_img = image::load_from_memory(raw)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    let orig_w = dyn_img.width();
+    let orig_h = dyn_img.height();
+    let rgba_img = dyn_img.to_rgba8();
+    let (w, h, rgba) = maybe_downscale_rgba(rgba_img.into_raw(), orig_w, orig_h, max_dim);
+    Ok(DecodedImage {
+        width: w,
+        height: h,
+        orig_width: orig_w,
+        orig_height: orig_h,
+        rgba,
+        decoder_name: "image-rs (WebP/GIF/BMP)",
+        decode_micros: 0,
+        from_cache: false,
+    })
+}
+
+pub fn maybe_downscale_rgba(
+    rgba: Vec<u8>,
+    orig_w: u32,
+    orig_h: u32,
+    max_dim: u32,
+) -> (u32, u32, Vec<u8>) {
+    if max_dim == 0 || (orig_w <= max_dim && orig_h <= max_dim) {
+        return (orig_w, orig_h, rgba);
+    }
+    let (dst_w, dst_h) = if orig_w >= orig_h {
+        let h = ((orig_h as u64 * max_dim as u64) / orig_w as u64).max(1) as u32;
+        (max_dim, h)
+    } else {
+        let w = ((orig_w as u64 * max_dim as u64) / orig_h as u64).max(1) as u32;
+        (w, max_dim)
+    };
+
+    let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+    let x_ratio = (orig_w as f32) / (dst_w as f32);
+    let y_ratio = (orig_h as f32) / (dst_h as f32);
+    let ow = orig_w as usize;
+    let oh = orig_h as usize;
+
+    for dy in 0..dst_h as usize {
+        let sy0 = ((dy as f32) * y_ratio) as usize;
+        let sy1 = (((dy + 1) as f32) * y_ratio).ceil() as usize;
+        let sy1 = sy1.clamp(sy0 + 1, oh);
+        let row_out = dy * (dst_w as usize) * 4;
+
+        for dx in 0..dst_w as usize {
+            let sx0 = ((dx as f32) * x_ratio) as usize;
+            let sx1 = (((dx + 1) as f32) * x_ratio).ceil() as usize;
+            let sx1 = sx1.clamp(sx0 + 1, ow);
+
+            let mut r = 0u32;
+            let mut g = 0u32;
+            let mut b = 0u32;
+            let mut a = 0u32;
+            let mut count = 0u32;
+
+            let step_y = ((sy1 - sy0) / 4).max(1);
+            let step_x = ((sx1 - sx0) / 4).max(1);
+            let mut sy = sy0;
+            while sy < sy1 {
+                let row_in = sy * ow * 4;
+                let mut sx = sx0;
+                while sx < sx1 {
+                    let off = row_in + sx * 4;
+                    r += rgba[off] as u32;
+                    g += rgba[off + 1] as u32;
+                    b += rgba[off + 2] as u32;
+                    a += rgba[off + 3] as u32;
+                    count += 1;
+                    sx += step_x;
+                }
+                sy += step_y;
+            }
+            let dst_off = row_out + dx * 4;
+            if count > 0 {
+                out[dst_off] = (r / count) as u8;
+                out[dst_off + 1] = (g / count) as u8;
+                out[dst_off + 2] = (b / count) as u8;
+                out[dst_off + 3] = (a / count) as u8;
+            }
+        }
+    }
+
+    (dst_w, dst_h, out)
+}
+
+/// Android NDK zero-copy `AImageDecoder` + `AHardwareBuffer` module (supports both POSIX paths and raw FDs).
+#[cfg(target_os = "android")]
+pub mod android_ndk_decode {
+    use super::DecodedImage;
+    use jni::sys::{jobject, JNIEnv as RawJNIEnv};
+    use std::ffi::{c_char, c_int, c_void, CStr};
+    use std::fs::File;
+    use std::io;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    use std::ptr;
+
+    #[repr(C)]
+    struct AImageDecoder {
+        _private: [u8; 0],
+    }
+    #[repr(C)]
+    struct AImageDecoderHeaderInfo {
+        _private: [u8; 0],
+    }
+    #[repr(C)]
+    struct AHardwareBuffer {
+        _private: [u8; 0],
+    }
+
+    #[repr(C)]
+    struct AHardwareBuffer_Desc {
+        width: u32,
+        height: u32,
+        layers: u32,
+        format: u32,
+        usage: u64,
+        stride: u32,
+        rfu0: u32,
+        rfu1: u64,
+    }
+
+    const AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM: u32 = 1;
+    const AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN: u64 = 3 << 4;
+    const AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE: u64 = 1 << 8;
+    const ANDROID_BITMAP_FORMAT_RGBA_8888: c_int = 1;
+
+    type FnCreateFromFd = unsafe extern "C" fn(c_int, *mut *mut AImageDecoder) -> c_int;
+    type FnGetHeaderInfo =
+        unsafe extern "C" fn(*const AImageDecoder) -> *const AImageDecoderHeaderInfo;
+    type FnGetWidth = unsafe extern "C" fn(*const AImageDecoderHeaderInfo) -> i32;
+    type FnGetHeight = unsafe extern "C" fn(*const AImageDecoderHeaderInfo) -> i32;
+    type FnSetTargetSize = unsafe extern "C" fn(*mut AImageDecoder, i32, i32) -> c_int;
+    type FnSetBitmapFormat = unsafe extern "C" fn(*mut AImageDecoder, c_int) -> c_int;
+    type FnDecodeImage =
+        unsafe extern "C" fn(*mut AImageDecoder, *mut c_void, usize, usize) -> c_int;
+    type FnDelete = unsafe extern "C" fn(*mut AImageDecoder);
+
+    type FnAhbAllocate =
+        unsafe extern "C" fn(*const AHardwareBuffer_Desc, *mut *mut AHardwareBuffer) -> c_int;
+    type FnAhbDescribe = unsafe extern "C" fn(*const AHardwareBuffer, *mut AHardwareBuffer_Desc);
+    type FnAhbLock = unsafe extern "C" fn(
+        *mut AHardwareBuffer,
+        u64,
+        i32,
+        *const c_void,
+        *mut *mut c_void,
+    ) -> c_int;
+    type FnAhbUnlock = unsafe extern "C" fn(*mut AHardwareBuffer, *mut i32) -> c_int;
+    type FnAhbRelease = unsafe extern "C" fn(*mut AHardwareBuffer);
+    type FnAhbToJava = unsafe extern "C" fn(*mut RawJNIEnv, *mut AHardwareBuffer) -> jobject;
+
+    unsafe fn sym<T>(handle: *mut c_void, name: &[u8]) -> Option<T> {
+        unsafe {
+            let ptr = libc::dlsym(handle, name.as_ptr() as *const c_char);
+            if ptr.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute_copy(&ptr))
+            }
+        }
+    }
+
+    pub unsafe fn decode_to_hardware_buffer(
+        env_raw: *mut RawJNIEnv,
+        path: &str,
+        max_dim: u32,
+    ) -> Option<(jobject, u32, u32, u32, u32)> {
+        let file = File::open(path).ok()?;
+        unsafe { decode_fd_to_hardware_buffer(env_raw, file.as_raw_fd(), max_dim) }
+    }
+
+    /// Decodes directly from a raw `fd` (`content://` or POSIX file) straight into a GPU `AHardwareBuffer`.
+    pub unsafe fn decode_fd_to_hardware_buffer(
+        env_raw: *mut RawJNIEnv,
+        raw_fd: i32,
+        max_dim: u32,
+    ) -> Option<(jobject, u32, u32, u32, u32)> {
+        if raw_fd < 0 {
+            return None;
+        }
+        unsafe {
+            let lib_android = libc::dlopen(
+                CStr::from_bytes_with_nul(b"libandroid.so\0").ok()?.as_ptr(),
+                libc::RTLD_NOW,
+            );
+            if lib_android.is_null() {
+                return None;
+            }
+            let ahb_alloc: FnAhbAllocate = sym(lib_android, b"AHardwareBuffer_allocate\0")?;
+            let ahb_desc: FnAhbDescribe = sym(lib_android, b"AHardwareBuffer_describe\0")?;
+            let ahb_lock: FnAhbLock = sym(lib_android, b"AHardwareBuffer_lock\0")?;
+            let ahb_unlock: FnAhbUnlock = sym(lib_android, b"AHardwareBuffer_unlock\0")?;
+            let ahb_release: FnAhbRelease = sym(lib_android, b"AHardwareBuffer_release\0")?;
+            let ahb_to_java: FnAhbToJava = sym(lib_android, b"AHardwareBuffer_toHardwareBuffer\0")?;
+
+            let lib_jni_gfx = libc::dlopen(
+                CStr::from_bytes_with_nul(b"libjnigraphics.so\0").ok()?.as_ptr(),
+                libc::RTLD_NOW,
+            );
+
+            let decoded_via_aid = if !lib_jni_gfx.is_null() {
+                let dup_fd = libc::dup(raw_fd);
+                if dup_fd >= 0 {
+                    let _ = libc::lseek(dup_fd, 0, libc::SEEK_SET);
+                    let owned = File::from_raw_fd(dup_fd);
+                    decode_direct_aid_fd_into_ahb(
+                        lib_jni_gfx,
+                        owned.as_raw_fd(),
+                        max_dim,
+                        ahb_alloc,
+                        ahb_desc,
+                        ahb_lock,
+                        ahb_unlock,
+                        ahb_release,
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let (ahb_ptr, w, h, orig_w, orig_h) = if let Some(res) = decoded_via_aid {
+                res
+            } else {
+                let img = super::decode_image_fd_rgba(raw_fd, max_dim).ok()?;
+                let ahb = upload_rgba_to_ahb(
+                    &img.rgba,
+                    img.width,
+                    img.height,
+                    ahb_alloc,
+                    ahb_desc,
+                    ahb_lock,
+                    ahb_unlock,
+                    ahb_release,
+                )?;
+                (ahb, img.width, img.height, img.orig_width, img.orig_height)
+            };
+
+            let java_hb = ahb_to_java(env_raw, ahb_ptr);
+            ahb_release(ahb_ptr);
+            if java_hb.is_null() {
+                return None;
+            }
+            Some((java_hb, w, h, orig_w, orig_h))
+        }
+    }
+
+    unsafe fn decode_direct_aid_fd_into_ahb(
+        lib_gfx: *mut c_void,
+        fd: c_int,
+        max_dim: u32,
+        ahb_alloc: FnAhbAllocate,
+        ahb_desc: FnAhbDescribe,
+        ahb_lock: FnAhbLock,
+        ahb_unlock: FnAhbUnlock,
+        ahb_release: FnAhbRelease,
+    ) -> Option<(*mut AHardwareBuffer, u32, u32, u32, u32)> {
+        unsafe {
+            let create_fd: FnCreateFromFd = sym(lib_gfx, b"AImageDecoder_createFromFd\0")?;
+            let get_header: FnGetHeaderInfo = sym(lib_gfx, b"AImageDecoder_getHeaderInfo\0")?;
+            let get_w: FnGetWidth = sym(lib_gfx, b"AImageDecoderHeaderInfo_getWidth\0")?;
+            let get_h: FnGetHeight = sym(lib_gfx, b"AImageDecoderHeaderInfo_getHeight\0")?;
+            let set_size: FnSetTargetSize = sym(lib_gfx, b"AImageDecoder_setTargetSize\0")?;
+            let set_fmt: FnSetBitmapFormat =
+                sym(lib_gfx, b"AImageDecoder_setAndroidBitmapFormat\0")?;
+            let decode: FnDecodeImage = sym(lib_gfx, b"AImageDecoder_decodeImage\0")?;
+            let delete: FnDelete = sym(lib_gfx, b"AImageDecoder_delete\0")?;
+
+            let mut decoder: *mut AImageDecoder = ptr::null_mut();
+            if create_fd(fd, &mut decoder) != 0 || decoder.is_null() {
+                return None;
+            }
+
+            let header = get_header(decoder);
+            let orig_w = get_w(header).max(1) as u32;
+            let orig_h = get_h(header).max(1) as u32;
+
+            let (dst_w, dst_h) = if max_dim > 0 && (orig_w > max_dim || orig_h > max_dim) {
+                if orig_w >= orig_h {
+                    (
+                        max_dim,
+                        ((orig_h as u64 * max_dim as u64) / orig_w as u64).max(1) as u32,
+                    )
+                } else {
+                    (
+                        ((orig_w as u64 * max_dim as u64) / orig_h as u64).max(1) as u32,
+                        max_dim,
+                    )
+                }
+            } else {
+                (orig_w, orig_h)
+            };
+
+            let _ = set_fmt(decoder, ANDROID_BITMAP_FORMAT_RGBA_8888);
+            let _ = set_size(decoder, dst_w as i32, dst_h as i32);
+
+            let desc = AHardwareBuffer_Desc {
+                width: dst_w,
+                height: dst_h,
+                layers: 1,
+                format: AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
+                usage: AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN
+                    | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
+                stride: 0,
+                rfu0: 0,
+                rfu1: 0,
+            };
+            let mut ahb: *mut AHardwareBuffer = ptr::null_mut();
+            if ahb_alloc(&desc, &mut ahb) != 0 || ahb.is_null() {
+                delete(decoder);
+                return None;
+            }
+
+            let mut actual_desc: AHardwareBuffer_Desc = std::mem::zeroed();
+            ahb_desc(ahb, &mut actual_desc);
+            let stride_bytes = (actual_desc.stride.max(dst_w) as usize) * 4;
+            let total_size = stride_bytes * (dst_h as usize);
+
+            let mut pixels_ptr: *mut c_void = ptr::null_mut();
+            if ahb_lock(
+                ahb,
+                AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN,
+                -1,
+                ptr::null(),
+                &mut pixels_ptr,
+            ) != 0
+                || pixels_ptr.is_null()
+            {
+                ahb_release(ahb);
+                delete(decoder);
+                return None;
+            }
+
+            let dec_rc = decode(decoder, pixels_ptr, stride_bytes, total_size);
+            let _ = ahb_unlock(ahb, ptr::null_mut());
+            delete(decoder);
+
+            if dec_rc != 0 {
+                ahb_release(ahb);
+                return None;
+            }
+
+            Some((ahb, dst_w, dst_h, orig_w, orig_h))
+        }
+    }
+
+    unsafe fn upload_rgba_to_ahb(
+        rgba: &[u8],
+        w: u32,
+        h: u32,
+        ahb_alloc: FnAhbAllocate,
+        ahb_desc: FnAhbDescribe,
+        ahb_lock: FnAhbLock,
+        ahb_unlock: FnAhbUnlock,
+        ahb_release: FnAhbRelease,
+    ) -> Option<*mut AHardwareBuffer> {
+        unsafe {
+            let desc = AHardwareBuffer_Desc {
+                width: w,
+                height: h,
+                layers: 1,
+                format: AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
+                usage: AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN
+                    | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
+                stride: 0,
+                rfu0: 0,
+                rfu1: 0,
+            };
+            let mut ahb: *mut AHardwareBuffer = ptr::null_mut();
+            if ahb_alloc(&desc, &mut ahb) != 0 || ahb.is_null() {
+                return None;
+            }
+            let mut actual_desc: AHardwareBuffer_Desc = std::mem::zeroed();
+            ahb_desc(ahb, &mut actual_desc);
+            let dst_stride = (actual_desc.stride.max(w) as usize) * 4;
+            let src_stride = (w as usize) * 4;
+
+            let mut pixels_ptr: *mut c_void = ptr::null_mut();
+            if ahb_lock(
+                ahb,
+                AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN,
+                -1,
+                ptr::null(),
+                &mut pixels_ptr,
+            ) != 0
+                || pixels_ptr.is_null()
+            {
+                ahb_release(ahb);
+                return None;
+            }
+
+            let dst_base = pixels_ptr as *mut u8;
+            for y in 0..h as usize {
+                ptr::copy_nonoverlapping(
+                    rgba.as_ptr().add(y * src_stride),
+                    dst_base.add(y * dst_stride),
+                    src_stride,
+                );
+            }
+            let _ = ahb_unlock(ahb, ptr::null_mut());
+            Some(ahb)
+        }
+    }
+
+    pub fn decode_via_aimagedecoder_rgba(path: &str, max_dim: u32) -> io::Result<DecodedImage> {
+        let file = File::open(path)?;
+        decode_fd_via_aimagedecoder_rgba(file.as_raw_fd(), max_dim)
+    }
+
+    pub fn decode_fd_via_aimagedecoder_rgba(raw_fd: i32, max_dim: u32) -> io::Result<DecodedImage> {
+        unsafe {
+            let lib_gfx = libc::dlopen(
+                CStr::from_bytes_with_nul(b"libjnigraphics.so\0")
+                    .unwrap()
+                    .as_ptr(),
+                libc::RTLD_NOW,
+            );
+            if lib_gfx.is_null() {
+                return Err(io::Error::new(io::ErrorKind::Unsupported, "No libjnigraphics"));
+            }
+            let create_fd: FnCreateFromFd = sym(lib_gfx, b"AImageDecoder_createFromFd\0")
+                .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "API < 30"))?;
+            let get_header: FnGetHeaderInfo = sym(lib_gfx, b"AImageDecoder_getHeaderInfo\0")
+                .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "API < 30"))?;
+            let get_w: FnGetWidth = sym(lib_gfx, b"AImageDecoderHeaderInfo_getWidth\0")
+                .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "API < 30"))?;
+            let get_h: FnGetHeight = sym(lib_gfx, b"AImageDecoderHeaderInfo_getHeight\0")
+                .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "API < 30"))?;
+            let set_size: FnSetTargetSize = sym(lib_gfx, b"AImageDecoder_setTargetSize\0")
+                .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "API < 30"))?;
+            let set_fmt: FnSetBitmapFormat =
+                sym(lib_gfx, b"AImageDecoder_setAndroidBitmapFormat\0")
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "API < 30"))?;
+            let decode: FnDecodeImage = sym(lib_gfx, b"AImageDecoder_decodeImage\0")
+                .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "API < 30"))?;
+            let delete: FnDelete = sym(lib_gfx, b"AImageDecoder_delete\0")
+                .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "API < 30"))?;
+
+            let dup_fd = libc::dup(raw_fd);
+            if dup_fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let _ = libc::lseek(dup_fd, 0, libc::SEEK_SET);
+            let owned = File::from_raw_fd(dup_fd);
+
+            let mut decoder: *mut AImageDecoder = ptr::null_mut();
+            if create_fd(owned.as_raw_fd(), &mut decoder) != 0 || decoder.is_null() {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "AImageDecoder failed"));
+            }
+            let header = get_header(decoder);
+            let orig_w = get_w(header).max(1) as u32;
+            let orig_h = get_h(header).max(1) as u32;
+            let (dst_w, dst_h) = if max_dim > 0 && (orig_w > max_dim || orig_h > max_dim) {
+                if orig_w >= orig_h {
+                    (max_dim, ((orig_h as u64 * max_dim as u64) / orig_w as u64).max(1) as u32)
+                } else {
+                    (((orig_w as u64 * max_dim as u64) / orig_h as u64).max(1) as u32, max_dim)
+                }
+            } else {
+                (orig_w, orig_h)
+            };
+
+            let _ = set_fmt(decoder, ANDROID_BITMAP_FORMAT_RGBA_8888);
+            let _ = set_size(decoder, dst_w as i32, dst_h as i32);
+            let stride = (dst_w as usize) * 4;
+            let mut rgba = vec![0u8; stride * (dst_h as usize)];
+            let rc = decode(decoder, rgba.as_mut_ptr() as *mut c_void, stride, rgba.len());
+            delete(decoder);
+            if rc != 0 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "AImageDecoder decode error"));
+            }
+
+            Ok(DecodedImage {
+                width: dst_w,
+                height: dst_h,
+                orig_width: orig_w,
+                orig_height: orig_h,
+                rgba,
+                decoder_name: "NDK AImageDecoder",
+                decode_micros: 0,
+                from_cache: false,
+            })
+        }
+    }
+}

@@ -1,0 +1,59 @@
+[package]
+name = "velox-core"
+version = "1.0.0"
+edition = "2024"
+description = "Ultra-fast zero-copy Rust I/O, SIMD indexing, Office/PDF/Image/Text viewer & search core for VeloxFiles Android"
+
+[lib]
+name = "velox_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Internal workspace crates linked statically into single `libvelox_core.so`
+velox-sheet = { path = "../velox-sheet" }
+velox-doclayout = { path = "../velox-doclayout" }
+
+# Zero-copy JNI bridge
+jni = "0.22"
+
+# Parallel CPU execution & UFS worker pool
+rayon = "1.12"
+crossbeam-channel = "0.5.17"
+radsort = "0.1"
+
+# Massive text/binary mmap + ARM NEON SIMD scanning + Regex search
+memmap2 = "0.9.12"
+memchr = "2.8"
+regex = "1.13"
+
+# Ultra-fast pure-Rust image decoders (SIMD JPEG, NEON PNG, WebP/GIF/BMP/ICO)
+zune-jpeg = "0.5"
+png = "0.18"
+image = { version = "0.25.10", default-features = false, features = ["webp", "gif", "bmp", "ico"] }
+
+# Pure-Rust PDF renderer (shares `vello_cpu` with `velox-doclayout`!)
+hayro = { version = "0.9", features = ["embed-fonts"] }
+
+# Packed thumbnail KV cache (100% pure Rust ACID DB + fastest pure-Rust LZ4)
+redb = "5.0"
+lz4_flex = "0.14"
+
+# Pure-Rust full-text global search index (LZ4 + mmap)
+tantivy = { version = "0.27", default-features = false, features = ["mmap", "lz4-compression"] }
+
+# Logging & FFI
+log = "0.4.35"
+libc = "0.2.191"
+once_cell = "1.21"
+parking_lot = "0.13"
+thiserror = "2.0.21"
+
+[target.'cfg(any(target_os = "android", target_os = "linux"))'.dependencies]
+rustix = { version = "1.1", features = ["event", "fs", "process", "thread", "time"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = "0.15"
+ndk-sys = "0.6"
+
+[dev-dependencies]
+tempfile = "3.27"
