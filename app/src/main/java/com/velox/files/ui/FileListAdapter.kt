@@ -25,6 +25,15 @@ class FileListAdapter(
 
     companion object {
         private const val WINDOW_SIZE = 96
+        private const val PAYLOAD_SELECTION = "sel"
+        private const val TYPE_LIST = 0
+        private const val TYPE_GRID = 1
+
+        fun supportsThumb(category: Int): Boolean =
+            category == VeloxNative.CAT_IMAGE ||
+                category == VeloxNative.CAT_VIDEO ||
+                category == VeloxNative.CAT_PDF ||
+                category == VeloxNative.CAT_APK
     }
 
     private var sessionId: Long = 0L
@@ -35,15 +44,36 @@ class FileListAdapter(
     private var reusableWindowBuf: ByteBuffer =
         ByteBuffer.allocateDirect(64 * 1024).order(ByteOrder.LITTLE_ENDIAN)
 
-    // Global Tantivy search results mode
+    data class VirtualArchiveEntry(
+        val id: Int,
+        val name: String,
+        val innerPath: String,
+        val isDir: Boolean,
+        val size: Long,
+        val category: Int
+    )
+
+    // Global Tantivy search results mode & virtual archive browsing mode
     private var globalMode: Boolean = false
     private var globalItems: List<GlobalSearchItem> = emptyList()
+    private var archiveMode: Boolean = false
+    private var archiveItems: List<VirtualArchiveEntry> = emptyList()
 
     private val selectedIds = LinkedHashSet<Int>()
     var selectionMode: Boolean = false
         private set
 
-    class RowHolder(val rowView: FastFileRowView) : RecyclerView.ViewHolder(rowView) {
+    var gridMode: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                notifyDataSetChanged()
+            }
+        }
+
+    class RowHolder(val itemRoot: android.view.View) : RecyclerView.ViewHolder(itemRoot) {
+        val rowView: FastFileRowView? = itemRoot as? FastFileRowView
+        val gridView: FastFileGridCardView? = itemRoot as? FastFileGridCardView
         var boundEntryId: Int = -1
         var boundIsDir: Boolean = false
         var boundCategory: Int = VeloxNative.CAT_BINARY
@@ -54,7 +84,9 @@ class FileListAdapter(
 
     fun attachDirectorySession(newSessionId: Long, dirPath: String, visibleCount: Int) {
         globalMode = false
+        archiveMode = false
         globalItems = emptyList()
+        archiveItems = emptyList()
         sessionId = newSessionId
         currentDirPath = dirPath
         itemCountCached = visibleCount
@@ -62,6 +94,22 @@ class FileListAdapter(
         selectionMode = false
         loadWindowFor(0)
         notifyDataSetChanged()
+    }
+
+    fun showArchiveEntries(entries: List<VirtualArchiveEntry>) {
+        globalMode = false
+        archiveMode = true
+        archiveItems = entries
+        selectedIds.clear()
+        selectionMode = false
+        notifyDataSetChanged()
+    }
+
+    fun isArchiveMode(): Boolean = archiveMode
+
+    fun getSelectedArchivePaths(): List<String> {
+        if (!archiveMode) return emptyList()
+        return archiveItems.filter { selectedIds.contains(it.id) }.map { it.innerPath }
     }
 
     fun updateVisibleCount(visibleCount: Int, anchorPosition: Int = 0) {
@@ -73,6 +121,7 @@ class FileListAdapter(
 
     fun showGlobalSearchResults(items: List<GlobalSearchItem>) {
         globalMode = true
+        archiveMode = false
         globalItems = items
         selectedIds.clear()
         selectionMode = false
@@ -88,7 +137,8 @@ class FileListAdapter(
         }
     }
 
-    fun toggleSelection(entryId: Int) {
+    fun toggleSelection(entryId: Int, adapterPos: Int = RecyclerView.NO_POSITION) {
+        val wasSelectionMode = selectionMode
         if (selectedIds.contains(entryId)) {
             selectedIds.remove(entryId)
             if (selectedIds.isEmpty()) selectionMode = false
@@ -96,7 +146,11 @@ class FileListAdapter(
             selectionMode = true
             selectedIds.add(entryId)
         }
-        notifyDataSetChanged()
+        if (wasSelectionMode == selectionMode && adapterPos != RecyclerView.NO_POSITION) {
+            notifyItemChanged(adapterPos, PAYLOAD_SELECTION)
+        } else {
+            notifyDataSetChanged()
+        }
         callbacks.onSelectionChanged(selectedIds.size)
     }
 
@@ -108,7 +162,15 @@ class FileListAdapter(
     }
 
     fun selectAllVisible() {
-        if (globalMode || sessionId == 0L || itemCountCached <= 0) return
+        if (globalMode) return
+        if (archiveMode) {
+            for (item in archiveItems) selectedIds.add(item.id)
+            selectionMode = selectedIds.isNotEmpty()
+            notifyDataSetChanged()
+            callbacks.onSelectionChanged(selectedIds.size)
+            return
+        }
+        if (sessionId == 0L || itemCountCached <= 0) return
         val ids = VeloxNative.getAllVisibleEntryIds(sessionId) ?: return
         for (id in ids) {
             selectedIds.add(id)
@@ -149,20 +211,38 @@ class FileListAdapter(
         }
     }
 
-    override fun getItemCount(): Int = if (globalMode) globalItems.size else itemCountCached
+    override fun getItemCount(): Int = when {
+        globalMode -> globalItems.size
+        archiveMode -> archiveItems.size
+        else -> itemCountCached
+    }
+
+    override fun getItemViewType(position: Int): Int =
+        if (gridMode && !globalMode && !archiveMode) TYPE_GRID else TYPE_LIST
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RowHolder {
-        val view = FastFileRowView(parent.context).apply {
-            layoutParams = RecyclerView.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
+        val view: android.view.View = if (viewType == TYPE_GRID) {
+            FastFileGridCardView(parent.context).apply {
+                layoutParams = RecyclerView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            }
+        } else {
+            FastFileRowView(parent.context).apply {
+                layoutParams = RecyclerView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            }
         }
         val holder = RowHolder(view)
         view.setOnClickListener {
             if (holder.boundFullPath.isEmpty()) return@setOnClickListener
-            if (!holder.boundIsGlobal && selectionMode) {
-                toggleSelection(holder.boundEntryId)
+            val tappedIcon = (holder.rowView?.wasLastTouchOnIcon() == true) ||
+                (holder.gridView?.wasLastTouchOnIcon() == true)
+            if (!holder.boundIsGlobal && (tappedIcon || selectionMode)) {
+                toggleSelection(holder.boundEntryId, holder.bindingAdapterPosition)
             } else {
                 callbacks.onEntryClick(
                     holder.boundEntryId,
@@ -181,15 +261,51 @@ class FileListAdapter(
         return holder
     }
 
+    override fun onBindViewHolder(holder: RowHolder, position: Int, payloads: MutableList<Any>) {
+        if (payloads.isNotEmpty() && payloads.all { it == PAYLOAD_SELECTION } && !globalMode) {
+            val sel = selectedIds.contains(holder.boundEntryId)
+            holder.rowView?.setSelectionState(sel, selectionMode)
+            holder.gridView?.setSelectionState(sel, selectionMode)
+            return
+        }
+        super.onBindViewHolder(holder, position, payloads)
+    }
+
     override fun onBindViewHolder(holder: RowHolder, position: Int) {
+        if (archiveMode) {
+            val item = archiveItems.getOrNull(position) ?: return
+            val ft = if (item.isDir) VeloxNative.FTYPE_DIR else VeloxNative.FTYPE_FILE
+            val sub = if (item.isDir) "Carpeta en archivo" else Formatters.formatBytes(item.size)
+            holder.boundEntryId = item.id
+            holder.boundIsDir = item.isDir
+            holder.boundCategory = item.category
+            holder.boundName = item.name
+            holder.boundFullPath = item.innerPath
+            holder.boundIsGlobal = false
+            holder.rowView?.bind(
+                entryId = item.id,
+                fullPath = item.innerPath,
+                name = item.name,
+                size = item.size,
+                mtime = 0L,
+                fileType = ft,
+                category = item.category,
+                statState = VeloxNative.STAT_READY,
+                flags = 0,
+                thumb = null,
+                selected = selectedIds.contains(item.id),
+                inSelectionMode = selectionMode,
+                customSubtitle = sub
+            )
+            return
+        }
         if (globalMode) {
             val item = globalItems.getOrNull(position) ?: return
             val ft = if (item.isDir) VeloxNative.FTYPE_DIR else VeloxNative.FTYPE_FILE
             val parentDir = item.path.substringBeforeLast('/', "")
             val sub = if (item.isDir) parentDir else "${Formatters.formatBytes(item.size)} • $parentDir"
-            val cachedThumb = if (!item.isDir && item.category == VeloxNative.CAT_IMAGE) {
-                ThumbnailLoader.getCached(item.path)
-            } else null
+            val wantsThumb = !item.isDir && supportsThumb(item.category)
+            val cachedThumb = if (wantsThumb) ThumbnailLoader.getCached(item.path) else null
 
             holder.boundEntryId = position
             holder.boundIsDir = item.isDir
@@ -198,7 +314,7 @@ class FileListAdapter(
             holder.boundFullPath = item.path
             holder.boundIsGlobal = true
 
-            holder.rowView.bind(
+            holder.rowView?.bind(
                 entryId = position,
                 fullPath = item.path,
                 name = item.name,
@@ -213,9 +329,9 @@ class FileListAdapter(
                 inSelectionMode = false,
                 customSubtitle = sub
             )
-            if (!item.isDir && item.category == VeloxNative.CAT_IMAGE && cachedThumb == null) {
-                ThumbnailLoader.requestThumbnail(item.path) { loadedPath, bmp ->
-                    holder.rowView.setThumbnailIfMatching(loadedPath, bmp)
+            if (wantsThumb && cachedThumb == null) {
+                ThumbnailLoader.requestSmartThumbnail(holder.itemRoot.context, item.path, item.category) { loadedPath, bmp ->
+                    holder.rowView?.setThumbnailIfMatching(loadedPath, bmp)
                 }
             }
             return
@@ -245,11 +361,11 @@ class FileListAdapter(
         holder.boundFullPath = fullPath
         holder.boundIsGlobal = false
 
-        val cachedThumb = if (!isDir && category == VeloxNative.CAT_IMAGE) {
-            ThumbnailLoader.getCached(fullPath)
-        } else null
+        val wantsThumb = !isDir && supportsThumb(category)
+        val cachedThumb = if (wantsThumb) ThumbnailLoader.getCached(fullPath) else null
+        val isSel = selectedIds.contains(entryId)
 
-        holder.rowView.bind(
+        holder.rowView?.bind(
             entryId = entryId,
             fullPath = fullPath,
             name = name,
@@ -260,13 +376,25 @@ class FileListAdapter(
             statState = statState,
             flags = flags,
             thumb = cachedThumb,
-            selected = selectedIds.contains(entryId),
+            selected = isSel,
             inSelectionMode = selectionMode
         )
-
-        if (!isDir && category == VeloxNative.CAT_IMAGE && cachedThumb == null) {
-            ThumbnailLoader.requestThumbnail(fullPath) { loadedPath, bmp ->
-                holder.rowView.setThumbnailIfMatching(loadedPath, bmp)
+        holder.gridView?.bind(
+            fullPath = fullPath,
+            name = name,
+            size = size,
+            fileType = fileType,
+            category = category,
+            statState = statState,
+            flags = flags,
+            thumb = cachedThumb,
+            selected = isSel,
+            inSelectionMode = selectionMode
+        )
+        if (wantsThumb && cachedThumb == null) {
+            ThumbnailLoader.requestSmartThumbnail(holder.itemRoot.context, fullPath, category) { loadedPath, bmp ->
+                holder.rowView?.setThumbnailIfMatching(loadedPath, bmp)
+                holder.gridView?.setThumbnailIfMatching(loadedPath, bmp)
             }
         }
     }

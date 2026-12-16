@@ -54,18 +54,27 @@ class TextViewerActivity : AppCompatActivity() {
     }
 
     private lateinit var canvasView: FastTextCanvasView
+    private lateinit var markdownScrollView: android.widget.ScrollView
+    private lateinit var markdownTextView: TextView
+    private lateinit var inlineEditorScroll: android.widget.ScrollView
+    private lateinit var inlineEditor: EditText
+    private lateinit var editorActionBar: LinearLayout
     private lateinit var scrubberView: DocumentScrubberView
     private lateinit var floatingTopBar: FloatingTopBar
     private lateinit var floatingDock: FloatingDock
     private lateinit var wrapDockBtn: FloatingDockButton
     private lateinit var modeDockBtn: FloatingDockButton
     private lateinit var searchDockBtn: FloatingDockButton
+    private var mdDockBtn: FloatingDockButton? = null
     private lateinit var searchCapsule: FloatingSearchCapsule
     private lateinit var searchInput: EditText
     private lateinit var searchResultText: TextView
 
     private var chromeVisible: Boolean = true
     private var topBarHeightEstimatePx = 0
+    private var isMarkdownFile: Boolean = false
+    private var markdownPreviewActive: Boolean = false
+    private var isInlineEditing: Boolean = false
 
     private var source: OpenedSource? = null
     private var docId: Long = 0L
@@ -97,6 +106,8 @@ class TextViewerActivity : AppCompatActivity() {
             return
         }
         val startHex = intent.getBooleanExtra(EXTRA_HEX_MODE, false)
+        val dispLower = source?.displayName?.lowercase().orEmpty()
+        isMarkdownFile = !startHex && (dispLower.endsWith(".md") || dispLower.endsWith(".markdown"))
 
         buildUi()
         openMappedFile(startHex)
@@ -121,6 +132,9 @@ class TextViewerActivity : AppCompatActivity() {
 
         // 1. Edge-to-Edge Canvas + Floating Scrubber
         canvasView = FastTextCanvasView(this).apply {
+            showLineNumbers = VeloxPrefs.showLineNumbers(this@TextViewerActivity)
+            syntaxHighlightEnabled = VeloxPrefs.syntaxHighlight(this@TextViewerActivity)
+            setWordWrap(VeloxPrefs.defaultWordWrap(this@TextViewerActivity))
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -135,8 +149,72 @@ class TextViewerActivity : AppCompatActivity() {
                     toggleChrome()
                 }
             }
+            onLineLongPress = { lineNum, text ->
+                val cm = getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("Línea ${lineNum + 1}", text))
+                Toast.makeText(this@TextViewerActivity, "Línea ${lineNum + 1} copiada", Toast.LENGTH_SHORT).show()
+            }
         }
         root.addView(canvasView)
+
+        // 1b. Full-screen Markdown rendered preview (for .md / .markdown files)
+        markdownTextView = TextView(this).apply {
+            setTextColor(FloatingPalette.TEXT_PRIMARY)
+            setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15f)
+            setLineSpacing(4f * dp, 1.18f)
+            setTextIsSelectable(true)
+            setPadding(18.dpPx(), 78.dpPx(), 18.dpPx(), 104.dpPx())
+            setOnClickListener { toggleChrome() }
+        }
+        markdownScrollView = android.widget.ScrollView(this).apply {
+            visibility = View.GONE
+            setBackgroundColor(FloatingPalette.BG)
+            addView(
+                markdownTextView,
+                ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+        root.addView(
+            markdownScrollView,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        // 1c. Full-screen direct inline text editor (no tiny popup!)
+        inlineEditor = EditText(this).apply {
+            setTextColor(FloatingPalette.TEXT_PRIMARY)
+            setHintTextColor(FloatingPalette.TEXT_SECONDARY)
+            setBackgroundColor(FloatingPalette.BG)
+            typeface = android.graphics.Typeface.MONOSPACE
+            setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            gravity = Gravity.TOP or Gravity.START
+            setPadding(16.dpPx(), 78.dpPx(), 16.dpPx(), 110.dpPx())
+            isVerticalScrollBarEnabled = false
+        }
+        inlineEditorScroll = android.widget.ScrollView(this).apply {
+            visibility = View.GONE
+            isFillViewport = true
+            setBackgroundColor(FloatingPalette.BG)
+            addView(
+                inlineEditor,
+                ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+        root.addView(
+            inlineEditorScroll,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
 
         scrubberView = DocumentScrubberView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
@@ -224,12 +302,76 @@ class TextViewerActivity : AppCompatActivity() {
         // 4. Floating Bottom Tool Dock
         floatingDock = FloatingDock(this).apply {
             searchDockBtn = addAction(FloatingIcon.SEARCH, "Buscar") { toggleSearchBar() }
+            if (isMarkdownFile) {
+                mdDockBtn = addAction(FloatingIcon.VIEW_MODE, "Texto") { toggleMarkdownPreview() }
+            }
             wrapDockBtn = addAction(FloatingIcon.WRAP, "Ajuste") { toggleWordWrap() }
             modeDockBtn = addAction(FloatingIcon.HEX, "Binario") { toggleHexMode() }
+            if (source?.path != null) {
+                addAction(FloatingIcon.EDIT, "Editar") { enterDirectFullScreenEdit() }
+            }
             addAction(FloatingIcon.JUMP, "Ir a") { showJumpDialog() }
         }
         root.addView(
             floatingDock,
+            FloatingMenuKit.bottomFloatingDockLayoutParams(this, bottomMarginDp = 14)
+        )
+
+        // 4b. Floating Save/Cancel Pill Bar for Direct Full-Screen Editing
+        editorActionBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            elevation = 12f * dp
+            visibility = View.GONE
+            background = FloatingMenuKit.createCapsuleBackground(
+                this@TextViewerActivity,
+                FloatingPalette.DOCK_ELEVATED,
+                FloatingPalette.DOCK_BORDER,
+                radiusDp = 24f,
+                strokeDp = 1f
+            )
+            setPadding(10.dpPx(), 6.dpPx(), 10.dpPx(), 6.dpPx())
+        }
+        val cancelEditBtn = TextView(this).apply {
+            text = "Cancelar"
+            setTextColor(FloatingPalette.TEXT_PRIMARY)
+            setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setPadding(16.dpPx(), 9.dpPx(), 16.dpPx(), 9.dpPx())
+            background = FloatingMenuKit.createInteractivePillDrawable(
+                this@TextViewerActivity,
+                FloatingPalette.CHIP_BG,
+                android.graphics.Color.TRANSPARENT,
+                radiusDp = 18f,
+                strokeDp = 0f
+            )
+            setOnClickListener { exitDirectEdit(save = false) }
+        }
+        val saveEditBtn = TextView(this).apply {
+            text = "Guardar cambios"
+            setTextColor(0xFF04131D.toInt())
+            setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setPadding(18.dpPx(), 9.dpPx(), 18.dpPx(), 9.dpPx())
+            background = FloatingMenuKit.createInteractivePillDrawable(
+                this@TextViewerActivity,
+                FloatingPalette.ACCENT,
+                android.graphics.Color.TRANSPARENT,
+                radiusDp = 18f,
+                strokeDp = 0f
+            )
+            setOnClickListener { exitDirectEdit(save = true) }
+        }
+        editorActionBar.addView(cancelEditBtn)
+        editorActionBar.addView(
+            saveEditBtn,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = 10.dpPx() }
+        )
+        root.addView(
+            editorActionBar,
             FloatingMenuKit.bottomFloatingDockLayoutParams(this, bottomMarginDp = 14)
         )
 
@@ -247,8 +389,13 @@ class TextViewerActivity : AppCompatActivity() {
             (floatingDock.layoutParams as FrameLayout.LayoutParams).bottomMargin = imeBottom + 14.dpPx()
             floatingDock.requestLayout()
 
+            (editorActionBar.layoutParams as FrameLayout.LayoutParams).bottomMargin = imeBottom + 14.dpPx()
+            editorActionBar.requestLayout()
+
             canvasView.setPadding(0, top + 62.dpPx(), 0, 0)
             canvasView.setBottomContentInset((bottom + 90.dpPx()).toFloat())
+            markdownTextView.setPadding(18.dpPx(), top + 74.dpPx(), 18.dpPx(), bottom + 96.dpPx())
+            inlineEditor.setPadding(16.dpPx(), top + 74.dpPx(), 16.dpPx(), imeBottom + 84.dpPx())
             scrubberView.setPadding(0, top + 64.dpPx(), 0, bottom + 82.dpPx())
         }
     }
@@ -293,6 +440,12 @@ class TextViewerActivity : AppCompatActivity() {
             canvasView.bindDocument(docId, fileSize, lineCount, useHex)
             scrubberView.setScrubEnabled(true)
             updateSubtitle(info)
+
+            if (isMarkdownFile && !useHex && fileSize <= 2 * 1024 * 1024L &&
+                VeloxPrefs.renderMarkdownByDefault(this@TextViewerActivity)
+            ) {
+                loadAndShowMarkdownPreview()
+            }
 
             if (!isComplete) {
                 launch {
@@ -472,30 +625,128 @@ class TextViewerActivity : AppCompatActivity() {
         updateSearchCounter(st?.getOrNull(1) == 1L)
     }
 
+    private fun loadAndShowMarkdownPreview() {
+        val id = docId
+        val path = source?.path
+        lifecycleScope.launch {
+            val rendered = withContext(Dispatchers.IO) {
+                val raw = if (path != null) {
+                    try { java.io.File(path).readText(Charsets.UTF_8) } catch (_: Throwable) { null }
+                } else if (id != 0L) {
+                    VeloxNative.readTextLines(id, 0, 4000, 262_144)?.joinToString("\n")
+                } else null
+                raw?.let { MarkdownRenderer.render(it) }
+            } ?: return@launch
+            markdownTextView.text = rendered
+            markdownPreviewActive = true
+            canvasView.visibility = View.GONE
+            scrubberView.visibility = View.GONE
+            markdownScrollView.visibility = View.VISIBLE
+            mdDockBtn?.setLabel("Código")
+            mdDockBtn?.setActive(true)
+        }
+    }
+
+    private fun toggleMarkdownPreview() {
+        if (markdownPreviewActive) {
+            markdownPreviewActive = false
+            markdownScrollView.visibility = View.GONE
+            canvasView.visibility = View.VISIBLE
+            scrubberView.visibility = if (chromeVisible) View.VISIBLE else View.GONE
+            mdDockBtn?.setLabel("MD")
+            mdDockBtn?.setActive(false)
+        } else {
+            loadAndShowMarkdownPreview()
+        }
+    }
+
+    private fun enterDirectFullScreenEdit() {
+        val path = source?.path ?: return
+        val file = java.io.File(path)
+        if (!file.exists() || !file.canWrite()) {
+            Toast.makeText(this, "Este archivo es de solo lectura", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (file.length() > 2 * 1024 * 1024L) {
+            Toast.makeText(this, "La edición directa está limitada a archivos de hasta 2 MB", Toast.LENGTH_LONG).show()
+            return
+        }
+        lifecycleScope.launch {
+            val content = withContext(Dispatchers.IO) {
+                try { file.readText(Charsets.UTF_8) } catch (_: Throwable) { null }
+            }
+            if (content == null) {
+                Toast.makeText(this@TextViewerActivity, "No se pudo leer el archivo para editar", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            isInlineEditing = true
+            inlineEditor.setText(content)
+            canvasView.visibility = View.GONE
+            markdownScrollView.visibility = View.GONE
+            scrubberView.visibility = View.GONE
+            searchCapsule.visibility = View.GONE
+            floatingDock.visibility = View.GONE
+            inlineEditorScroll.visibility = View.VISIBLE
+            editorActionBar.visibility = View.VISIBLE
+            floatingTopBar.setSubtitle("Editando directamente…")
+            inlineEditor.requestFocus()
+        }
+    }
+
+    private fun exitDirectEdit(save: Boolean) {
+        if (!isInlineEditing) return
+        if (!save) {
+            isInlineEditing = false
+            inlineEditorScroll.visibility = View.GONE
+            editorActionBar.visibility = View.GONE
+            floatingDock.visibility = View.VISIBLE
+            if (markdownPreviewActive) {
+                markdownScrollView.visibility = View.VISIBLE
+            } else {
+                canvasView.visibility = View.VISIBLE
+                scrubberView.visibility = View.VISIBLE
+            }
+            lastInfo?.let { updateSubtitle(it) }
+            return
+        }
+        val path = source?.path ?: return
+        val updated = inlineEditor.text?.toString() ?: ""
+        lifecycleScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                try {
+                    java.io.File(path).writeText(updated, Charsets.UTF_8)
+                    true
+                } catch (_: Throwable) { false }
+            }
+            if (ok) {
+                Toast.makeText(this@TextViewerActivity, "Cambios guardados", Toast.LENGTH_SHORT).show()
+                recreate()
+            } else {
+                Toast.makeText(this@TextViewerActivity, "Error al guardar cambios", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
     private fun showJumpDialog() {
         val isHex = canvasView.isHexMode()
-        val input = EditText(this).apply {
-            hint = if (isHex) "Offset en bytes (ej. 0x1000 o 4096)" else "Número de línea (1..)"
-            setSingleLine(true)
-        }
-        AlertDialog.Builder(this)
-            .setTitle(if (isHex) "Ir a posición" else "Ir a línea")
-            .setView(input)
-            .setPositiveButton("Ir") { _, _ ->
-                val raw = input.text.toString().trim()
-                if (isHex) {
-                    val off = if (raw.startsWith("0x", true)) {
-                        raw.substring(2).toLongOrNull(16)
-                    } else {
-                        raw.toLongOrNull()
-                    }
-                    if (off != null) canvasView.jumpToByteOffset(off)
+        FloatingMenuKit.showFloatingInput(
+            context = this,
+            title = if (isHex) "Ir a posición" else "Ir a línea",
+            hint = if (isHex) "Offset en bytes (ej. 0x1000 o 4096)" else "Número de línea (1..)",
+            positiveLabel = "Ir"
+        ) { rawStr ->
+            val raw = rawStr.trim()
+            if (isHex) {
+                val off = if (raw.startsWith("0x", true)) {
+                    raw.substring(2).toLongOrNull(16)
                 } else {
-                    val line = raw.toLongOrNull()
-                    if (line != null) canvasView.jumpToLine((line - 1L).coerceAtLeast(0L))
+                    raw.toLongOrNull()
                 }
+                if (off != null) canvasView.jumpToByteOffset(off)
+            } else {
+                val line = raw.toLongOrNull()
+                if (line != null) canvasView.jumpToLine((line - 1L).coerceAtLeast(0L))
             }
-            .setNegativeButton("Cancelar", null)
-            .show()
+        }
     }
 }

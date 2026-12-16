@@ -3,6 +3,7 @@
 
 use crate::{CellEntry, SparseSheet, ALIGN_LEFT, ALIGN_RIGHT, CELL_NUMBER, CELL_TEXT};
 use encoding_rs::WINDOWS_1252;
+use std::sync::Arc;
 
 pub fn detect_csv_delimiter(sample: &[u8]) -> u8 {
     let check = &sample[..sample.len().min(8192)];
@@ -71,8 +72,8 @@ pub fn parse_csv_into_sheet(raw: &[u8], sheet_name: String) -> SparseSheet {
     let bytes = text_cow.as_bytes();
     let delim = detect_csv_delimiter(bytes);
 
-    // Parallel fast-path for large unquoted CSVs (> 2 MB) using newline-aligned rayon chunks
-    if bytes.len() >= 2 * 1024 * 1024 && !bytes.contains(&b'"') {
+    // Parallel fast-path for large unquoted CSVs (> 2 MB) using SIMD memchr quote check
+    if bytes.len() >= 2 * 1024 * 1024 && memchr::memchr(b'"', bytes).is_none() {
         return parse_unquoted_csv_parallel(bytes, delim, sheet_name);
     }
 
@@ -87,7 +88,7 @@ pub fn parse_csv_into_sheet(raw: &[u8], sheet_name: String) -> SparseSheet {
             let s = String::from_utf8_lossy(fbuf).into_owned();
             let is_num = is_likely_number(&s);
             let entry = CellEntry {
-                display: s.into_boxed_str(),
+                display: Arc::from(s),
                 formula: None,
                 kind: if is_num { CELL_NUMBER } else { CELL_TEXT },
                 align: if is_num { ALIGN_RIGHT } else { ALIGN_LEFT },
@@ -157,23 +158,21 @@ fn parse_unquoted_csv_parallel(bytes: &[u8], delim: u8, sheet_name: String) -> S
     while pos < bytes.len() {
         let mut end = (pos + TARGET_CHUNK).min(bytes.len());
         if end < bytes.len() {
-            while end < bytes.len() && bytes[end] != b'\n' {
-                end += 1;
-            }
-            if end < bytes.len() {
-                end += 1;
-            }
+            end = match memchr::memchr(b'\n', &bytes[end..]) {
+                Some(rel) => end + rel + 1,
+                None => bytes.len(),
+            };
         }
         ranges.push((pos, end));
         pos = end;
     }
 
-    // Count rows per chunk in parallel so each chunk knows its exact global starting row
+    // Count rows per chunk in parallel using SIMD memchr_iter
     let row_counts: Vec<u32> = ranges
         .par_iter()
         .map(|&(s, e)| {
             let slice = &bytes[s..e];
-            let mut n = slice.iter().filter(|&&b| b == b'\n').count() as u32;
+            let mut n = memchr::memchr_iter(b'\n', slice).count() as u32;
             if e == bytes.len() && !slice.is_empty() && *slice.last().unwrap() != b'\n' {
                 n += 1;
             }
@@ -192,30 +191,35 @@ fn parse_unquoted_csv_parallel(bytes: &[u8], delim: u8, sheet_name: String) -> S
         .par_iter()
         .zip(start_rows.par_iter())
         .map(|(&(s, e), &base_row)| {
+            let chunk = &bytes[s..e];
             let mut local = SparseSheet::new(String::new());
             let mut r = base_row;
-            for raw_line in bytes[s..e].split(|&b| b == b'\n') {
+            let mut line_start = 0usize;
+
+            let parse_line = |local: &mut SparseSheet, r: u32, raw_line: &[u8]| {
                 let line = if raw_line.last() == Some(&b'\r') {
                     &raw_line[..raw_line.len() - 1]
                 } else {
                     raw_line
                 };
                 if line.is_empty() && r >= acc {
-                    continue;
+                    return;
                 }
-                for (c_idx, field_bytes) in line.split(|&b| b == delim).enumerate() {
-                    if field_bytes.is_empty() {
-                        continue;
+                let mut col_start = 0usize;
+                let mut c_idx = 0u32;
+                let emit_field = |local: &mut SparseSheet, r: u32, c: u32, fb: &[u8]| {
+                    if fb.is_empty() {
+                        return;
                     }
-                    let txt = std::str::from_utf8(field_bytes)
+                    let txt = std::str::from_utf8(fb)
                         .map(|v| v.to_string())
-                        .unwrap_or_else(|_| String::from_utf8_lossy(field_bytes).into_owned());
+                        .unwrap_or_else(|_| String::from_utf8_lossy(fb).into_owned());
                     let is_num = is_likely_number(&txt);
                     local.insert_cell(
                         r,
-                        c_idx as u32,
+                        c,
                         CellEntry {
-                            display: txt.into_boxed_str(),
+                            display: Arc::from(txt),
                             formula: None,
                             kind: if is_num { CELL_NUMBER } else { CELL_TEXT },
                             align: if is_num { ALIGN_RIGHT } else { ALIGN_LEFT },
@@ -224,8 +228,22 @@ fn parse_unquoted_csv_parallel(bytes: &[u8], delim: u8, sheet_name: String) -> S
                             fill_argb: if r == 0 { 0xFF1F2630 } else { 0 },
                         },
                     );
+                };
+                for delim_pos in memchr::memchr_iter(delim, line) {
+                    emit_field(local, r, c_idx, &line[col_start..delim_pos]);
+                    col_start = delim_pos + 1;
+                    c_idx += 1;
                 }
+                emit_field(local, r, c_idx, &line[col_start..]);
+            };
+
+            for nl_pos in memchr::memchr_iter(b'\n', chunk) {
+                parse_line(&mut local, r, &chunk[line_start..nl_pos]);
+                line_start = nl_pos + 1;
                 r += 1;
+            }
+            if line_start < chunk.len() {
+                parse_line(&mut local, r, &chunk[line_start..]);
             }
             local
         })

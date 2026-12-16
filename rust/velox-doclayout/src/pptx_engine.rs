@@ -6,24 +6,26 @@
 
 use crate::container::{decrypt_ooxml_to_mapped, is_encrypted_ooxml, DecryptError, SafeMappedFile};
 use crate::display::{
-    decode_raster_to_pixmap, parse_css_hex_argb, DisplayDocument, DisplayPage, DrawOp,
-    PageTextMap, PathCmd, RunFontMeasurer, DEFAULT_PAGE_GAP_PT,
+    build_text_run_op, parse_css_hex_argb, parse_svg_once, DecodedImageCache, DisplayDocument,
+    DisplayPage, DrawOp, LazyImage, PageTextMap, PathCmd, RunFontMeasurer,
+    DEFAULT_IMAGE_CACHE_BUDGET_BYTES, DEFAULT_PAGE_GAP_PT,
 };
-use crate::docx_engine::{record_text_boxes, DocOpenError};
-use crate::fonts::FontStore;
+use crate::docx_engine::DocOpenError;
+use crate::fonts::{FontBytes, FontStore};
 use ooxml_drawingml::{
     resolve_color_value_to_hex_with_theme, ColorValue, GeometryPathCommand, ShapeFill,
     ShapeOutline, Theme,
 };
+use parking_lot::RwLock;
 use pptx_parse::{
     master_for_layout, parse_pptx_with_limits, slide_theme, Bullet, GraphicFrame, GraphicFrameData,
     ParseLimits, Picture, PptxPackage, Shape, ShapeNode, ShapeTransform, Slide, SlideLayout,
     SlideMaster, Table, TextBody, TextCaps,
 };
+use rayon::prelude::*;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
-use vello_cpu::Pixmap;
 
 const EMU_PER_PT: f64 = 12_700.0;
 
@@ -72,7 +74,8 @@ pub fn open_pptx_bytes(
     let pkg = parse_pptx_with_limits(data, &ParseLimits::default())
         .map_err(|e| DocOpenError::InvalidFormat(format!("PPTX parse error: {e}")))?;
 
-    let mut media_cache: HashMap<String, Arc<Pixmap>> = HashMap::new();
+    let media_cache: RwLock<HashMap<String, LazyImage>> = RwLock::new(HashMap::new());
+    let image_lru = Arc::new(DecodedImageCache::new(DEFAULT_IMAGE_CACHE_BUDGET_BYTES));
     let slide_w_pt = if pkg.presentation.width_emu > 0 {
         (pkg.presentation.width_emu as f64 / EMU_PER_PT) as f32
     } else {
@@ -84,124 +87,39 @@ pub fn open_pptx_bytes(
         540.0
     };
 
-    let mut pages = Vec::with_capacity(pkg.slides.len().max(1));
-
-    for (slide_idx, slide) in pkg.slides.iter().enumerate() {
-        let layout = slide
-            .layout_part_path
-            .as_deref()
-            .and_then(|lp| pkg.layouts.iter().find(|l| l.part_path == lp));
-        let master = layout
-            .and_then(|l| master_for_layout(&pkg, Some(l)))
-            .or_else(|| pkg.masters.first());
-        let resolved_theme = slide_theme(&pkg, Some(&slide.part_path), slide.layout_part_path.as_deref());
-        let theme = Some(&resolved_theme);
-        let theme_xml_str = master
-            .and_then(|m| m.theme_part_path.as_deref())
-            .or_else(|| pkg.themes.first().map(|t| t.part_path.as_str()))
-            .and_then(|tp| pkg.part_bytes(tp))
-            .and_then(|b| std::str::from_utf8(b).ok());
-
-        let mut ops = Vec::new();
-        let mut text_map = PageTextMap::default();
-
-        // 1. Resolve background cascade (Slide -> Layout -> Master -> White)
-        let bg_fill = slide
-            .background
-            .as_ref()
-            .or_else(|| layout.and_then(|l| l.background.as_ref()))
-            .or_else(|| master.and_then(|m| m.background.as_ref()));
-        let bg_argb = bg_fill
-            .and_then(|f| resolve_fill_argb(f, theme))
-            .unwrap_or(0xFFFFFFFF);
-
-        // Background picture if any
-        let bg_pic = slide
-            .background_picture
-            .as_deref()
-            .or_else(|| layout.and_then(|l| l.background_picture.as_deref()))
-            .or_else(|| master.and_then(|m| m.background_picture.as_deref()));
-        if let Some(bp) = bg_pic {
-            if let Some(mp) = &bp.media_part_path {
-                if let Some(pm) = load_media_pixmap(&pkg, mp, &mut media_cache) {
-                    ops.push(DrawOp::RasterImage {
-                        x: 0.0,
-                        y: 0.0,
-                        w: slide_w_pt,
-                        h: slide_h_pt,
-                        pixmap: pm,
-                        crop: [
-                            bp.crop.left as f32 / 100_000.0,
-                            bp.crop.top as f32 / 100_000.0,
-                            bp.crop.right as f32 / 100_000.0,
-                            bp.crop.bottom as f32 / 100_000.0,
-                        ],
-                        rotation_deg: 0.0,
-                        flip_h: false,
-                        flip_v: false,
-                    });
-                }
-            }
-        }
-
-        let mut ctx = SlideLowerCtx {
-            pkg: &pkg,
-            slide,
-            layout,
-            master,
-            theme,
-            theme_xml: theme_xml_str,
-            slide_num: (pkg.presentation.first_slide_num as usize + slide_idx),
-            media_cache: &mut media_cache,
-            ops: &mut ops,
-            text_map: &mut text_map,
-        };
-
-        // 2. Render decorative non-placeholder shapes from Master & Layout if show_master_shapes
-        if slide.show_master_shapes {
-            if let Some(m) = master {
-                for node in &m.shapes {
-                    if !is_placeholder_node(node) {
-                        ctx.lower_node(node, None);
-                    }
-                }
-            }
-            if let Some(l) = layout {
-                for node in &l.shapes {
-                    if !is_placeholder_node(node) {
-                        ctx.lower_node(node, None);
-                    }
-                }
-            }
-        }
-
-        // 3. Render Slide shapes in z-order
-        for node in &slide.shapes {
-            ctx.lower_node(node, None);
-        }
-
-        // Subtle border around slide canvas
-        ops.push(DrawOp::StrokeRect {
-            x: 0.0,
-            y: 0.0,
-            w: slide_w_pt,
-            h: slide_h_pt,
-            argb: 0x22000000,
-            width_pt: 0.75,
-            rx: 0.0,
-            dashed: false,
-        });
-
-        pages.push(DisplayPage {
-            width_pt: slide_w_pt,
-            height_pt: slide_h_pt,
-            y_offset_pt: 0.0,
-            bg_argb,
-            ops,
-            text_map,
-            notes: slide.notes.trim().to_string(),
-        });
-    }
+    let mut pages: Vec<DisplayPage> = if pkg.slides.len() > 8 {
+        pkg.slides
+            .par_iter()
+            .enumerate()
+            .map(|(slide_idx, slide)| {
+                lower_single_slide(
+                    &pkg,
+                    slide_idx,
+                    slide,
+                    slide_w_pt,
+                    slide_h_pt,
+                    &media_cache,
+                    &image_lru,
+                )
+            })
+            .collect()
+    } else {
+        pkg.slides
+            .iter()
+            .enumerate()
+            .map(|(slide_idx, slide)| {
+                lower_single_slide(
+                    &pkg,
+                    slide_idx,
+                    slide,
+                    slide_w_pt,
+                    slide_h_pt,
+                    &media_cache,
+                    &image_lru,
+                )
+            })
+            .collect()
+    };
 
     if pages.is_empty() {
         pages.push(DisplayPage {
@@ -219,6 +137,132 @@ pub fn open_pptx_bytes(
         pages,
         DEFAULT_PAGE_GAP_PT,
     )))
+}
+
+fn lower_single_slide(
+    pkg: &PptxPackage,
+    slide_idx: usize,
+    slide: &Slide,
+    slide_w_pt: f32,
+    slide_h_pt: f32,
+    media_cache: &RwLock<HashMap<String, LazyImage>>,
+    image_lru: &Arc<DecodedImageCache>,
+) -> DisplayPage {
+    let layout = slide
+        .layout_part_path
+        .as_deref()
+        .and_then(|lp| pkg.layouts.iter().find(|l| l.part_path == lp));
+    let master = layout
+        .and_then(|l| master_for_layout(pkg, Some(l)))
+        .or_else(|| pkg.masters.first());
+    let resolved_theme = slide_theme(pkg, Some(&slide.part_path), slide.layout_part_path.as_deref());
+    let theme = Some(&resolved_theme);
+    let theme_xml_str = master
+        .and_then(|m| m.theme_part_path.as_deref())
+        .or_else(|| pkg.themes.first().map(|t| t.part_path.as_str()))
+        .and_then(|tp| pkg.part_bytes(tp))
+        .and_then(|b| std::str::from_utf8(b).ok());
+
+    let mut ops = Vec::new();
+    let mut text_map = PageTextMap::default();
+
+    // 1. Resolve background cascade (Slide -> Layout -> Master -> White)
+    let bg_fill = slide
+        .background
+        .as_ref()
+        .or_else(|| layout.and_then(|l| l.background.as_ref()))
+        .or_else(|| master.and_then(|m| m.background.as_ref()));
+    let bg_argb = bg_fill
+        .and_then(|f| resolve_fill_argb(f, theme))
+        .unwrap_or(0xFFFFFFFF);
+
+    // Background picture if any
+    let bg_pic = slide
+        .background_picture
+        .as_deref()
+        .or_else(|| layout.and_then(|l| l.background_picture.as_deref()))
+        .or_else(|| master.and_then(|m| m.background_picture.as_deref()));
+    if let Some(bp) = bg_pic {
+        if let Some(mp) = &bp.media_part_path {
+            if let Some(image) = load_media_image(pkg, mp, media_cache, image_lru) {
+                ops.push(DrawOp::RasterImage {
+                    x: 0.0,
+                    y: 0.0,
+                    w: slide_w_pt,
+                    h: slide_h_pt,
+                    image,
+                    crop: [
+                        bp.crop.left as f32 / 100_000.0,
+                        bp.crop.top as f32 / 100_000.0,
+                        bp.crop.right as f32 / 100_000.0,
+                        bp.crop.bottom as f32 / 100_000.0,
+                    ],
+                    rotation_deg: 0.0,
+                    flip_h: false,
+                    flip_v: false,
+                });
+            }
+        }
+    }
+
+    let mut ctx = SlideLowerCtx {
+        pkg,
+        slide,
+        layout,
+        master,
+        theme,
+        theme_xml: theme_xml_str,
+        slide_num: (pkg.presentation.first_slide_num as usize + slide_idx),
+        media_cache,
+        image_lru,
+        ops: &mut ops,
+        text_map: &mut text_map,
+    };
+
+    // 2. Render decorative non-placeholder shapes from Master & Layout if show_master_shapes
+    if slide.show_master_shapes {
+        if let Some(m) = master {
+            for node in &m.shapes {
+                if !is_placeholder_node(node) {
+                    ctx.lower_node(node, None);
+                }
+            }
+        }
+        if let Some(l) = layout {
+            for node in &l.shapes {
+                if !is_placeholder_node(node) {
+                    ctx.lower_node(node, None);
+                }
+            }
+        }
+    }
+
+    // 3. Render Slide shapes in z-order
+    for node in &slide.shapes {
+        ctx.lower_node(node, None);
+    }
+
+    // Subtle border around slide canvas
+    ops.push(DrawOp::StrokeRect {
+        x: 0.0,
+        y: 0.0,
+        w: slide_w_pt,
+        h: slide_h_pt,
+        argb: 0x22000000,
+        width_pt: 0.75,
+        rx: 0.0,
+        dashed: false,
+    });
+
+    DisplayPage {
+        width_pt: slide_w_pt,
+        height_pt: slide_h_pt,
+        y_offset_pt: 0.0,
+        bg_argb,
+        ops,
+        text_map,
+        notes: slide.notes.trim().to_string(),
+    }
 }
 
 fn is_placeholder_node(node: &ShapeNode) -> bool {
@@ -259,7 +303,8 @@ struct SlideLowerCtx<'a> {
     theme: Option<&'a Theme>,
     theme_xml: Option<&'a str>,
     slide_num: usize,
-    media_cache: &'a mut HashMap<String, Arc<Pixmap>>,
+    media_cache: &'a RwLock<HashMap<String, LazyImage>>,
+    image_lru: &'a Arc<DecodedImageCache>,
     ops: &'a mut Vec<DrawOp>,
     text_map: &'a mut PageTextMap,
 }
@@ -406,13 +451,13 @@ impl<'a> SlideLowerCtx<'a> {
         // 2. Picture fill inside shape
         if let Some(pf) = sh.picture_fill.as_deref() {
             if let Some(mp) = &pf.media_part_path {
-                if let Some(pm) = load_media_pixmap(self.pkg, mp, self.media_cache) {
+                if let Some(image) = load_media_image(self.pkg, mp, self.media_cache, self.image_lru) {
                     self.ops.push(DrawOp::RasterImage {
                         x,
                         y,
                         w,
                         h,
-                        pixmap: pm,
+                        image,
                         crop: [
                             pf.crop.left as f32 / 100_000.0,
                             pf.crop.top as f32 / 100_000.0,
@@ -614,24 +659,25 @@ impl<'a> SlideLowerCtx<'a> {
         // Check if SVG media
         if mp.to_ascii_lowercase().ends_with(".svg") {
             if let Some(bytes) = find_media_bytes(self.pkg, mp) {
+                let xml = String::from_utf8_lossy(bytes);
                 self.ops.push(DrawOp::Svg {
                     x,
                     y,
                     w,
                     h,
-                    svg_xml: String::from_utf8_lossy(bytes).into_owned(),
+                    parsed: parse_svg_once(&xml).map(Arc::new),
                 });
             }
             return;
         }
 
-        if let Some(pm) = load_media_pixmap(self.pkg, mp, self.media_cache) {
+        if let Some(image) = load_media_image(self.pkg, mp, self.media_cache, self.image_lru) {
             self.ops.push(DrawOp::RasterImage {
                 x,
                 y,
                 w,
                 h,
-                pixmap: pm,
+                image,
                 // `PictureCrop` is in thousandths of a percent (`100_000` = 100%)
                 crop: [
                     pic.crop.left as f32 / 100_000.0,
@@ -890,7 +936,7 @@ impl<'a> SlideLowerCtx<'a> {
                     y,
                     w,
                     h,
-                    svg_xml: rendered.svg,
+                    parsed: parse_svg_once(&rendered.svg).map(Arc::new),
                 });
             }
             None => {
@@ -988,10 +1034,8 @@ impl<'a> SlideLowerCtx<'a> {
         }
         struct PptRunSeg {
             text: String,
-            family: String,
+            font_bytes: Arc<FontBytes>,
             size_pt: f32,
-            bold: bool,
-            italic: bool,
             underline: bool,
             strike: bool,
             argb: u32,
@@ -1191,10 +1235,8 @@ impl<'a> SlideLowerCtx<'a> {
                     }
                     cur_runs.push(PptRunSeg {
                         text: tok.to_string(),
-                        family: family.clone(),
+                        font_bytes: Arc::clone(&font_bytes),
                         size_pt,
-                        bold,
-                        italic,
                         underline,
                         strike,
                         argb,
@@ -1236,30 +1278,22 @@ impl<'a> SlideLowerCtx<'a> {
             let mut pen_x = line_x;
 
             for seg in line.runs {
-                self.ops.push(DrawOp::TextRun {
-                    x: pen_x,
-                    baseline_y,
-                    text: seg.text.clone(),
-                    font_family: seg.family.clone(),
-                    font_size_pt: seg.size_pt,
-                    bold: seg.bold,
-                    italic: seg.italic,
-                    underline: seg.underline,
-                    strike: seg.strike,
-                    argb: seg.argb,
-                    transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-                });
-                record_text_boxes(
-                    self.text_map,
-                    &seg.text,
+                self.ops.push(build_text_run_op(
                     pen_x,
-                    baseline_y - seg.size_pt * 0.85,
-                    baseline_y + seg.size_pt * 0.25,
-                    &seg.family,
-                    seg.bold,
-                    seg.italic,
+                    baseline_y,
+                    seg.text,
+                    &seg.font_bytes,
                     seg.size_pt,
-                );
+                    seg.underline,
+                    seg.strike,
+                    seg.argb,
+                    [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                    Some((
+                        self.text_map,
+                        baseline_y - seg.size_pt * 0.85,
+                        baseline_y + seg.size_pt * 0.25,
+                    )),
+                ));
                 pen_x += seg.width;
             }
             self.text_map.push_space_if_needed();
@@ -1330,18 +1364,23 @@ fn find_media_bytes<'a>(pkg: &'a PptxPackage, part_path: &str) -> Option<&'a [u8
     pkg.part_bytes(part_path)
 }
 
-fn load_media_pixmap(
+fn load_media_image(
     pkg: &PptxPackage,
     part_path: &str,
-    cache: &mut HashMap<String, Arc<Pixmap>>,
-) -> Option<Arc<Pixmap>> {
-    if let Some(pm) = cache.get(part_path) {
-        return Some(pm.clone());
+    cache: &RwLock<HashMap<String, LazyImage>>,
+    image_lru: &Arc<DecodedImageCache>,
+) -> Option<LazyImage> {
+    if let Some(img) = cache.read().get(part_path) {
+        return Some(img.clone());
     }
     let bytes = find_media_bytes(pkg, part_path)?;
-    let pm = decode_raster_to_pixmap(bytes)?;
-    cache.insert(part_path.to_string(), pm.clone());
-    Some(pm)
+    let img = LazyImage::from_bytes_with_cache(bytes, Arc::clone(image_lru));
+    let stored = cache
+        .write()
+        .entry(part_path.to_string())
+        .or_insert_with(|| img)
+        .clone();
+    Some(stored)
 }
 
 fn shape_affine(

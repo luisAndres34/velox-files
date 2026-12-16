@@ -86,36 +86,37 @@ class DocumentRouterActivity : AppCompatActivity() {
             setPadding(pad, pad / 2, pad, 0)
             addView(input)
         }
-        AlertDialog.Builder(this)
-            .setTitle(if (isRetry) "Contraseña incorrecta" else "Documento protegido")
-            .setMessage("Ingresa la contraseña para abrir ${src.displayName}")
-            .setView(box)
-            .setCancelable(false)
-            .setNegativeButton("Cancelar") { _, _ -> finish() }
-            .setPositiveButton("Abrir") { _, _ ->
-                val pw = input.text?.toString() ?: ""
-                val token = stagedToken
-                ioExecutor.execute {
-                    val res = VeloxNative.stageDecryptToken(token, pw)
-                    val decryptedKind = res?.getOrNull(0)?.toInt() ?: -1
-                    runOnUiThread {
-                        if (isFinishing || isDestroyed) return@runOnUiThread
-                        if (decryptedKind == -2) {
-                            promptEncryptedPassword(src, isRetry = true)
-                        } else if (decryptedKind > 0) {
-                            dispatchKind(decryptedKind, src.displayName)
-                        } else {
-                            Toast.makeText(
-                                this,
-                                "Formato protegido no compatible",
-                                Toast.LENGTH_LONG
-                            ).show()
-                            finish()
-                        }
+        com.velox.files.ui.FloatingMenuKit.showFloatingInput(
+            context = this,
+            title = if (isRetry) "Contraseña incorrecta" else "Documento protegido",
+            subtitle = "Ingresa la contraseña para abrir ${src.displayName}",
+            hint = "Contraseña del documento",
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+            positiveLabel = "Abrir",
+            cancelable = false,
+            onCancel = { finish() }
+        ) { pw ->
+            val token = stagedToken
+            ioExecutor.execute {
+                val res = VeloxNative.stageDecryptToken(token, pw)
+                val decryptedKind = res?.getOrNull(0)?.toInt() ?: -1
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (decryptedKind == -2) {
+                        promptEncryptedPassword(src, isRetry = true)
+                    } else if (decryptedKind > 0) {
+                        dispatchKind(decryptedKind, src.displayName)
+                    } else {
+                        Toast.makeText(
+                            this,
+                            "Formato protegido no compatible",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        finish()
                     }
                 }
             }
-            .show()
+        }
     }
 
     private fun dispatchKind(kind: Int, displayName: String) {

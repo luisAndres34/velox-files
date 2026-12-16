@@ -1,7 +1,17 @@
 HSPLcom/velox/files/VeloxApplication;->onCreate()V
 HSPLcom/velox/files/MainActivity;->onCreate(Landroid/os/Bundle;)V
+HSPLcom/velox/files/MainActivity;->openDirectory(Ljava/lang/String;Z)V
 HSPLcom/velox/files/nativecore/VeloxNative;-><clinit>()V
 HSPLcom/velox/files/nativecore/VeloxNative;->initEngine(Ljava/lang/String;Ljava/lang/String;)Z
+HSPLcom/velox/files/nativecore/VeloxNative;->openDirectory(Ljava/lang/String;IZZZ)J
+HSPLcom/velox/files/nativecore/VeloxNative;->statVisibleWindow(JIII)I
+HSPLcom/velox/files/nativecore/VeloxNative;->fillVisibleWindowBuffer(JIILjava/nio/ByteBuffer;)I
+HSPLcom/velox/files/nativecore/VeloxNative;->decodeThumbIntoBitmap(Ljava/lang/String;IZJLandroid/graphics/Bitmap;)I
 HSPLcom/velox/files/ui/FastFileRowView;-><init>(Landroid/content/Context;)V
 HSPLcom/velox/files/ui/FastFileRowView;->onDraw(Landroid/graphics/Canvas;)V
+HSPLcom/velox/files/ui/FastFileGridCardView;-><init>(Landroid/content/Context;)V
+HSPLcom/velox/files/ui/FastFileGridCardView;->onDraw(Landroid/graphics/Canvas;)V
+HSPLcom/velox/files/ui/FileVectorIconDrawer;-><init>(F)V
 HSPLcom/velox/files/ui/FileListAdapter;-><init>(Lcom/velox/files/ui/FileListAdapter$Callbacks;)V
+HSPLcom/velox/files/ui/FloatingTopBar;-><init>(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Lkotlin/jvm/functions/Function0;)V
+HSPLcom/velox/files/ui/FloatingDock;-><init>(Landroid/content/Context;Z)V

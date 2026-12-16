@@ -11,6 +11,7 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.text.TextUtils
+import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.Toast
@@ -31,6 +32,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -64,6 +66,12 @@ class ImageViewerActivity : AppCompatActivity() {
     private var detailJob: Job? = null
     private var lastDetailRect: Rect? = null
     private var lastDetailSample: Int = -1
+    private var animatedView: android.widget.ImageView? = null
+    private var galleryPaths: List<String> = emptyList()
+    private var galleryIndex: Int = -1
+    @Volatile private var prefetchedPath: String? = null
+    @Volatile private var prefetchedOutcome: DecodeOutcome? = null
+    private var prefetchJob: Job? = null
 
     private val dp: Float get() = resources.displayMetrics.density
     private fun Int.dpPx(): Int = (this * dp).toInt()
@@ -94,6 +102,17 @@ class ImageViewerActivity : AppCompatActivity() {
         }
         root.addView(zoomView)
 
+        animatedView = android.widget.ImageView(this).apply {
+            scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setOnClickListener { toggleChrome() }
+        }
+        root.addView(animatedView)
+
         floatingTopBar = FloatingTopBar(
             this,
             title = source?.displayName ?: "Imagen",
@@ -104,12 +123,14 @@ class ImageViewerActivity : AppCompatActivity() {
         root.addView(floatingTopBar, topLp)
 
         floatingDock = FloatingDock(this).apply {
+            addAction(FloatingIcon.PREV, "Anterior") { stepGallery(-1) }
             addAction(FloatingIcon.ROTATE, "Rotar") { zoomView.rotate90Clockwise() }
             addAction(FloatingIcon.ZOOM_FIT, "Ajustar") { zoomView.fitToScreen() }
             addAction(FloatingIcon.INFO, "Info") { showImageInfoDialog() }
             addAction(FloatingIcon.SHARE, "Compartir") {
                 source?.let { UriOpener.share(this@ImageViewerActivity, it, "image/*") }
             }
+            addAction(FloatingIcon.NEXT, "Siguiente") { stepGallery(+1) }
         }
         val dockLp = FloatingMenuKit.bottomFloatingDockLayoutParams(this, bottomMarginDp = 16)
         root.addView(floatingDock, dockLp)
@@ -123,6 +144,86 @@ class ImageViewerActivity : AppCompatActivity() {
             floatingDock.requestLayout()
         }
 
+        loadGallerySiblingsAsync()
+        decodeBaseAndInitRegionDecoder()
+    }
+
+    private fun loadGallerySiblingsAsync() {
+        val curPath = source?.path ?: return
+        lifecycleScope.launch(Dispatchers.IO) {
+            val siblings = VeloxNative.listSiblingImages(curPath)?.toList() ?: emptyList()
+            val idx = siblings.indexOf(curPath)
+            withContext(Dispatchers.Main) {
+                galleryPaths = siblings
+                galleryIndex = idx
+                if (siblings.size > 1 && idx >= 0) {
+                    floatingTopBar.setSubtitle("${idx + 1} / ${siblings.size} • ${origWidth}×${origHeight}")
+                    scheduleNextPrefetch()
+                }
+            }
+        }
+    }
+
+    private fun scheduleNextPrefetch() {
+        if (galleryPaths.size <= 1 || galleryIndex < 0) return
+        val nextIdx = (galleryIndex + 1) % galleryPaths.size
+        val nextPath = galleryPaths[nextIdx]
+        if (prefetchedPath == nextPath && prefetchedOutcome != null) return
+        prefetchJob?.cancel()
+        prefetchJob = lifecycleScope.launch(Dispatchers.IO) {
+            val dummySrc = OpenedSource(
+                displayName = File(nextPath).name,
+                path = nextPath,
+                uri = null,
+                pfd = null,
+                stagedToken = 0L
+            )
+            val outcome = decodeFastBaseLayer(dummySrc, System.nanoTime())
+            if (outcome != null) {
+                prefetchedPath = nextPath
+                prefetchedOutcome = outcome
+            }
+        }
+    }
+
+    private fun isAnimatedWebp(path: String): Boolean {
+        return try {
+            val buf = ByteArray(24)
+            val n = File(path).inputStream().use { it.read(buf) }
+            n >= 21 &&
+                buf[0] == 'R'.code.toByte() && buf[1] == 'I'.code.toByte() &&
+                buf[2] == 'F'.code.toByte() && buf[3] == 'F'.code.toByte() &&
+                buf[8] == 'W'.code.toByte() && buf[9] == 'E'.code.toByte() &&
+                buf[10] == 'B'.code.toByte() && buf[11] == 'P'.code.toByte() &&
+                buf[12] == 'V'.code.toByte() && buf[13] == 'P'.code.toByte() &&
+                buf[14] == '8'.code.toByte() && buf[15] == 'X'.code.toByte() &&
+                (buf[20].toInt() and 0x02) != 0
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun stepGallery(delta: Int) {
+        if (galleryPaths.size <= 1 || galleryIndex < 0) return
+        val nextIdx = (galleryIndex + delta + galleryPaths.size) % galleryPaths.size
+        if (nextIdx == galleryIndex) return
+        galleryIndex = nextIdx
+        val nextPath = galleryPaths[nextIdx]
+        detailJob?.cancel()
+        regionDecoder?.recycle()
+        regionDecoder = null
+        lastDetailRect = null
+        lastDetailSample = -1
+        source?.close()
+        source = OpenedSource(
+            displayName = File(nextPath).name,
+            path = nextPath,
+            uri = null,
+            pfd = null,
+            stagedToken = 0L
+        )
+        floatingTopBar.setTitle(File(nextPath).name)
+        floatingTopBar.setSubtitle("${galleryIndex + 1} / ${galleryPaths.size}")
         decodeBaseAndInitRegionDecoder()
     }
 
@@ -139,24 +240,99 @@ class ImageViewerActivity : AppCompatActivity() {
         if (origWidth > 0 && origHeight > 0) {
             sb.append("Resolución: ").append(origWidth).append(" × ").append(origHeight).append(" px\n")
         }
-        if (lastMicros > 0L && VeloxPrefs.showPerfMetrics(this)) {
-            sb.append("Decodificación base: ").append(Formatters.formatMicros(lastMicros)).append('\n')
+        src.path?.let { p ->
+            val len = File(p).length()
+            if (len > 0L) sb.append("Tamaño: ").append(Formatters.formatBytes(len)).append('\n')
+            try {
+                val exif = android.media.ExifInterface(p)
+                exif.getAttribute(android.media.ExifInterface.TAG_MODEL)?.let { sb.append("Cámara: ").append(it).append('\n') }
+                exif.getAttribute(android.media.ExifInterface.TAG_DATETIME_ORIGINAL)?.let { sb.append("Fecha: ").append(it).append('\n') }
+                exif.getAttribute(android.media.ExifInterface.TAG_F_NUMBER)?.let { sb.append("Apertura: f/").append(it).append('\n') }
+                exif.getAttribute(android.media.ExifInterface.TAG_EXPOSURE_TIME)?.let { sb.append("Exposición: ").append(it).append(" s\n") }
+                @Suppress("DEPRECATION")
+                exif.getAttribute(android.media.ExifInterface.TAG_ISO_SPEED_RATINGS)?.let { sb.append("ISO: ").append(it).append('\n') }
+            } catch (_: Throwable) {}
+            sb.append("Ruta: ").append(p)
         }
-        src.path?.let { sb.append("Ruta: ").append(it) }
-        AlertDialog.Builder(this)
-            .setTitle("Detalles de imagen")
-            .setMessage(sb.toString().trim())
-            .setPositiveButton("Cerrar", null)
-            .show()
+        if (lastMicros > 0L && VeloxPrefs.showPerfMetrics(this)) {
+            sb.append("\nDecodificación base: ").append(Formatters.formatMicros(lastMicros))
+        }
+        FloatingMenuKit.showFloatingInfo(
+            context = this,
+            title = "Detalles de imagen",
+            message = sb.toString().trim(),
+            extraActionLabel = if (src.path != null) "Eliminar" else null,
+            onExtraAction = if (src.path != null) {
+                {
+                    FloatingMenuKit.showFloatingConfirm(
+                        context = this,
+                        title = "¿Eliminar imagen?",
+                        message = "Se eliminará ${src.displayName}.",
+                        positiveLabel = "Eliminar",
+                        danger = true
+                    ) {
+                        if (VeloxNative.deleteEntry(src.path)) {
+                            VeloxNative.indexRemovePath(src.path)
+                            Toast.makeText(this, "Imagen eliminada", Toast.LENGTH_SHORT).show()
+                            finish()
+                        }
+                    }
+                }
+            } else null
+        )
     }
 
     private fun decodeBaseAndInitRegionDecoder() {
         val src = source ?: return
 
+        // Native Animated GIF / Animated WebP (VP8X ANIM bit) on Android 9+ (API 28+)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val animPath = src.path
+            val lower = src.displayName.lowercase()
+            if (animPath != null && (lower.endsWith(".gif") || (lower.endsWith(".webp") && isAnimatedWebp(animPath)))) {
+                lifecycleScope.launch {
+                    val drawable = withContext(Dispatchers.IO) {
+                        try {
+                            android.graphics.ImageDecoder.decodeDrawable(
+                                android.graphics.ImageDecoder.createSource(File(animPath))
+                            )
+                        } catch (_: Throwable) { null }
+                    }
+                    if (drawable is android.graphics.drawable.AnimatedImageDrawable) {
+                        zoomView.visibility = View.GONE
+                        animatedView?.visibility = View.VISIBLE
+                        animatedView?.setImageDrawable(drawable)
+                        drawable.start()
+                        origWidth = drawable.intrinsicWidth.coerceAtLeast(1)
+                        origHeight = drawable.intrinsicHeight.coerceAtLeast(1)
+                        val idxPrefix = if (galleryPaths.size > 1 && galleryIndex >= 0) "${galleryIndex + 1} / ${galleryPaths.size} • " else ""
+                        floatingTopBar.setSubtitle("${idxPrefix}${origWidth}×${origHeight} (Animada)")
+                        scheduleNextPrefetch()
+                        return@launch
+                    }
+                    zoomView.visibility = View.VISIBLE
+                    animatedView?.visibility = View.GONE
+                    decodeStaticBitmap(src)
+                }
+                return
+            }
+        }
+        zoomView.visibility = View.VISIBLE
+        animatedView?.visibility = View.GONE
+        decodeStaticBitmap(src)
+    }
+
+    private fun decodeStaticBitmap(src: OpenedSource) {
         lifecycleScope.launch {
             val t0 = System.nanoTime()
             val decoded = withContext(Dispatchers.IO) {
-                val baseOutcome = decodeFastBaseLayer(src, t0) ?: return@withContext null
+                val cached = if (src.path != null && prefetchedPath == src.path) {
+                    prefetchedOutcome?.also {
+                        prefetchedPath = null
+                        prefetchedOutcome = null
+                    }
+                } else null
+                val baseOutcome = cached ?: decodeFastBaseLayer(src, t0) ?: return@withContext null
 
                 // Initialize BitmapRegionDecoder ONLY if original resolution exceeds our fast base layer
                 if (baseOutcome.origW > baseOutcome.bitmap.width || baseOutcome.origH > baseOutcome.bitmap.height) {
@@ -177,13 +353,15 @@ class ImageViewerActivity : AppCompatActivity() {
             lastMicros = decoded.micros
             zoomView.setBitmap(decoded.bitmap)
 
+            val idxPrefix = if (galleryPaths.size > 1 && galleryIndex >= 0) "${galleryIndex + 1} / ${galleryPaths.size} • " else ""
             floatingTopBar.setSubtitle(
                 if (VeloxPrefs.showPerfMetrics(this@ImageViewerActivity)) {
-                    "${decoded.origW} × ${decoded.origH} • ${Formatters.formatMicros(decoded.micros)}"
+                    "${idxPrefix}${decoded.origW} × ${decoded.origH} • ${Formatters.formatMicros(decoded.micros)}"
                 } else {
-                    "${decoded.origW} × ${decoded.origH}"
+                    "${idxPrefix}${decoded.origW} × ${decoded.origH}"
                 }
             )
+            scheduleNextPrefetch()
         }
     }
 

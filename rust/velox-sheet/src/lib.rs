@@ -14,7 +14,7 @@ use std::fs::File;
 use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub const CELL_EMPTY: u8 = 0;
 pub const CELL_TEXT: u8 = 1;
@@ -39,7 +39,7 @@ const BLOCK_COLS: u32 = 16;
 
 #[derive(Debug, Clone)]
 pub struct CellEntry {
-    pub display: Box<str>,
+    pub display: Arc<str>,
     pub formula: Option<Box<str>>,
     pub kind: u8,
     pub align: u8,
@@ -242,8 +242,8 @@ pub struct WorkbookHandle {
     backing: SharedBytes,
     is_csv: bool,
     xlsx_meta: xlsx_meta::XlsxWorkbookMeta,
-    /// Persistent parsed `calamine` workbook reader so `sharedStrings.xml` and `styles.xml`
-    /// are parsed ONCE and reused across every sheet tab switch!
+    xlsx_shared: OnceLock<Arc<xlsx_meta::XlsxSharedResources>>,
+    /// Persistent parsed `calamine` workbook reader so legacy formats (XLS/XLSB/ODS) reuse state.
     wb_reader: Mutex<Option<Sheets<Cursor<SharedBytes>>>>,
     pub sheet_names: Vec<String>,
     sheets: RwLock<Vec<Option<Arc<SparseSheet>>>>,
@@ -365,6 +365,7 @@ impl WorkbookHandle {
                 backing,
                 is_csv: true,
                 xlsx_meta: xlsx_meta::XlsxWorkbookMeta::default(),
+                xlsx_shared: OnceLock::new(),
                 wb_reader: Mutex::new(None),
                 sheet_names: vec![name_hint],
                 sheets: RwLock::new(vec![Some(sheet)]),
@@ -406,6 +407,7 @@ impl WorkbookHandle {
             backing,
             is_csv: false,
             xlsx_meta,
+            xlsx_shared: OnceLock::new(),
             wb_reader: Mutex::new(Some(wb)),
             sheet_names,
             sheets: RwLock::new(vec![None; count]),
@@ -450,16 +452,32 @@ impl WorkbookHandle {
 
     fn load_calamine_sheet(&self, index: usize) -> SparseSheet {
         let name = self.sheet_names[index].clone();
-        let mut sheet = SparseSheet::new(name.clone());
         let bytes = self.backing.as_bytes();
 
-        // Apply supplemental XLSX metadata (keyed by sheet name to avoid chartsheet index skew!)
+        // Single-pass streaming XLSX path: reads <pane>, <cols>, <row>, <c>, <mergeCell>
+        // in ONE streaming quick-xml pass (sharedStrings + styles parsed once per workbook).
         let xml_path_opt = self
             .xlsx_meta
             .sheet_paths_by_name
             .get(&name)
             .or_else(|| self.xlsx_meta.sheet_paths_by_name.get(&name.to_ascii_lowercase()))
             .or_else(|| self.xlsx_meta.sheet_paths.get(index));
+        if let Some(xml_path) = xml_path_opt {
+            let shared = self
+                .xlsx_shared
+                .get_or_init(|| xlsx_meta::parse_xlsx_shared_resources(bytes, &self.xlsx_meta));
+            if let Some(streamed) = xlsx_meta::stream_xlsx_sheet_single_pass(
+                bytes,
+                xml_path,
+                name.clone(),
+                shared,
+                self.xlsx_meta.is_1904,
+            ) {
+                return streamed;
+            }
+        }
+
+        let mut sheet = SparseSheet::new(name.clone());
         if let Some(xml_path) = xml_path_opt {
             let meta = xlsx_meta::parse_xlsx_sheet_layout(bytes, xml_path);
             sheet.freeze_rows = meta.freeze_rows;
@@ -592,7 +610,7 @@ impl WorkbookHandle {
                     r,
                     c,
                     CellEntry {
-                        display: display.into_boxed_str(),
+                        display: Arc::from(display),
                         formula,
                         kind,
                         align,
@@ -610,7 +628,7 @@ impl WorkbookHandle {
                 r,
                 c,
                 CellEntry {
-                    display: f_str.clone().into_boxed_str(),
+                    display: Arc::from(f_str.as_str()),
                     formula: Some(f_str.into_boxed_str()),
                     kind: CELL_FORMULA,
                     align: ALIGN_LEFT,
@@ -654,145 +672,31 @@ impl WorkbookHandle {
         col_count: u32,
     ) -> Option<(*mut u8, usize)> {
         let sheet = self.get_or_load_sheet(sheet_index)?;
-        let r_end = first_row.saturating_add(row_count);
-        let c_end = first_col.saturating_add(col_count);
-
-        // Include frozen rows/cols + visible viewport cells
-        let mut visible_cells: Vec<(u32, u32, &CellEntry)> = Vec::new();
-        fn collect_rect<'a>(
-            sheet: &'a SparseSheet,
-            r0: u32,
-            r1: u32,
-            c0: u32,
-            c1: u32,
-            out: &mut Vec<(u32, u32, &'a CellEntry)>,
-        ) {
-            if r0 >= r1 || c0 >= c1 {
-                return;
-            }
-            let br0 = r0 / BLOCK_ROWS;
-            let br1 = (r1 - 1) / BLOCK_ROWS;
-            let bc0 = c0 / BLOCK_COLS;
-            let bc1 = (c1 - 1) / BLOCK_COLS;
-            for br in br0..=br1 {
-                for bc in bc0..=bc1 {
-                    let Some(block) = sheet.blocks.get(&(br, bc)) else {
-                        continue;
-                    };
-                    let base_r = br * BLOCK_ROWS;
-                    let base_c = bc * BLOCK_COLS;
-                    for (local, entry) in &block.cells {
-                        let r = base_r + (*local as u32) / BLOCK_COLS;
-                        let c = base_c + (*local as u32) % BLOCK_COLS;
-                        if r >= r0 && r < r1 && c >= c0 && c < c1 {
-                            out.push((r, c, entry));
-                        }
-                    }
-                }
-            }
-        }
-
-        collect_rect(&sheet, first_row, r_end, first_col, c_end, &mut visible_cells);
-        if sheet.freeze_rows > 0 {
-            collect_rect(&sheet, 0, sheet.freeze_rows, first_col, c_end, &mut visible_cells);
-        }
-        if sheet.freeze_cols > 0 {
-            collect_rect(&sheet, first_row, r_end, 0, sheet.freeze_cols, &mut visible_cells);
-        }
-        if sheet.freeze_rows > 0 && sheet.freeze_cols > 0 {
-            collect_rect(&sheet, 0, sheet.freeze_rows, 0, sheet.freeze_cols, &mut visible_cells);
-        }
-
-        visible_cells.sort_unstable_by_key(|&(r, c, _)| (r, c));
-        visible_cells.dedup_by_key(|&mut (r, c, _)| (r, c));
-
-        // Filter merged regions intersecting visible/frozen area
-        let visible_merges: Vec<[u32; 4]> = sheet
-            .merged_regions
-            .iter()
-            .copied()
-            .filter(|m| {
-                (m[2] >= first_row && m[0] < r_end && m[3] >= first_col && m[1] < c_end)
-                    || (sheet.freeze_rows > 0 && m[0] < sheet.freeze_rows)
-                    || (sheet.freeze_cols > 0 && m[1] < sheet.freeze_cols)
-            })
-            .collect();
-
-        const HEADER_BYTES: usize = 32;
-        const CELL_STRIDE: usize = 28;
-        const MERGE_STRIDE: usize = 16;
-
-        let str_pool_start =
-            HEADER_BYTES + visible_cells.len() * CELL_STRIDE + visible_merges.len() * MERGE_STRIDE;
-        let str_bytes: usize = visible_cells
-            .iter()
-            .map(|(_, _, e)| e.display.len().min(u16::MAX as usize))
-            .sum();
-        let total_bytes = str_pool_start + str_bytes;
+        let (visible_cells, visible_merges, total_bytes, str_pool_start) =
+            Self::prepare_viewport_payload(&sheet, first_row, row_count, first_col, col_count);
 
         let mut guard = self.window_bufs.lock();
         guard.1 ^= 1;
         let slot = guard.1;
         let buf = &mut guard.0[slot];
-        buf.clear();
-        if buf.capacity() < total_bytes {
-            buf.reserve(total_bytes - buf.capacity());
-        }
-
-        // Header (32 bytes)
-        buf.extend_from_slice(&SHEET_WINDOW_MAGIC.to_le_bytes());
-        buf.extend_from_slice(&(visible_cells.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&(visible_merges.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&sheet.max_row.to_le_bytes());
-        buf.extend_from_slice(&sheet.max_col.to_le_bytes());
-        buf.extend_from_slice(&sheet.freeze_rows.to_le_bytes());
-        buf.extend_from_slice(&sheet.freeze_cols.to_le_bytes());
-        buf.extend_from_slice(&(CELL_STRIDE as u32).to_le_bytes());
-
-        // Cell records (28 bytes each)
-        let mut cur_str_off = str_pool_start as u32;
-        for &(r, c, e) in &visible_cells {
-            let len = e.display.len().min(u16::MAX as usize) as u16;
-            buf.extend_from_slice(&r.to_le_bytes());
-            buf.extend_from_slice(&c.to_le_bytes());
-            buf.extend_from_slice(&cur_str_off.to_le_bytes());
-            buf.extend_from_slice(&len.to_le_bytes());
-            buf.push(e.kind);
-            buf.push(e.align);
-            buf.push(e.style_flags);
-            buf.extend_from_slice(&[0u8; 3]);
-            buf.extend_from_slice(&e.text_argb.to_le_bytes());
-            buf.extend_from_slice(&e.fill_argb.to_le_bytes());
-            cur_str_off += len as u32;
-        }
-
-        // Merged regions (16 bytes each)
-        for m in &visible_merges {
-            buf.extend_from_slice(&m[0].to_le_bytes());
-            buf.extend_from_slice(&m[1].to_le_bytes());
-            buf.extend_from_slice(&m[2].to_le_bytes());
-            buf.extend_from_slice(&m[3].to_le_bytes());
-        }
-
-        // UTF-8 string pool
-        for &(_, _, e) in &visible_cells {
-            let len = e.display.len().min(u16::MAX as usize);
-            buf.extend_from_slice(&e.display.as_bytes()[..len]);
-        }
-
+        buf.resize(total_bytes, 0);
+        Self::write_vsh1_slice(
+            buf,
+            &sheet,
+            &visible_cells,
+            &visible_merges,
+            str_pool_start,
+        );
         Some((buf.as_mut_ptr(), buf.len()))
     }
 
-    /// Memory-safe, lock-free packed `VSH1` viewport window for JNI (zero `unsafe`, zero UAF risk!).
-    pub fn pack_viewport_window_bytes(
-        &self,
-        sheet_index: usize,
+    fn prepare_viewport_payload<'a>(
+        sheet: &'a SparseSheet,
         first_row: u32,
         row_count: u32,
         first_col: u32,
         col_count: u32,
-    ) -> Option<Vec<u8>> {
-        let sheet = self.get_or_load_sheet(sheet_index)?;
+    ) -> (Vec<(u32, u32, &'a CellEntry)>, Vec<[u32; 4]>, usize, usize) {
         let r_end = first_row.saturating_add(row_count).min(sheet.max_row);
         let c_end = first_col.saturating_add(col_count).min(sheet.max_col);
 
@@ -830,15 +734,15 @@ impl WorkbookHandle {
             }
         }
 
-        collect_rect(&sheet, first_row, r_end, first_col, c_end, &mut visible_cells);
+        collect_rect(sheet, first_row, r_end, first_col, c_end, &mut visible_cells);
         if sheet.freeze_rows > 0 {
-            collect_rect(&sheet, 0, sheet.freeze_rows, first_col, c_end, &mut visible_cells);
+            collect_rect(sheet, 0, sheet.freeze_rows, first_col, c_end, &mut visible_cells);
         }
         if sheet.freeze_cols > 0 {
-            collect_rect(&sheet, first_row, r_end, 0, sheet.freeze_cols, &mut visible_cells);
+            collect_rect(sheet, first_row, r_end, 0, sheet.freeze_cols, &mut visible_cells);
         }
         if sheet.freeze_rows > 0 && sheet.freeze_cols > 0 {
-            collect_rect(&sheet, 0, sheet.freeze_rows, 0, sheet.freeze_cols, &mut visible_cells);
+            collect_rect(sheet, 0, sheet.freeze_rows, 0, sheet.freeze_cols, &mut visible_cells);
         }
 
         if sheet.freeze_rows > 0 || sheet.freeze_cols > 0 {
@@ -857,10 +761,10 @@ impl WorkbookHandle {
             })
             .collect();
 
-        const HEADER_SIZE: usize = 32;
+        const HEADER_BYTES: usize = 32;
         const CELL_STRIDE: usize = 28;
         const MERGE_STRIDE: usize = 16;
-        let str_pool_start = HEADER_SIZE
+        let str_pool_start = HEADER_BYTES
             + visible_cells.len() * CELL_STRIDE
             + visible_merges.len() * MERGE_STRIDE;
         let string_bytes: usize = visible_cells
@@ -868,54 +772,95 @@ impl WorkbookHandle {
             .map(|(_, _, e)| e.display.len().min(u16::MAX as usize))
             .sum();
         let total_bytes = str_pool_start + string_bytes;
+        (visible_cells, visible_merges, total_bytes, str_pool_start)
+    }
 
-        let mut buf = Vec::with_capacity(total_bytes);
+    fn write_vsh1_slice(
+        out: &mut [u8],
+        sheet: &SparseSheet,
+        visible_cells: &[(u32, u32, &CellEntry)],
+        visible_merges: &[[u32; 4]],
+        str_pool_start: usize,
+    ) {
+        const CELL_STRIDE: u32 = 28;
+        let mut off = 0usize;
+        let mut write_u32 = |v: u32| {
+            out[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            off += 4;
+        };
 
         // Header (32 bytes)
-        buf.extend_from_slice(&SHEET_WINDOW_MAGIC.to_le_bytes());
-        buf.extend_from_slice(&(visible_cells.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&(visible_merges.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&sheet.max_row.to_le_bytes());
-        buf.extend_from_slice(&sheet.max_col.to_le_bytes());
-        buf.extend_from_slice(&sheet.freeze_rows.to_le_bytes());
-        buf.extend_from_slice(&sheet.freeze_cols.to_le_bytes());
-        buf.extend_from_slice(&(CELL_STRIDE as u32).to_le_bytes());
+        write_u32(SHEET_WINDOW_MAGIC);
+        write_u32(visible_cells.len() as u32);
+        write_u32(visible_merges.len() as u32);
+        write_u32(sheet.max_row);
+        write_u32(sheet.max_col);
+        write_u32(sheet.freeze_rows);
+        write_u32(sheet.freeze_cols);
+        write_u32(CELL_STRIDE);
 
         // Cell records (28 bytes each)
         let mut cur_str_off = str_pool_start as u32;
-        for &(r, c, e) in &visible_cells {
+        for &(r, c, e) in visible_cells {
             let len = e.display.len().min(u16::MAX as usize) as u16;
-            buf.extend_from_slice(&r.to_le_bytes());
-            buf.extend_from_slice(&c.to_le_bytes());
-            buf.extend_from_slice(&cur_str_off.to_le_bytes());
-            buf.extend_from_slice(&len.to_le_bytes());
-            buf.push(e.kind);
-            buf.push(e.align);
-            buf.push(e.style_flags);
-            buf.extend_from_slice(&[0u8; 3]);
-            buf.extend_from_slice(&e.text_argb.to_le_bytes());
-            buf.extend_from_slice(&e.fill_argb.to_le_bytes());
+            out[off..off + 4].copy_from_slice(&r.to_le_bytes());
+            out[off + 4..off + 8].copy_from_slice(&c.to_le_bytes());
+            out[off + 8..off + 12].copy_from_slice(&cur_str_off.to_le_bytes());
+            out[off + 12..off + 14].copy_from_slice(&len.to_le_bytes());
+            out[off + 14] = e.kind;
+            out[off + 15] = e.align;
+            out[off + 16] = e.style_flags;
+            out[off + 17] = 0;
+            out[off + 18] = 0;
+            out[off + 19] = 0;
+            out[off + 20..off + 24].copy_from_slice(&e.text_argb.to_le_bytes());
+            out[off + 24..off + 28].copy_from_slice(&e.fill_argb.to_le_bytes());
+            off += 28;
             cur_str_off += len as u32;
         }
 
         // Merged regions (16 bytes each)
-        for m in &visible_merges {
-            buf.extend_from_slice(&m[0].to_le_bytes());
-            buf.extend_from_slice(&m[1].to_le_bytes());
-            buf.extend_from_slice(&m[2].to_le_bytes());
-            buf.extend_from_slice(&m[3].to_le_bytes());
+        for m in visible_merges {
+            out[off..off + 4].copy_from_slice(&m[0].to_le_bytes());
+            out[off + 4..off + 8].copy_from_slice(&m[1].to_le_bytes());
+            out[off + 8..off + 12].copy_from_slice(&m[2].to_le_bytes());
+            out[off + 12..off + 16].copy_from_slice(&m[3].to_le_bytes());
+            off += 16;
         }
 
         // UTF-8 string pool
-        for &(_, _, e) in &visible_cells {
+        for &(_, _, e) in visible_cells {
             let len = e.display.len().min(u16::MAX as usize);
-            buf.extend_from_slice(&e.display.as_bytes()[..len]);
+            out[off..off + len].copy_from_slice(&e.display.as_bytes()[..len]);
+            off += len;
         }
-
-        Some(buf)
     }
 
-    /// Writes `VSH1` viewport directly into a caller-owned slice (e.g. ART `DirectByteBuffer`).
+    /// Memory-safe, lock-free packed `VSH1` viewport window for JNI (zero `unsafe`, zero UAF risk!).
+    pub fn pack_viewport_window_bytes(
+        &self,
+        sheet_index: usize,
+        first_row: u32,
+        row_count: u32,
+        first_col: u32,
+        col_count: u32,
+    ) -> Option<Vec<u8>> {
+        let sheet = self.get_or_load_sheet(sheet_index)?;
+        let (visible_cells, visible_merges, total_bytes, str_pool_start) =
+            Self::prepare_viewport_payload(&sheet, first_row, row_count, first_col, col_count);
+        let mut out = vec![0u8; total_bytes];
+        Self::write_vsh1_slice(
+            &mut out,
+            &sheet,
+            &visible_cells,
+            &visible_merges,
+            str_pool_start,
+        );
+        Some(out)
+    }
+
+    /// Writes `VSH1` viewport directly into a caller-owned slice (e.g. ART `DirectByteBuffer`)
+    /// with ZERO intermediate `Vec<u8>` allocations!
     /// Returns `Ok(written_bytes)` or `Err(needed_bytes)` if `out` is too small.
     pub fn pack_viewport_window_into(
         &self,
@@ -926,12 +871,20 @@ impl WorkbookHandle {
         col_count: u32,
         out: &mut [u8],
     ) -> Option<Result<usize, usize>> {
-        let packed = self.pack_viewport_window_bytes(sheet_index, first_row, row_count, first_col, col_count)?;
-        if out.len() < packed.len() {
-            return Some(Err(packed.len()));
+        let sheet = self.get_or_load_sheet(sheet_index)?;
+        let (visible_cells, visible_merges, total_bytes, str_pool_start) =
+            Self::prepare_viewport_payload(&sheet, first_row, row_count, first_col, col_count);
+        if out.len() < total_bytes {
+            return Some(Err(total_bytes));
         }
-        out[..packed.len()].copy_from_slice(&packed);
-        Some(Ok(packed.len()))
+        Self::write_vsh1_slice(
+            &mut out[..total_bytes],
+            &sheet,
+            &visible_cells,
+            &visible_merges,
+            str_pool_start,
+        );
+        Some(Ok(total_bytes))
     }
 
     pub fn get_cell_detail(&self, sheet_index: usize, row: u32, col: u32) -> (String, String) {
@@ -1313,5 +1266,45 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         panic!("Async sheet search did not complete in time");
+    }
+
+    #[test]
+    fn test_xlsx_inline_str_ignores_rph_and_shared_strings_share_arc() {
+        use std::io::Write;
+        let mut cur = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cur);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("_rels/.rels", opts).unwrap();
+            zw.write_all(br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#).unwrap();
+            zw.start_file("xl/workbook.xml", opts).unwrap();
+            zw.write_all(br#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Hoja1" sheetId="1" r:id="rId1"/></sheets></workbook>"#).unwrap();
+            zw.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+            zw.write_all(br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>"#).unwrap();
+            zw.start_file("xl/sharedStrings.xml", opts).unwrap();
+            zw.write_all(br#"<?xml version="1.0"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>Activo</t><rPh><t>IGNORAR</t></rPh></si></sst>"#).unwrap();
+            zw.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+            zw.write_all(br#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is>
+  <t>Hola</t>
+  <rPh><t>FONETICO</t></rPh>
+</is></c><c r="B1" t="s"><v>0</v></c><c r="C1" t="s"><v>0</v></c></row></sheetData></worksheet>"#).unwrap();
+            zw.finish().unwrap();
+        }
+        let zip_bytes = cur.into_inner();
+        let meta = xlsx_meta::parse_xlsx_workbook_meta(&zip_bytes);
+        let shared = xlsx_meta::parse_xlsx_shared_resources(&zip_bytes, &meta);
+        let sheet = xlsx_meta::stream_xlsx_sheet_single_pass(
+            &zip_bytes,
+            "xl/worksheets/sheet1.xml",
+            "Hoja1".into(),
+            &shared,
+            false,
+        )
+        .unwrap();
+        assert_eq!(sheet.get_cell(0, 0).unwrap().display.as_ref(), "Hola");
+        let b1 = sheet.get_cell(0, 1).unwrap();
+        let c1 = sheet.get_cell(0, 2).unwrap();
+        assert_eq!(b1.display.as_ref(), "Activo");
+        assert!(Arc::ptr_eq(&b1.display, &c1.display));
     }
 }

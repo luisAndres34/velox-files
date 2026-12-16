@@ -196,9 +196,10 @@ impl GlobalSearchIndex {
                         format!("{dir_str}/{name_str}")
                     };
 
+                    let norm_name = crate::unicode_search::normalize_query(&name_str, false, true);
                     let _ = writer.add_document(doc!(
                         self.f_path => full_path.as_str(),
-                        self.f_name => name_str.as_ref(),
+                        self.f_name => norm_name.as_str(),
                         self.f_name_raw => name_str.as_ref(),
                         self.f_is_dir => if is_dir { 1u64 } else { 0u64 },
                         self.f_category => cat as u64,
@@ -246,9 +247,10 @@ impl GlobalSearchIndex {
                         format!("{dir_str}/{name_str}")
                     };
 
+                    let norm_name = crate::unicode_search::normalize_query(&name_str, false, true);
                     let _ = writer.add_document(doc!(
                         self.f_path => full_path.as_str(),
-                        self.f_name => name_str.as_ref(),
+                        self.f_name => norm_name.as_str(),
                         self.f_name_raw => name_str.as_ref(),
                         self.f_is_dir => if is_dir { 1u64 } else { 0u64 },
                         self.f_category => cat as u64,
@@ -275,9 +277,72 @@ impl GlobalSearchIndex {
         Ok(count)
     }
 
-    /// Searches indexed filenames in < 5 ms using Tantivy n-gram tokens.
+    /// Builds a Tantivy document for `path_str` if it exists on disk.
+    fn build_document(&self, path_str: &str) -> Option<TantivyDocument> {
+        let p = Path::new(path_str);
+        let name = p.file_name().and_then(|s| s.to_str())?;
+        let meta = std::fs::symlink_metadata(p).ok()?;
+        let is_dir = meta.is_dir();
+        let ftype = if is_dir {
+            crate::soa::FTYPE_DIR
+        } else {
+            crate::soa::FTYPE_FILE
+        };
+        let cat = classify_category(name.as_bytes(), ftype);
+        let norm_name = crate::unicode_search::normalize_query(name, false, true);
+        Some(doc!(
+            self.f_path => path_str,
+            self.f_name => norm_name.as_str(),
+            self.f_name_raw => name,
+            self.f_is_dir => if is_dir { 1u64 } else { 0u64 },
+            self.f_category => cat as u64,
+            self.f_size => if is_dir { 0u64 } else { meta.len() },
+            self.f_mtime => 0i64,
+        ))
+    }
+
+    /// Incrementally removes and/or upserts many paths in one writer/commit/reload cycle.
+    /// Skips completely if the index is currently uninitialized/empty.
+    pub fn batch_update(&self, remove_paths: &[String], upsert_paths: &[String]) {
+        if remove_paths.is_empty() && upsert_paths.is_empty() {
+            return;
+        }
+        if self.doc_count() == 0 {
+            return;
+        }
+        let _guard = self.writer_lock.lock();
+        if let Ok(mut writer) = self.index.writer::<TantivyDocument>(15_000_000) {
+            for p in remove_paths {
+                writer.delete_term(Term::from_field_text(self.f_path, p));
+            }
+            for p in upsert_paths {
+                writer.delete_term(Term::from_field_text(self.f_path, p));
+                if let Some(d) = self.build_document(p) {
+                    let _ = writer.add_document(d);
+                }
+            }
+            let _ = writer.commit();
+            let _ = self.reader.reload();
+            self.indexed_count
+                .store(self.reader.searcher().num_docs(), Ordering::Release);
+        }
+    }
+
+    /// Incrementally upserts a single path into the global search index.
+    pub fn upsert_path(&self, path_str: &str) {
+        let upserts = [path_str.to_string()];
+        self.batch_update(&[], &upserts);
+    }
+
+    /// Incrementally removes a single path from the global search index.
+    pub fn remove_path(&self, path_str: &str) {
+        let removes = [path_str.to_string()];
+        self.batch_update(&removes, &[]);
+    }
+
+    /// Searches indexed filenames in < 5 ms using accent-insensitive Tantivy n-gram tokens.
     pub fn search(&self, query_text: &str, limit: usize) -> Vec<GlobalSearchHit> {
-        let q = query_text.trim().to_ascii_lowercase();
+        let q = crate::unicode_search::normalize_query(query_text.trim(), false, true);
         if q.len() < 2 {
             return Vec::new();
         }
@@ -331,9 +396,9 @@ impl GlobalSearchIndex {
                 .unwrap_or_default()
                 .to_string();
 
-            // Exact substring verification for multi-word queries
-            let lower_name = name.to_ascii_lowercase();
-            if !q.split_whitespace().all(|w| lower_name.contains(w)) {
+            // Exact accent-insensitive substring verification for multi-word queries
+            let norm_name = crate::unicode_search::normalize_query(&name, false, true);
+            if !q.split_whitespace().all(|w| norm_name.contains(w)) {
                 continue;
             }
 

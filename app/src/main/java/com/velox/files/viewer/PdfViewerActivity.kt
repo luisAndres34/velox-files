@@ -283,6 +283,15 @@ class PdfViewerActivity : AppCompatActivity() {
         floatingDock = FloatingDock(this).apply {
             searchDockBtn = addAction(FloatingIcon.SEARCH, "Buscar") { toggleSearchBar() }
             addAction(FloatingIcon.JUMP, "Ir a pág.") { if (pageCount > 1) showJumpPageDialog() }
+            addAction(FloatingIcon.THEME, "Tema") {
+                val t = pdfView.cycleReadingTheme()
+                val label = when (t) {
+                    ContinuousPdfView.ReadingTheme.LIGHT -> "Lectura: Claro"
+                    ContinuousPdfView.ReadingTheme.SEPIA -> "Lectura: Sepia"
+                    ContinuousPdfView.ReadingTheme.DARK_INVERT -> "Lectura: Nocturno"
+                }
+                Toast.makeText(this@PdfViewerActivity, label, Toast.LENGTH_SHORT).show()
+            }
             addAction(FloatingIcon.ZOOM_FIT, "Ajustar") { pdfView.resetZoom() }
             addAction(FloatingIcon.SHARE, "Compartir") {
                 source?.let { UriOpener.share(this@PdfViewerActivity, it, "application/pdf") }
@@ -391,31 +400,38 @@ class PdfViewerActivity : AppCompatActivity() {
                     finish()
                 }
                 is OpenResult.Ready -> {
+                    if (password.isNotEmpty()) {
+                        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+                    }
                     pageCount = outcome.pageCount
                     floatingTopBar.setSubtitle("Página 1 de $pageCount")
                     scrubberView.setScrubEnabled(pageCount > 1)
                     pdfView.bindDocument(pageCount, outcome.flatGeometry, buildPageRenderer(outcome.flatGeometry))
+                    val docKey = source?.path ?: source?.displayName ?: ""
+                    if (docKey.isNotEmpty() && pageCount > 1) {
+                        val saved = com.velox.files.util.VeloxPrefs.loadReadingFraction(this@PdfViewerActivity, docKey)
+                        if (saved > 0.01f) {
+                            pdfView.post { pdfView.scrollToFraction(saved, deferRender = false) }
+                        }
+                    }
                 }
             }
         }
     }
 
     private fun promptForPdfPassword(retry: Boolean) {
-        val input = EditText(this).apply {
-            hint = "Contraseña del PDF"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            setSingleLine(true)
+        FloatingMenuKit.showFloatingInput(
+            context = this,
+            title = if (retry) "Contraseña incorrecta" else "Documento protegido",
+            subtitle = "Ingresa la contraseña para desbloquear este PDF:",
+            hint = "Contraseña del PDF",
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+            positiveLabel = "Abrir",
+            cancelable = false,
+            onCancel = { finish() }
+        ) { pw ->
+            openDocument(pw)
         }
-        AlertDialog.Builder(this)
-            .setTitle(if (retry) "Contraseña incorrecta" else "Documento protegido")
-            .setMessage("Ingresa la contraseña para desbloquear este PDF:")
-            .setView(input)
-            .setCancelable(false)
-            .setPositiveButton("Abrir") { _, _ ->
-                openDocument(input.text.toString())
-            }
-            .setNegativeButton("Cancelar") { _, _ -> finish() }
-            .show()
     }
 
     private fun openNativeRendererWithGeometry(src: OpenedSource): OpenResult {
@@ -453,9 +469,17 @@ class PdfViewerActivity : AppCompatActivity() {
     private fun buildPageRenderer(flatGeometry: FloatArray): ContinuousPdfView.PageRenderer {
         return object : ContinuousPdfView.PageRenderer {
             override fun renderBasePage(pageIndex: Int, targetWidthPx: Int): Bitmap? =
-                renderBasePage(pageIndex, targetWidthPx, highPriority = true)
+                renderBasePage(pageIndex, targetWidthPx, highPriority = true, expectedGen = 0L)
 
-            override fun renderBasePage(pageIndex: Int, targetWidthPx: Int, highPriority: Boolean): Bitmap? {
+            override fun renderBasePage(pageIndex: Int, targetWidthPx: Int, highPriority: Boolean): Bitmap? =
+                renderBasePage(pageIndex, targetWidthPx, highPriority, expectedGen = 0L)
+
+            override fun renderBasePage(
+                pageIndex: Int,
+                targetWidthPx: Int,
+                highPriority: Boolean,
+                expectedGen: Long
+            ): Bitmap? {
                 if (useRustHayro && rustPdfId != 0L) {
                     val base = pageIndex * 3
                     val pw = flatGeometry.getOrElse(base) { 612f }.coerceAtLeast(1f)
@@ -464,9 +488,10 @@ class PdfViewerActivity : AppCompatActivity() {
                     val scale = (w.toFloat() / pw).coerceIn(0.1f, 8.0f)
                     val h = kotlin.math.round(ph * scale).toInt().coerceIn(64, 4096)
                     val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                    if (VeloxNative.renderPdfFullPageIntoBitmap(rustPdfId, pageIndex, w, highPriority, 0L, bmp)) {
+                    if (VeloxNative.renderPdfFullPageIntoBitmap(rustPdfId, pageIndex, w, highPriority, expectedGen, bmp)) {
                         return bmp
                     }
+                    bmp.recycle()
                     return null
                 }
                 val nr = nativeRenderer ?: return null
@@ -489,17 +514,28 @@ class PdfViewerActivity : AppCompatActivity() {
                 viewportY: Float,
                 viewportW: Int,
                 viewportH: Int
+            ): Bitmap? = renderPageRegion(pageIndex, scalePxPerPt, viewportX, viewportY, viewportW, viewportH, 0L)
+
+            override fun renderPageRegion(
+                pageIndex: Int,
+                scalePxPerPt: Float,
+                viewportX: Float,
+                viewportY: Float,
+                viewportW: Int,
+                viewportH: Int,
+                expectedGen: Long
             ): Bitmap? {
                 if (useRustHayro && rustPdfId != 0L) {
                     val w = viewportW.coerceIn(16, 4096)
                     val h = viewportH.coerceIn(16, 4096)
                     val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                     if (VeloxNative.renderPdfRegionIntoBitmap(
-                            rustPdfId, pageIndex, scalePxPerPt, viewportX, viewportY, w, h, true, 0L, bmp
+                            rustPdfId, pageIndex, scalePxPerPt, viewportX, viewportY, w, h, true, expectedGen, bmp
                         )
                     ) {
                         return bmp
                     }
+                    bmp.recycle()
                     return null
                 }
                 val nr = nativeRenderer ?: return null
@@ -522,20 +558,12 @@ class PdfViewerActivity : AppCompatActivity() {
                 return VeloxNative.getPdfPageHighlights(rustPdfId, activeSearchGen, pageIndex, currentHitIdx)
             }
 
+            override fun hasActiveSearch(): Boolean =
+                useRustHayro && rustPdfId != 0L && activeSearchGen != 0L
+
             override fun bumpRenderGen(): Long =
                 if (useRustHayro && rustPdfId != 0L) VeloxNative.bumpPdfRenderGen(rustPdfId) else 0L
         }
-    }
-
-    private fun decodePdfRgbaPayload(bytes: ByteArray): Bitmap? {
-        if (bytes.size <= 16) return null
-        val hdr = ByteBuffer.wrap(bytes, 0, 16).order(ByteOrder.LITTLE_ENDIAN)
-        val w = hdr.getInt(0)
-        val h = hdr.getInt(4)
-        if (w <= 0 || h <= 0 || bytes.size < 16 + w * h * 4) return null
-        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        bmp.copyPixelsFromBuffer(ByteBuffer.wrap(bytes, 16, w * h * 4))
-        return bmp
     }
 
     private fun toggleSearchBar() {
@@ -695,23 +723,28 @@ class PdfViewerActivity : AppCompatActivity() {
         resultsAdapter.submit(parsed)
     }
 
-    private fun showJumpPageDialog() {
-        val input = EditText(this).apply {
-            hint = "Página 1..$pageCount"
-            inputType = InputType.TYPE_CLASS_NUMBER
-            setSingleLine(true)
+    override fun onPause() {
+        super.onPause()
+        val docKey = source?.path ?: source?.displayName ?: ""
+        if (docKey.isNotEmpty() && pageCount > 1) {
+            val frac = pdfView.getCurrentPage().toFloat() / (pageCount - 1).toFloat()
+            com.velox.files.util.VeloxPrefs.saveReadingFraction(this, docKey, frac)
         }
-        AlertDialog.Builder(this)
-            .setTitle("Ir a página")
-            .setView(input)
-            .setPositiveButton("Ir") { _, _ ->
-                val p = input.text.toString().trim().toIntOrNull()
-                if (p != null && p in 1..pageCount) {
-                    pdfView.jumpToPage(p - 1)
-                }
+    }
+
+    private fun showJumpPageDialog() {
+        FloatingMenuKit.showFloatingInput(
+            context = this,
+            title = "Ir a página",
+            hint = "Página 1..$pageCount",
+            inputType = InputType.TYPE_CLASS_NUMBER,
+            positiveLabel = "Ir"
+        ) { raw ->
+            val p = raw.trim().toIntOrNull()
+            if (p != null && p in 1..pageCount) {
+                pdfView.jumpToPage(p - 1)
             }
-            .setNegativeButton("Cancelar", null)
-            .show()
+        }
     }
 
     private sealed class OpenResult {

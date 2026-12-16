@@ -1,8 +1,9 @@
 //! Fase 3: Unified vector Display List + single `vello_cpu` + `usvg` + `skrifa` rasterizer
 //! + parallel cancelable Unicode/accent-insensitive geometric search (shared by DOCX & PPTX).
 
-use crate::fonts::FontStore;
+use crate::fonts::{FontBytes, FontStore};
 use kurbo::{Affine, BezPath, Cap, Join, Point, Rect, RoundedRect, Shape as _, Stroke};
+use memchr::memmem;
 use parking_lot::{Mutex, RwLock};
 use rayon::prelude::*;
 use skrifa::raw::FontRef;
@@ -11,7 +12,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use vello_cpu::color::{AlphaColor, Srgb};
 use vello_cpu::peniko::{Blob, Fill, FontData, ImageAlphaType, ImageQuality, ImageSampler};
 use vello_cpu::{
@@ -25,7 +26,149 @@ thread_local! {
     static VELLO_RESOURCES: RefCell<Resources> = RefCell::new(Resources::new());
 }
 
-/// Pre-parsed SVG tree & pre-extracted `<text>` labels so zoom/pan tiles never re-parse XML.
+/// Pre-shaped glyph run sharing an `Arc<FontBytes>` resolved once during document layout.
+#[derive(Debug, Clone)]
+pub struct ShapedGlyphRun {
+    pub font_bytes: Arc<FontBytes>,
+    pub glyphs: Vec<Glyph>,
+}
+
+/// Default decoded Pixmap LRU budget per open Office document (64 MiB).
+pub const DEFAULT_IMAGE_CACHE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
+static NEXT_LAZY_IMAGE_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug)]
+struct CachedPixmapEntry {
+    pixmap: Arc<Pixmap>,
+    bytes: usize,
+    last_used: u64,
+}
+
+#[derive(Debug)]
+struct DecodedImageCacheInner {
+    budget_bytes: usize,
+    used_bytes: usize,
+    tick: u64,
+    entries: HashMap<u64, CachedPixmapEntry>,
+}
+
+/// Bounded per-document LRU cache of decoded `vello_cpu::Pixmap` bitmaps.
+/// Keeps peak RAM flat on 80-slide photo-heavy PPTX/DOCX documents while retaining compressed
+/// bytes in `LazyImage` for transparent re-decode if the user scrolls back to an evicted page.
+#[derive(Debug)]
+pub struct DecodedImageCache {
+    inner: Mutex<DecodedImageCacheInner>,
+}
+
+impl DecodedImageCache {
+    pub fn new(budget_bytes: usize) -> Self {
+        Self {
+            inner: Mutex::new(DecodedImageCacheInner {
+                budget_bytes: budget_bytes.max(1024 * 1024),
+                used_bytes: 0,
+                tick: 0,
+                entries: HashMap::new(),
+            }),
+        }
+    }
+
+    pub fn get(&self, id: u64) -> Option<Arc<Pixmap>> {
+        let mut g = self.inner.lock();
+        g.tick = g.tick.wrapping_add(1);
+        let tick = g.tick;
+        let entry = g.entries.get_mut(&id)?;
+        entry.last_used = tick;
+        Some(Arc::clone(&entry.pixmap))
+    }
+
+    pub fn put(&self, id: u64, pixmap: Arc<Pixmap>) {
+        let bytes = (pixmap.width() as usize)
+            .saturating_mul(pixmap.height() as usize)
+            .saturating_mul(4);
+        let mut g = self.inner.lock();
+        if let Some(old) = g.entries.remove(&id) {
+            g.used_bytes = g.used_bytes.saturating_sub(old.bytes);
+        }
+        while g.used_bytes.saturating_add(bytes) > g.budget_bytes && !g.entries.is_empty() {
+            if let Some((&evict_id, _)) = g.entries.iter().min_by_key(|(_, e)| e.last_used) {
+                if let Some(removed) = g.entries.remove(&evict_id) {
+                    g.used_bytes = g.used_bytes.saturating_sub(removed.bytes);
+                }
+            } else {
+                break;
+            }
+        }
+        g.tick = g.tick.wrapping_add(1);
+        let tick = g.tick;
+        g.used_bytes = g.used_bytes.saturating_add(bytes);
+        g.entries.insert(
+            id,
+            CachedPixmapEntry {
+                pixmap,
+                bytes,
+                last_used: tick,
+            },
+        );
+    }
+
+    pub fn used_bytes(&self) -> usize {
+        self.inner.lock().used_bytes
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.lock().entries.len()
+    }
+}
+
+/// Deferred raster image backed by compressed OOXML bytes and a bounded shared LRU `Pixmap` cache.
+#[derive(Debug, Clone)]
+pub struct LazyImage {
+    id: u64,
+    encoded: Arc<[u8]>,
+    cache: Arc<DecodedImageCache>,
+    failed: Arc<AtomicBool>,
+}
+
+impl LazyImage {
+    pub fn from_bytes_with_cache(bytes: &[u8], cache: Arc<DecodedImageCache>) -> Self {
+        Self {
+            id: NEXT_LAZY_IMAGE_ID.fetch_add(1, Ordering::Relaxed),
+            encoded: Arc::from(bytes),
+            cache,
+            failed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        Self::from_bytes_with_cache(
+            bytes,
+            Arc::new(DecodedImageCache::new(DEFAULT_IMAGE_CACHE_BUDGET_BYTES)),
+        )
+    }
+
+    pub fn pixmap(&self) -> Option<Arc<Pixmap>> {
+        if self.failed.load(Ordering::Relaxed) {
+            return None;
+        }
+        if let Some(hit) = self.cache.get(self.id) {
+            return Some(hit);
+        }
+        // Decode outside the cache mutex so parallel page renders never contend on the lock
+        match decode_raster_to_pixmap(&self.encoded) {
+            Some(pm) => {
+                self.cache.put(self.id, Arc::clone(&pm));
+                Some(pm)
+            }
+            None => {
+                self.failed.store(true, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+}
+
+/// Pre-parsed SVG tree & pre-shaped `<text>` labels so zoom/pan tiles never re-parse XML.
 #[derive(Debug)]
 pub struct ParsedSvg {
     pub tree: usvg::Tree,
@@ -35,12 +178,9 @@ pub struct ParsedSvg {
 #[derive(Debug, Clone)]
 pub struct SvgTextLabel {
     pub xform: Affine,
-    pub x: f32,
-    pub y: f32,
-    pub text: String,
     pub font_size_pt: f32,
-    pub bold: bool,
     pub argb: u32,
+    pub shaped: Vec<ShapedGlyphRun>,
 }
 
 pub const DEFAULT_PAGE_GAP_PT: f32 = 12.0;
@@ -94,21 +234,20 @@ pub enum DrawOp {
         x: f32,
         baseline_y: f32,
         text: String,
-        font_family: String,
         font_size_pt: f32,
-        bold: bool,
-        italic: bool,
         underline: bool,
         strike: bool,
         argb: u32,
         transform: [f64; 6],
+        width_pt: f32,
+        shaped: Vec<ShapedGlyphRun>,
     },
     RasterImage {
         x: f32,
         y: f32,
         w: f32,
         h: f32,
-        pixmap: Arc<Pixmap>,
+        image: LazyImage,
         /// Normalized crop insets `[left, top, right, bottom]` in `0.0..1.0`.
         crop: [f32; 4],
         rotation_deg: f64,
@@ -120,8 +259,14 @@ pub enum DrawOp {
         y: f32,
         w: f32,
         h: f32,
-        svg_xml: String,
+        parsed: Option<Arc<ParsedSvg>>,
     },
+}
+
+#[derive(Debug, Clone)]
+struct CachedNormText {
+    text: String,
+    char_byte_offsets: Vec<u32>,
 }
 
 /// Per-character geometric text map for exact search highlight rects & snippets.
@@ -130,6 +275,8 @@ pub struct PageTextMap {
     pub chars: Vec<char>,
     /// `[x0, y0, x1, y1]` in page points (top-down origin) for each char in `chars`.
     pub boxes: Vec<[f32; 4]>,
+    norm_ci: OnceLock<CachedNormText>,
+    norm_cs: OnceLock<CachedNormText>,
 }
 
 impl PageTextMap {
@@ -193,8 +340,6 @@ pub struct OfficeSearchState {
 
 pub struct DisplayDocument {
     pub pages: Vec<DisplayPage>,
-    /// Pre-parsed SVGs keyed by `(page_index, op_index)` so zoom/pan tiles never re-parse SVG XML.
-    parsed_svgs: HashMap<(usize, usize), Arc<ParsedSvg>>,
     /// Optional fast in-memory relayout callback (used by DOCX mobile-reflow toggle without re-unzipping).
     relayout_fn: Option<Arc<dyn Fn(f32) -> DisplayDocument + Send + Sync>>,
     pub total_height_pt: f32,
@@ -211,7 +356,6 @@ impl DisplayDocument {
         let mut y = 0.0f32;
         let mut max_w = 1.0f32;
         let n_pages = pages.len();
-        let mut parsed_svgs = HashMap::new();
         for (i, p) in pages.iter_mut().enumerate() {
             p.y_offset_pt = y;
             max_w = max_w.max(p.width_pt);
@@ -219,17 +363,9 @@ impl DisplayDocument {
             if i + 1 < n_pages {
                 y += page_gap_pt;
             }
-            for (op_idx, op) in p.ops.iter().enumerate() {
-                if let DrawOp::Svg { svg_xml, .. } = op {
-                    if let Some(parsed) = parse_svg_once(svg_xml) {
-                        parsed_svgs.insert((i, op_idx), Arc::new(parsed));
-                    }
-                }
-            }
         }
         Self {
             pages,
-            parsed_svgs,
             relayout_fn: None,
             total_height_pt: y.max(1.0),
             max_width_pt: max_w,
@@ -280,8 +416,8 @@ impl DisplayDocument {
             .unwrap_or("")
     }
 
-    /// Renders a full page at the exact target dimensions into premultiplied RGBA8888 bytes.
-    pub fn render_full_page(&self, page_index: usize, width_px: u32, height_px: u32) -> Option<Vec<u8>> {
+    /// Renders a full page at the exact target dimensions into a `vello_cpu::Pixmap`.
+    pub fn render_full_page(&self, page_index: usize, width_px: u32, height_px: u32) -> Option<Pixmap> {
         let page = self.pages.get(page_index)?;
         let w = width_px.clamp(1, 4096);
         let h = height_px.clamp(1, 4096);
@@ -289,9 +425,7 @@ impl DisplayDocument {
         let scale_y = h as f64 / page.height_pt.max(1.0) as f64;
         let scale = scale_x.min(scale_y);
         Some(rasterize_page(
-            page_index,
             page,
-            &self.parsed_svgs,
             scale,
             0.0,
             0.0,
@@ -309,15 +443,13 @@ impl DisplayDocument {
         vy: i32,
         vw: u32,
         vh: u32,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<Pixmap> {
         let page = self.pages.get(page_index)?;
         let w = vw.clamp(1, 4096) as u16;
         let h = vh.clamp(1, 4096) as u16;
         let s = (scale as f64).clamp(0.1, 16.0);
         Some(rasterize_page(
-            page_index,
             page,
-            &self.parsed_svgs,
             s,
             vx as f64,
             vy as f64,
@@ -389,6 +521,9 @@ impl DisplayDocument {
                 return;
             }
             let needle_chars: Vec<char> = needle.chars().collect();
+            let finder = memmem::Finder::new(needle.as_bytes());
+            let needle_len = needle.len();
+            let needle_char_len = needle_chars.len();
 
             let page_results: Vec<(usize, Vec<OfficeSearchHit>)> = (0..doc.pages.len())
                 .into_par_iter()
@@ -402,7 +537,9 @@ impl DisplayDocument {
                     let mut local_hits = search_page_text_map(
                         page_idx,
                         &page.text_map,
-                        &needle_chars,
+                        &finder,
+                        needle_len,
+                        needle_char_len,
                         case_sensitive,
                         whole_word,
                     );
@@ -459,12 +596,17 @@ impl DisplayDocument {
             return Vec::new();
         }
         let needle_chars: Vec<char> = needle.chars().collect();
+        let finder = memmem::Finder::new(needle.as_bytes());
+        let needle_len = needle.len();
+        let needle_char_len = needle_chars.len();
         let mut all_hits = Vec::new();
         for (page_idx, page) in self.pages.iter().enumerate() {
             let mut local = search_page_text_map(
                 page_idx,
                 &page.text_map,
-                &needle_chars,
+                &finder,
+                needle_len,
+                needle_char_len,
                 case_sensitive,
                 whole_word,
             );
@@ -614,66 +756,99 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
+impl PageTextMap {
+    fn get_cached_norm(&self, case_sensitive: bool) -> &CachedNormText {
+        let cell = if case_sensitive {
+            &self.norm_cs
+        } else {
+            &self.norm_ci
+        };
+        cell.get_or_init(|| {
+            let mut text = String::with_capacity(self.chars.len());
+            let mut char_byte_offsets = Vec::with_capacity(self.chars.len() + 1);
+            for &c in &self.chars {
+                char_byte_offsets.push(text.len() as u32);
+                let nc = if c.is_whitespace() {
+                    ' '
+                } else {
+                    normalize_char(c, case_sensitive)
+                };
+                text.push(nc);
+            }
+            char_byte_offsets.push(text.len() as u32);
+            CachedNormText {
+                text,
+                char_byte_offsets,
+            }
+        })
+    }
+}
+
 fn search_page_text_map(
     page_index: usize,
     map: &PageTextMap,
-    needle: &[char],
+    finder: &memmem::Finder<'_>,
+    needle_byte_len: usize,
+    needle_char_len: usize,
     case_sensitive: bool,
     whole_word: bool,
 ) -> Vec<OfficeSearchHit> {
-    if needle.is_empty() || map.chars.len() < needle.len() {
+    if needle_byte_len == 0 || map.chars.len() < needle_char_len {
         return Vec::new();
     }
-    let norm: Vec<char> = map
-        .chars
-        .iter()
-        .map(|&c| {
-            if c.is_whitespace() {
-                ' '
-            } else {
-                normalize_char(c, case_sensitive)
-            }
-        })
-        .collect();
+    let cached = map.get_cached_norm(case_sensitive);
+    let hay = cached.text.as_bytes();
+    if hay.len() < needle_byte_len {
+        return Vec::new();
+    }
+    let ascii_1to1 = hay.len() == map.chars.len();
 
     let mut hits = Vec::new();
-    let nlen = needle.len();
-    let first_ch = needle[0];
-    let mut i = 0usize;
-    let limit = norm.len() - nlen;
-    while i <= limit {
-        // Fast scan for first character before comparing full slice
-        if norm[i] != first_ch {
-            i += 1;
-            continue;
-        }
-        if nlen == 1 || norm[i + 1..i + nlen] == needle[1..] {
-            let boundary_ok = if whole_word {
-                let left_ok = i == 0 || !is_word_char(map.chars[i - 1]);
-                let right_ok = i + nlen >= map.chars.len() || !is_word_char(map.chars[i + nlen]);
-                left_ok && right_ok
-            } else {
-                true
-            };
-            if boundary_ok {
-                let rects = merge_char_boxes(&map.boxes[i..i + nlen]);
-                let snip_start = i.saturating_sub(28);
-                let snip_end = (i + nlen + 36).min(map.chars.len());
-                let snippet: String = map.chars[snip_start..snip_end]
-                    .iter()
-                    .map(|&c| if c == '\n' || c == '\r' { ' ' } else { c })
-                    .collect();
-                hits.push(OfficeSearchHit {
-                    page_index,
-                    rects,
-                    snippet: snippet.trim().to_string(),
-                    in_notes: false,
-                });
-                i += nlen;
+    let mut search_from = 0usize;
+    while search_from + needle_byte_len <= hay.len() {
+        let Some(rel) = finder.find(&hay[search_from..]) else {
+            break;
+        };
+        let b_start = search_from + rel;
+        let b_end = b_start + needle_byte_len;
+        let (c_start, c_end) = if ascii_1to1 {
+            (b_start, b_end)
+        } else {
+            let Ok(cs) = cached.char_byte_offsets.binary_search(&(b_start as u32)) else {
+                search_from = b_start + 1;
                 continue;
-            }
+            };
+            let Ok(ce) = cached.char_byte_offsets.binary_search(&(b_end as u32)) else {
+                search_from = b_start + 1;
+                continue;
+            };
+            (cs, ce)
+        };
+        let boundary_ok = if whole_word {
+            let left_ok = c_start == 0 || !is_word_char(map.chars[c_start - 1]);
+            let right_ok = c_end >= map.chars.len() || !is_word_char(map.chars[c_end]);
+            left_ok && right_ok
+        } else {
+            true
+        };
+        if boundary_ok {
+            let rects = merge_char_boxes(&map.boxes[c_start..c_end]);
+            let snip_start = c_start.saturating_sub(28);
+            let snip_end = (c_end + 36).min(map.chars.len());
+            let snippet: String = map.chars[snip_start..snip_end]
+                .iter()
+                .map(|&c| if c == '\n' || c == '\r' { ' ' } else { c })
+                .collect();
+            hits.push(OfficeSearchHit {
+                page_index,
+                rects,
+                snippet: snippet.trim().to_string(),
+                in_notes: false,
+            });
+            search_from = b_end;
+        } else {
+            search_from = b_start + 1;
         }
-        i += 1;
     }
     hits
 }
@@ -802,6 +977,139 @@ impl<'a> RunFontMeasurer<'a> {
 pub fn measure_text_width(family: &str, bold: bool, italic: bool, font_size_pt: f32, text: &str) -> f32 {
     let bytes = FontStore::global().resolve_face(family, bold, italic);
     RunFontMeasurer::new(&bytes, font_size_pt).measure_str(text)
+}
+
+/// Pre-shapes a text run into `(Vec<ShapedGlyphRun>, width_pt)` once during layout,
+/// optionally recording per-character geometric boxes in `PageTextMap` in the same pass.
+pub fn shape_text_run(
+    x: f32,
+    baseline_y: f32,
+    text: &str,
+    primary_bytes: &Arc<FontBytes>,
+    font_size_pt: f32,
+    mut text_map: Option<(&mut PageTextMap, f32, f32)>,
+) -> (Vec<ShapedGlyphRun>, f32) {
+    let store = FontStore::global();
+    let Ok(primary_ref) = FontRef::from_index(primary_bytes.as_ref().as_ref(), 0) else {
+        return (Vec::new(), 0.0);
+    };
+    let primary_cm = primary_ref.charmap();
+    let primary_gm = primary_ref.glyph_metrics(
+        skrifa::instance::Size::new(font_size_pt),
+        skrifa::instance::LocationRef::default(),
+    );
+
+    let mut fallback_bytes_cache: Option<Vec<Arc<FontBytes>>> = None;
+    let mut primary_glyphs: Vec<Glyph> = Vec::with_capacity(text.len());
+    let mut fallback_runs: HashMap<usize, Vec<Glyph>> = HashMap::new();
+
+    let mut pen_x = x;
+    for ch in text.chars() {
+        let adv = if let Some(gid) = primary_cm.map(ch).filter(|g| g.to_u32() != 0) {
+            let a = primary_gm.advance_width(gid).unwrap_or(font_size_pt * 0.52);
+            if !ch.is_whitespace() {
+                primary_glyphs.push(Glyph {
+                    id: gid.to_u32(),
+                    x: pen_x,
+                    y: baseline_y,
+                });
+            }
+            a
+        } else if ch.is_whitespace() {
+            let gid = primary_cm.map(' ').unwrap_or_default();
+            primary_gm.advance_width(gid).unwrap_or(font_size_pt * 0.3)
+        } else {
+            let fbs = fallback_bytes_cache.get_or_insert_with(|| store.fallback_faces());
+            let mut resolved_adv = None;
+            for (fb_idx, fb_bytes) in fbs.iter().enumerate() {
+                if let Ok(fb_ref) = FontRef::from_index(fb_bytes.as_ref().as_ref(), 0) {
+                    if let Some(gid) = fb_ref.charmap().map(ch).filter(|g| g.to_u32() != 0) {
+                        let a = fb_ref
+                            .glyph_metrics(
+                                skrifa::instance::Size::new(font_size_pt),
+                                skrifa::instance::LocationRef::default(),
+                            )
+                            .advance_width(gid)
+                            .unwrap_or(font_size_pt * 0.6);
+                        fallback_runs.entry(fb_idx).or_default().push(Glyph {
+                            id: gid.to_u32(),
+                            x: pen_x,
+                            y: baseline_y,
+                        });
+                        resolved_adv = Some(a);
+                        break;
+                    }
+                }
+            }
+            resolved_adv.unwrap_or_else(|| {
+                primary_glyphs.push(Glyph {
+                    id: 0,
+                    x: pen_x,
+                    y: baseline_y,
+                });
+                font_size_pt * 0.52
+            })
+        };
+
+        if let Some((ref mut map, y0, y1)) = text_map {
+            map.push_char(ch, [pen_x, y0, pen_x + adv, y1]);
+        }
+        pen_x += adv;
+    }
+
+    let mut shaped = Vec::with_capacity(1 + fallback_runs.len());
+    if !primary_glyphs.is_empty() {
+        shaped.push(ShapedGlyphRun {
+            font_bytes: Arc::clone(primary_bytes),
+            glyphs: primary_glyphs,
+        });
+    }
+    if let Some(fbs) = fallback_bytes_cache {
+        for (fb_idx, glyphs) in fallback_runs {
+            if !glyphs.is_empty() {
+                shaped.push(ShapedGlyphRun {
+                    font_bytes: Arc::clone(&fbs[fb_idx]),
+                    glyphs,
+                });
+            }
+        }
+    }
+    (shaped, (pen_x - x).max(0.0))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_text_run_op(
+    x: f32,
+    baseline_y: f32,
+    text: String,
+    primary_bytes: &Arc<FontBytes>,
+    font_size_pt: f32,
+    underline: bool,
+    strike: bool,
+    argb: u32,
+    transform: [f64; 6],
+    text_map: Option<(&mut PageTextMap, f32, f32)>,
+) -> DrawOp {
+    let (shaped, width_pt) = shape_text_run(
+        x,
+        baseline_y,
+        &text,
+        primary_bytes,
+        font_size_pt,
+        text_map,
+    );
+    DrawOp::TextRun {
+        x,
+        baseline_y,
+        text,
+        font_size_pt,
+        underline,
+        strike,
+        argb,
+        transform,
+        width_pt,
+        shaped,
+    }
 }
 
 /// Decodes JPEG/PNG/WebP/GIF/BMP bytes into a premultiplied `vello_cpu::Pixmap` (fast pure-Rust),
@@ -967,21 +1275,17 @@ pub fn argb_to_vello(argb: u32) -> AlphaColor<Srgb> {
 // ============================================================================
 
 fn rasterize_page(
-    page_index: usize,
     page: &DisplayPage,
-    parsed_svgs: &HashMap<(usize, usize), Arc<ParsedSvg>>,
     scale: f64,
     vx: f64,
     vy: f64,
     out_w: u16,
     out_h: u16,
-) -> Vec<u8> {
+) -> Pixmap {
     VELLO_RESOURCES.with(|res_cell| {
         let mut resources = res_cell.borrow_mut();
         rasterize_page_with_resources(
-            page_index,
             page,
-            parsed_svgs,
             &mut resources,
             scale,
             vx,
@@ -994,16 +1298,14 @@ fn rasterize_page(
 
 #[allow(clippy::too_many_arguments)]
 fn rasterize_page_with_resources(
-    page_index: usize,
     page: &DisplayPage,
-    parsed_svgs: &HashMap<(usize, usize), Arc<ParsedSvg>>,
     resources: &mut Resources,
     scale: f64,
     vx: f64,
     vy: f64,
     out_w: u16,
     out_h: u16,
-) -> Vec<u8> {
+) -> Pixmap {
     let mut ctx = RenderContext::new_with(
         out_w,
         out_h,
@@ -1027,7 +1329,7 @@ fn rasterize_page_with_resources(
     let cull_max_x = ((vx + out_w as f64) / scale) + 64.0;
     let cull_max_y = ((vy + out_h as f64) / scale) + 64.0;
 
-    for (op_idx, op) in page.ops.iter().enumerate() {
+    for op in &page.ops {
         match op {
             DrawOp::FillRect { x, y, w, h, argb, rx } => {
                 if (*x as f64) > cull_max_x
@@ -1213,16 +1515,18 @@ fn rasterize_page_with_resources(
                 x,
                 baseline_y,
                 text,
-                font_family,
                 font_size_pt,
-                bold,
-                italic,
                 underline,
                 strike,
                 argb,
                 transform,
+                width_pt,
+                shaped,
             } => {
-                if text.is_empty() || ((*argb) >> 24) == 0 {
+                if shaped.is_empty() && text.is_empty() {
+                    continue;
+                }
+                if ((*argb) >> 24) == 0 {
                     continue;
                 }
                 // Quick 2D culling when transform is identity
@@ -1230,7 +1534,7 @@ fn rasterize_page_with_resources(
                 if is_identity {
                     let top = (*baseline_y - *font_size_pt * 1.2) as f64;
                     let bot = (*baseline_y + *font_size_pt * 0.4) as f64;
-                    let est_right = (*x + (text.len() as f32) * (*font_size_pt) * 1.15) as f64;
+                    let est_right = (*x + (*width_pt).max((text.len() as f32) * (*font_size_pt) * 0.6)) as f64;
                     if top > cull_max_y
                         || bot < cull_min_y
                         || (*x as f64) > cull_max_x
@@ -1239,20 +1543,18 @@ fn rasterize_page_with_resources(
                         continue;
                     }
                 }
-                draw_text_run(
+                draw_shaped_text_run(
                     &mut ctx,
                     resources,
                     base_xform * Affine::new(*transform),
                     *x,
                     *baseline_y,
-                    text,
-                    font_family,
                     *font_size_pt,
-                    *bold,
-                    *italic,
                     *underline,
                     *strike,
                     *argb,
+                    *width_pt,
+                    shaped,
                 );
             }
             DrawOp::RasterImage {
@@ -1260,13 +1562,13 @@ fn rasterize_page_with_resources(
                 y,
                 w,
                 h,
-                pixmap,
+                image,
                 crop,
                 rotation_deg,
                 flip_h,
                 flip_v,
             } => {
-                if *w <= 0.1 || *h <= 0.1 || pixmap.width() == 0 || pixmap.height() == 0 {
+                if *w <= 0.1 || *h <= 0.1 {
                     continue;
                 }
                 if (*x as f64) > cull_max_x + 200.0
@@ -1276,22 +1578,27 @@ fn rasterize_page_with_resources(
                 {
                     continue;
                 }
-                draw_raster_image(
-                    &mut ctx,
-                    resources,
-                    base_xform,
-                    *x as f64,
-                    *y as f64,
-                    *w as f64,
-                    *h as f64,
-                    pixmap,
-                    *crop,
-                    *rotation_deg,
-                    *flip_h,
-                    *flip_v,
-                );
+                if let Some(ref pixmap) = image.pixmap() {
+                    if pixmap.width() == 0 || pixmap.height() == 0 {
+                        continue;
+                    }
+                    draw_raster_image(
+                        &mut ctx,
+                        resources,
+                        base_xform,
+                        *x as f64,
+                        *y as f64,
+                        *w as f64,
+                        *h as f64,
+                        pixmap,
+                        *crop,
+                        *rotation_deg,
+                        *flip_h,
+                        *flip_v,
+                    );
+                }
             }
-            DrawOp::Svg { x, y, w, h, svg_xml } => {
+            DrawOp::Svg { x, y, w, h, parsed } => {
                 if *w <= 0.1 || *h <= 0.1 {
                     continue;
                 }
@@ -1302,7 +1609,7 @@ fn rasterize_page_with_resources(
                 {
                     continue;
                 }
-                if let Some(parsed) = parsed_svgs.get(&(page_index, op_idx)) {
+                if let Some(parsed) = parsed {
                     draw_parsed_svg(
                         &mut ctx,
                         resources,
@@ -1312,17 +1619,6 @@ fn rasterize_page_with_resources(
                         *w as f64,
                         *h as f64,
                         parsed,
-                    );
-                } else {
-                    draw_svg_via_usvg(
-                        &mut ctx,
-                        resources,
-                        base_xform,
-                        *x as f64,
-                        *y as f64,
-                        *w as f64,
-                        *h as f64,
-                        svg_xml,
                     );
                 }
             }
@@ -1340,118 +1636,37 @@ fn rasterize_page_with_resources(
             ..RasterizerSettings::default()
         },
     );
-    target.data_as_u8_slice().to_vec()
+    target
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_text_run(
+fn draw_shaped_text_run(
     ctx: &mut RenderContext,
     resources: &mut Resources,
     xform: Affine,
     x: f32,
     baseline_y: f32,
-    text: &str,
-    font_family: &str,
     font_size_pt: f32,
-    bold: bool,
-    italic: bool,
     underline: bool,
     strike: bool,
     argb: u32,
+    run_w: f32,
+    shaped: &[ShapedGlyphRun],
 ) {
-    let store = FontStore::global();
-    let primary_bytes = store.resolve_face(font_family, bold, italic);
-    let Ok(primary_ref) = FontRef::from_index(primary_bytes.as_ref().as_ref(), 0) else {
-        return;
-    };
-    let primary_cm = primary_ref.charmap();
-    let primary_gm = primary_ref.glyph_metrics(
-        skrifa::instance::Size::new(font_size_pt),
-        skrifa::instance::LocationRef::default(),
-    );
-
-    // Lazy fallback faces loaded (via mmap!) only if a glyph is missing from the primary face
-    let mut fallback_bytes_cache: Option<Vec<Arc<crate::fonts::FontBytes>>> = None;
-    let mut primary_glyphs: Vec<Glyph> = Vec::with_capacity(text.len());
-    let mut fallback_runs: HashMap<usize, Vec<Glyph>> = HashMap::new();
-
-    let mut pen_x = x;
-    for ch in text.chars() {
-        if let Some(gid) = primary_cm.map(ch).filter(|g| g.to_u32() != 0) {
-            let adv = primary_gm.advance_width(gid).unwrap_or(font_size_pt * 0.52);
-            if !ch.is_whitespace() {
-                primary_glyphs.push(Glyph {
-                    id: gid.to_u32(),
-                    x: pen_x,
-                    y: baseline_y,
-                });
-            }
-            pen_x += adv;
-            continue;
-        }
-        if ch.is_whitespace() {
-            let gid = primary_cm.map(' ').unwrap_or_default();
-            pen_x += primary_gm.advance_width(gid).unwrap_or(font_size_pt * 0.3);
-            continue;
-        }
-        // Probe Android `/system/fonts` fallback faces for CJK / symbols / emoji
-        let fbs = fallback_bytes_cache.get_or_insert_with(|| store.fallback_faces());
-        let mut resolved_fallback = false;
-        for (fb_idx, fb_bytes) in fbs.iter().enumerate() {
-            if let Ok(fb_ref) = FontRef::from_index(fb_bytes.as_ref().as_ref(), 0) {
-                if let Some(gid) = fb_ref.charmap().map(ch).filter(|g| g.to_u32() != 0) {
-                    let adv = fb_ref
-                        .glyph_metrics(
-                            skrifa::instance::Size::new(font_size_pt),
-                            skrifa::instance::LocationRef::default(),
-                        )
-                        .advance_width(gid)
-                        .unwrap_or(font_size_pt * 0.6);
-                    fallback_runs.entry(fb_idx).or_default().push(Glyph {
-                        id: gid.to_u32(),
-                        x: pen_x,
-                        y: baseline_y,
-                    });
-                    pen_x += adv;
-                    resolved_fallback = true;
-                    break;
-                }
-            }
-        }
-        if !resolved_fallback {
-            primary_glyphs.push(Glyph {
-                id: 0,
-                x: pen_x,
-                y: baseline_y,
-            });
-            pen_x += font_size_pt * 0.52;
-        }
-    }
-
     let color = argb_to_vello(argb);
     ctx.set_transform(xform);
     ctx.set_paint(color);
 
-    if !primary_glyphs.is_empty() {
-        let font_data = FontData::new(Blob::new(primary_bytes), 0);
-        let _ = ctx
-            .glyph_run(resources, &font_data)
-            .font_size(font_size_pt)
-            .fill_glyphs(primary_glyphs.into_iter());
-    }
-    if let Some(fbs) = fallback_bytes_cache {
-        for (fb_idx, glyphs) in fallback_runs {
-            if !glyphs.is_empty() {
-                let font_data = FontData::new(Blob::new(fbs[fb_idx].clone()), 0);
-                let _ = ctx
-                    .glyph_run(resources, &font_data)
-                    .font_size(font_size_pt)
-                    .fill_glyphs(glyphs.into_iter());
-            }
+    for run in shaped {
+        if !run.glyphs.is_empty() {
+            let font_data = FontData::new(Blob::new(run.font_bytes.clone()), 0);
+            let _ = ctx
+                .glyph_run(resources, &font_data)
+                .font_size(font_size_pt)
+                .fill_glyphs(run.glyphs.iter().copied());
         }
     }
 
-    let run_w = (pen_x - x).max(0.0);
     if run_w > 0.1 && (underline || strike) {
         let stroke_w = (font_size_pt * 0.065).clamp(0.5, 2.5) as f64;
         ctx.set_stroke(Stroke::new(stroke_w));
@@ -1534,8 +1749,8 @@ fn draw_raster_image(
     ctx.reset_paint_transform();
 }
 
-/// Parses an SVG string once into a reusable `usvg::Tree` + pre-extracted `<text>` labels.
-fn parse_svg_once(svg_xml: &str) -> Option<ParsedSvg> {
+/// Parses an SVG string once into a reusable `usvg::Tree` + pre-shaped `<text>` labels.
+pub fn parse_svg_once(svg_xml: &str) -> Option<ParsedSvg> {
     let opts = usvg::Options::default();
     let tree = usvg::Tree::from_str(svg_xml, &opts).ok()?;
     let mut labels = Vec::new();
@@ -1564,22 +1779,41 @@ fn draw_parsed_svg(
 
     render_usvg_group(ctx, parsed.tree.root(), svg_xform, 1.0);
     for lbl in &parsed.labels {
-        draw_text_run(
+        draw_shaped_text_run(
             ctx,
             resources,
             svg_xform * lbl.xform,
-            lbl.x,
-            lbl.y,
-            &lbl.text,
-            "sans-serif",
+            0.0,
+            0.0,
             lbl.font_size_pt,
-            lbl.bold,
-            false,
             false,
             false,
             lbl.argb,
+            0.0,
+            &lbl.shaped,
         );
     }
+}
+
+fn push_svg_label(
+    out: &mut Vec<SvgTextLabel>,
+    xform: Affine,
+    x: f32,
+    y: f32,
+    text: &str,
+    font_size_pt: f32,
+    bold: bool,
+    argb: u32,
+) -> f32 {
+    let font_bytes = FontStore::global().resolve_face("sans-serif", bold, false);
+    let (shaped, w) = shape_text_run(x, y, text, &font_bytes, font_size_pt, None);
+    out.push(SvgTextLabel {
+        xform,
+        font_size_pt,
+        argb,
+        shaped,
+    });
+    w
 }
 
 fn collect_svg_text_labels(
@@ -1653,15 +1887,7 @@ fn collect_svg_text_labels(
                             "end" => cur_x - w,
                             _ => cur_x,
                         };
-                        out.push(SvgTextLabel {
-                            xform: xf,
-                            x: adj_x,
-                            y: cur_y,
-                            text: trimmed.to_string(),
-                            font_size_pt: t_fs,
-                            bold: t_bold,
-                            argb: t_argb,
-                        });
+                        push_svg_label(out, xf, adj_x, cur_y, trimmed, t_fs, t_bold, t_argb);
                         if child.attribute("x").is_none() && t_anchor == "start" {
                             cur_x += w;
                         }
@@ -1677,15 +1903,7 @@ fn collect_svg_text_labels(
                                 "end" => cur_x - w,
                                 _ => cur_x,
                             };
-                            out.push(SvgTextLabel {
-                                xform: xf,
-                                x: adj_x,
-                                y: cur_y,
-                                text: trimmed.to_string(),
-                                font_size_pt: base_fs,
-                                bold: base_bold,
-                                argb: base_argb,
-                            });
+                            push_svg_label(out, xf, adj_x, cur_y, trimmed, base_fs, base_bold, base_argb);
                             if base_anchor == "start" {
                                 cur_x += w;
                             }
@@ -1707,15 +1925,7 @@ fn collect_svg_text_labels(
                     "end" => base_x - w,
                     _ => base_x,
                 };
-                out.push(SvgTextLabel {
-                    xform: xf,
-                    x: adj_x,
-                    y: base_y,
-                    text: trimmed.to_string(),
-                    font_size_pt: base_fs,
-                    bold: base_bold,
-                    argb: base_argb,
-                });
+                push_svg_label(out, xf, adj_x, base_y, trimmed, base_fs, base_bold, base_argb);
             }
         }
         return;
@@ -1726,34 +1936,6 @@ fn collect_svg_text_labels(
             collect_svg_text_labels(child, xf, out);
         }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_svg_via_usvg(
-    ctx: &mut RenderContext,
-    resources: &mut Resources,
-    base_xform: Affine,
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
-    svg_xml: &str,
-) {
-    let opts = usvg::Options::default();
-    let Ok(tree) = usvg::Tree::from_str(svg_xml, &opts) else {
-        return;
-    };
-    let sz = tree.size();
-    let sw = sz.width().max(1.0) as f64;
-    let sh = sz.height().max(1.0) as f64;
-    let svg_xform =
-        base_xform * Affine::translate((x, y)) * Affine::scale_non_uniform(w / sw, h / sh);
-
-    render_usvg_group(ctx, tree.root(), svg_xform, 1.0);
-
-    // `usvg` with `default-features = false` does not rasterize `<text>` nodes,
-    // so we also draw chart `<text>` labels from the SVG cleanly via `vello_cpu::glyph_run`!
-    draw_svg_text_labels(ctx, resources, svg_xform, svg_xml);
 }
 
 fn render_usvg_group(
@@ -1856,152 +2038,6 @@ fn usvg_paint_to_color(paint: &usvg::Paint, opacity: f32) -> Option<AlphaColor<S
             AlphaColor::from_rgba8(c.red, c.green, c.blue, a)
         }),
         usvg::Paint::Pattern(_) => None,
-    }
-}
-
-/// Recursive SVG `<text>` overlay for chart axis/legend/title labels generated by `duke-office-charts`,
-/// accumulating ancestor `<g transform="...">` & `<text transform="...">` matrices accurately!
-fn draw_svg_text_labels(
-    ctx: &mut RenderContext,
-    resources: &mut Resources,
-    svg_xform: Affine,
-    svg_xml: &str,
-) {
-    let Ok(doc) = usvg::roxmltree::Document::parse(svg_xml) else {
-        return;
-    };
-    walk_svg_text_node(ctx, resources, doc.root_element(), svg_xform);
-}
-
-fn walk_svg_text_node(
-    ctx: &mut RenderContext,
-    resources: &mut Resources,
-    node: usvg::roxmltree::Node<'_, '_>,
-    parent_xform: Affine,
-) {
-    let local_xf = node
-        .attribute("transform")
-        .map(parse_svg_transform)
-        .unwrap_or(Affine::IDENTITY);
-    let xf = parent_xform * local_xf;
-
-    if node.tag_name().name() == "text" {
-        let base_x: f32 = parse_svg_len(node.attribute("x"), 11.0).unwrap_or(0.0);
-        let base_y: f32 = parse_svg_len(node.attribute("y"), 11.0).unwrap_or(0.0);
-        let base_fs: f32 = parse_svg_len(node.attribute("font-size"), 11.0).unwrap_or(11.0);
-        let base_bold = node
-            .attribute("font-weight")
-            .map(|w| w == "bold" || w.parse::<u32>().unwrap_or(400) >= 600)
-            .unwrap_or(false);
-        let base_anchor = node.attribute("text-anchor").unwrap_or("start");
-        let base_argb = node
-            .attribute("fill")
-            .and_then(parse_css_hex_argb)
-            .unwrap_or(0xFF333333);
-
-        let has_tspan = node
-            .children()
-            .any(|c| c.is_element() && c.tag_name().name() == "tspan");
-
-        if has_tspan {
-            let mut cur_x = base_x;
-            let mut cur_y = base_y;
-            for child in node.children() {
-                if child.is_element() && child.tag_name().name() == "tspan" {
-                    let t_fs = parse_svg_len(child.attribute("font-size"), base_fs).unwrap_or(base_fs);
-                    let t_bold = child
-                        .attribute("font-weight")
-                        .map(|w| w == "bold" || w.parse::<u32>().unwrap_or(400) >= 600)
-                        .unwrap_or(base_bold);
-                    let t_anchor = child.attribute("text-anchor").unwrap_or(base_anchor);
-                    let t_argb = child
-                        .attribute("fill")
-                        .and_then(parse_css_hex_argb)
-                        .unwrap_or(base_argb);
-
-                    if let Some(nx) = parse_svg_len(child.attribute("x"), t_fs) {
-                        cur_x = nx;
-                    }
-                    if let Some(ny) = parse_svg_len(child.attribute("y"), t_fs) {
-                        cur_y = ny;
-                    }
-                    if let Some(dx) = parse_svg_len(child.attribute("dx"), t_fs) {
-                        cur_x += dx;
-                    }
-                    if let Some(dy) = parse_svg_len(child.attribute("dy"), t_fs) {
-                        cur_y += dy;
-                    }
-
-                    let span_text: String = child
-                        .descendants()
-                        .filter(|n| n.is_text())
-                        .filter_map(|n| n.text())
-                        .collect();
-                    let trimmed = span_text.trim();
-                    if !trimmed.is_empty() {
-                        let w = measure_text_width("sans-serif", t_bold, false, t_fs, trimmed);
-                        let adj_x = match t_anchor {
-                            "middle" => cur_x - w * 0.5,
-                            "end" => cur_x - w,
-                            _ => cur_x,
-                        };
-                        draw_text_run(
-                            ctx, resources, xf, adj_x, cur_y, trimmed, "sans-serif", t_fs, t_bold,
-                            false, false, false, t_argb,
-                        );
-                        if child.attribute("x").is_none() && t_anchor == "start" {
-                            cur_x += w;
-                        }
-                    }
-                } else if child.is_text() {
-                    if let Some(raw) = child.text() {
-                        let trimmed = raw.trim();
-                        if !trimmed.is_empty() {
-                            let w =
-                                measure_text_width("sans-serif", base_bold, false, base_fs, trimmed);
-                            let adj_x = match base_anchor {
-                                "middle" => cur_x - w * 0.5,
-                                "end" => cur_x - w,
-                                _ => cur_x,
-                            };
-                            draw_text_run(
-                                ctx, resources, xf, adj_x, cur_y, trimmed, "sans-serif", base_fs,
-                                base_bold, false, false, false, base_argb,
-                            );
-                            if base_anchor == "start" {
-                                cur_x += w;
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            let text: String = node
-                .descendants()
-                .filter(|n| n.is_text())
-                .filter_map(|n| n.text())
-                .collect();
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                let w = measure_text_width("sans-serif", base_bold, false, base_fs, trimmed);
-                let adj_x = match base_anchor {
-                    "middle" => base_x - w * 0.5,
-                    "end" => base_x - w,
-                    _ => base_x,
-                };
-                draw_text_run(
-                    ctx, resources, xf, adj_x, base_y, trimmed, "sans-serif", base_fs, base_bold,
-                    false, false, false, base_argb,
-                );
-            }
-        }
-        return;
-    }
-
-    for child in node.children() {
-        if child.is_element() {
-            walk_svg_text_node(ctx, resources, child, xf);
-        }
     }
 }
 

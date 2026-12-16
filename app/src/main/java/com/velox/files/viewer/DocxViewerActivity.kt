@@ -269,6 +269,15 @@ class DocxViewerActivity : AppCompatActivity() {
         floatingDock = FloatingDock(this).apply {
             reflowDockBtn = addAction(FloatingIcon.REFLOW, "Móvil") { toggleMobileReflow() }
             searchDockBtn = addAction(FloatingIcon.SEARCH, "Buscar") { toggleSearchBar() }
+            addAction(FloatingIcon.THEME, "Tema") {
+                val t = docView.cycleReadingTheme()
+                val label = when (t) {
+                    ContinuousPdfView.ReadingTheme.LIGHT -> "Lectura: Claro"
+                    ContinuousPdfView.ReadingTheme.SEPIA -> "Lectura: Sepia"
+                    ContinuousPdfView.ReadingTheme.DARK_INVERT -> "Lectura: Nocturno"
+                }
+                Toast.makeText(this@DocxViewerActivity, label, Toast.LENGTH_SHORT).show()
+            }
             addAction(FloatingIcon.JUMP, "Ir a pág.") { if (pageCount > 1) showJumpPageDialog() }
             addAction(FloatingIcon.ZOOM_FIT, "Ajustar") { docView.resetZoom() }
         }
@@ -297,6 +306,15 @@ class DocxViewerActivity : AppCompatActivity() {
         }
     }
 
+    override fun onPause() {
+        super.onPause()
+        val docKey = source?.path ?: source?.displayName ?: ""
+        if (docKey.isNotEmpty() && pageCount > 1) {
+            val frac = currentPage.toFloat() / (pageCount - 1).toFloat()
+            com.velox.files.util.VeloxPrefs.saveReadingFraction(this, docKey, frac)
+        }
+    }
+
     private fun toggleChrome() {
         chromeVisible = !chromeVisible
         floatingTopBar.setFloatingVisible(chromeVisible, animate = true, fromTop = true)
@@ -305,22 +323,18 @@ class DocxViewerActivity : AppCompatActivity() {
     }
 
     private fun showJumpPageDialog() {
-        val input = EditText(this).apply {
-            hint = "Página 1..$pageCount"
-            inputType = InputType.TYPE_CLASS_NUMBER
-            setSingleLine(true)
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Ir a página")
-            .setView(input)
-            .setPositiveButton("Ir") { _, _ ->
-                val p = input.text.toString().trim().toIntOrNull()
-                if (p != null && p in 1..pageCount) {
-                    docView.jumpToPage(p - 1)
-                }
+        FloatingMenuKit.showFloatingInput(
+            context = this,
+            title = "Ir a página",
+            hint = "Página 1..$pageCount",
+            inputType = InputType.TYPE_CLASS_NUMBER,
+            positiveLabel = "Ir"
+        ) { raw ->
+            val p = raw.trim().toIntOrNull()
+            if (p != null && p in 1..pageCount) {
+                docView.jumpToPage(p - 1)
             }
-            .setNegativeButton("Cancelar", null)
-            .show()
+        }
     }
 
     private fun openDocxAsync(password: String, restoreFraction: Float) {
@@ -354,6 +368,9 @@ class DocxViewerActivity : AppCompatActivity() {
                 return@launch
             }
 
+            if (password.isNotEmpty()) {
+                window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+            }
             if (docId > 0L) {
                 VeloxNative.closeOfficeDoc(docId)
             }
@@ -374,8 +391,14 @@ class DocxViewerActivity : AppCompatActivity() {
                     "Página 1 / $pageCount"
                 }
             )
-            if (restoreFraction > 0.01f) {
-                docView.scrollToFraction(restoreFraction, deferRender = false)
+            val docKey = source?.path ?: source?.displayName ?: ""
+            val targetFrac = if (restoreFraction > 0.01f) {
+                restoreFraction
+            } else if (docKey.isNotEmpty() && pageCount > 1) {
+                com.velox.files.util.VeloxPrefs.loadReadingFraction(this@DocxViewerActivity, docKey)
+            } else 0f
+            if (targetFrac > 0.01f) {
+                docView.scrollToFraction(targetFrac, deferRender = false)
             }
             if (searchCapsule.visibility == View.VISIBLE && !searchInput.text.isNullOrBlank()) {
                 scheduleLiveSearch(immediate = true)
@@ -434,26 +457,18 @@ class DocxViewerActivity : AppCompatActivity() {
     }
 
     private fun promptPasswordDialog(isRetry: Boolean) {
-        val input = EditText(this).apply {
-            hint = "Contraseña del documento"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            setSingleLine(true)
+        FloatingMenuKit.showFloatingInput(
+            context = this,
+            title = if (isRetry) "Contraseña incorrecta" else "Documento protegido",
+            subtitle = "Ingresa la contraseña para abrir ${source?.displayName ?: "el archivo"}",
+            hint = "Contraseña del documento",
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+            positiveLabel = "Abrir",
+            cancelable = false,
+            onCancel = { finish() }
+        ) { pw ->
+            openDocxAsync(pw, restoreFraction = 0f)
         }
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(18.dpPx(), 8.dpPx(), 18.dpPx(), 0)
-            addView(input)
-        }
-        AlertDialog.Builder(this)
-            .setTitle(if (isRetry) "Contraseña incorrecta" else "Documento protegido")
-            .setMessage("Ingresa la contraseña para abrir ${source?.displayName ?: "el archivo"}")
-            .setView(box)
-            .setCancelable(false)
-            .setNegativeButton("Cancelar") { _, _ -> finish() }
-            .setPositiveButton("Abrir") { _, _ ->
-                openDocxAsync(input.text?.toString() ?: "", restoreFraction = 0f)
-            }
-            .show()
     }
 
     private fun createOfficeRenderer(id: Long, geom: FloatArray): ContinuousPdfView.PageRenderer =
@@ -495,6 +510,8 @@ class DocxViewerActivity : AppCompatActivity() {
                 if (totalSearchHits <= 0 || activeSearchGen <= 0L) return null
                 return VeloxNative.getOfficePageHighlights(id, activeSearchGen, pageIndex, currentHitIdx)
             }
+
+            override fun hasActiveSearch(): Boolean = totalSearchHits > 0 && activeSearchGen > 0L
         }
 
     // ========================================================================

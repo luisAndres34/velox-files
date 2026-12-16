@@ -410,6 +410,9 @@ class SheetViewerActivity : AppCompatActivity() {
                 finish()
                 return@launch
             }
+            if (password.isNotEmpty()) {
+                window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+            }
             wbId = id
             val names = withContext(Dispatchers.IO) {
                 VeloxNative.getWorkbookSheetNames(id) ?: arrayOf("Hoja 1")
@@ -549,29 +552,20 @@ class SheetViewerActivity : AppCompatActivity() {
     }
 
     private fun showGoToCellDialog() {
-        val input = EditText(this).apply {
-            hint = "Ej. G140, A1, AA250"
-            setSingleLine(true)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
-        }
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(18.dpPx(), 8.dpPx(), 18.dpPx(), 0)
-            addView(input)
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Ir a celda")
-            .setView(box)
-            .setNegativeButton("Cancelar", null)
-            .setPositiveButton("Ir") { _, _ ->
-                val ref = parseA1Reference(input.text?.toString()?.trim() ?: "")
-                if (ref != null) {
-                    sheetView.scrollToCell(ref.first, ref.second, select = true)
-                } else {
-                    Toast.makeText(this, "Referencia no válida (usa ej. B25)", Toast.LENGTH_SHORT).show()
-                }
+        FloatingMenuKit.showFloatingInput(
+            context = this,
+            title = "Ir a celda",
+            hint = "Ej. G140, A1, AA250",
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS,
+            positiveLabel = "Ir"
+        ) { raw ->
+            val ref = parseA1Reference(raw.trim())
+            if (ref != null) {
+                sheetView.scrollToCell(ref.first, ref.second, select = true)
+            } else {
+                Toast.makeText(this, "Referencia no válida (usa ej. B25)", Toast.LENGTH_SHORT).show()
             }
-            .show()
+        }
     }
 
     private fun parseA1Reference(raw: String): Pair<Int, Int>? {

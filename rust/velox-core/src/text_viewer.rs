@@ -331,7 +331,11 @@ impl MappedDocument {
             } else {
                 slice
             };
-            out.push(String::from_utf8_lossy(clamped).into_owned());
+            let decoded = match std::str::from_utf8(clamped) {
+                Ok(s) => s.to_string(),
+                Err(_) => encoding_rs::WINDOWS_1252.decode(clamped).0.into_owned(),
+            };
+            out.push(decoded);
             cur_off = if line_end < data.len() {
                 line_end + 1
             } else {
@@ -831,7 +835,11 @@ fn search_chunk_unicode<F: Fn() -> bool>(
     if norm_needle.is_empty() {
         return Vec::new();
     }
-    let finder = memmem::Finder::new(norm_needle.as_bytes());
+    let needle_bytes = norm_needle.as_bytes();
+    let needle_ascii = norm_needle.is_ascii();
+    let first_lo = needle_bytes[0].to_ascii_lowercase();
+    let first_hi = if case_sensitive { first_lo } else { needle_bytes[0].to_ascii_uppercase() };
+    let finder = memmem::Finder::new(needle_bytes);
     let mut hits = Vec::new();
     let mut line_num = base_line;
     let mut line_start = 0usize;
@@ -850,76 +858,114 @@ fn search_chunk_unicode<F: Fn() -> bool>(
         }
 
         if !raw_line.is_empty() {
-            // Bound RAM on ultra-long single-line files (e.g. 80 MB minified JSON):
-            // scan in overlapping 512 KB UTF-8 windows instead of normalizing the entire line at once!
-            const MAX_WINDOW_BYTES: usize = 512 * 1024;
-            let overlap = (norm_needle.len() * 4).clamp(64, 16 * 1024);
-            let mut win_start = 0usize;
-            let mut prev_emitted_end = 0usize;
-            let mut prefix_utf16_acc = 0u32;
-            let mut prefix_utf16_byte = 0usize;
+            if needle_ascii && raw_line.is_ascii() {
+                if raw_line.len() >= needle_bytes.len() {
+                    let mut pos = 0usize;
+                    while pos + needle_bytes.len() <= raw_line.len() {
+                        let hay = &raw_line[pos..raw_line.len() - needle_bytes.len() + 1];
+                        let rel = if case_sensitive {
+                            memchr::memchr(needle_bytes[0], hay)
+                        } else if first_lo == first_hi {
+                            memchr::memchr(first_lo, hay)
+                        } else {
+                            memchr::memchr2(first_lo, first_hi, hay)
+                        };
+                        let Some(r) = rel else {
+                            break;
+                        };
+                        let cand = pos + r;
+                        let end = cand + needle_bytes.len();
+                        let matched = if case_sensitive {
+                            &raw_line[cand..end] == needle_bytes
+                        } else {
+                            raw_line[cand..end].eq_ignore_ascii_case(needle_bytes)
+                        };
+                        if matched && (!whole_word || is_whole_word_bytes(raw_line, cand, end)) {
+                            hits.push(TextSearchHit {
+                                byte_offset: (chunk_global_offset + line_start + cand) as u64,
+                                match_byte_len: needle_bytes.len() as u32,
+                                line_number: line_num,
+                                col_char_start: cand as u32,
+                                col_char_end: end as u32,
+                            });
+                            pos = end;
+                        } else {
+                            pos = cand + 1;
+                        }
+                    }
+                }
+            } else {
+                // Bound RAM on ultra-long single-line files (e.g. 80 MB minified JSON):
+                // scan in overlapping 512 KB UTF-8 windows instead of normalizing the entire line at once!
+                const MAX_WINDOW_BYTES: usize = 512 * 1024;
+                let overlap = (norm_needle.len() * 4).clamp(64, 16 * 1024);
+                let mut win_start = 0usize;
+                let mut prev_emitted_end = 0usize;
+                let mut prefix_utf16_acc = 0u32;
+                let mut prefix_utf16_byte = 0usize;
 
-            while win_start < raw_line.len() {
-                if is_cancelled() {
-                    return hits;
-                }
-                let mut win_end = (win_start + MAX_WINDOW_BYTES).min(raw_line.len());
-                // Align win_end to UTF-8 char boundary
-                while win_end < raw_line.len() && (raw_line[win_end] & 0xC0) == 0x80 {
-                    win_end += 1;
-                }
-                let win_slice = &raw_line[win_start..win_end];
-                let line_str = String::from_utf8_lossy(win_slice);
-                let (norm_line, byte_map) =
-                    normalize_with_byte_map(&line_str, case_sensitive, ignore_accents);
-                let norm_bytes = norm_line.as_bytes();
-                let mut search_from = 0usize;
-                while search_from + norm_needle.len() <= norm_bytes.len() {
-                    let Some(rel) = finder.find(&norm_bytes[search_from..]) else {
-                        break;
-                    };
-                    let n_start = search_from + rel;
-                    let n_end = n_start + norm_needle.len();
-                    if !whole_word || is_whole_word_match(&norm_line, n_start, n_end) {
-                        let orig_start = win_start + byte_map[n_start];
-                        let orig_end = win_start + byte_map[n_end];
-                        // Deduplicate hits that fall inside the overlap zone with the previous window
-                        if orig_start >= prev_emitted_end {
-                            if orig_start > prefix_utf16_byte {
-                                prefix_utf16_acc += String::from_utf8_lossy(
-                                    &raw_line[prefix_utf16_byte..orig_start],
+                while win_start < raw_line.len() {
+                    if is_cancelled() {
+                        return hits;
+                    }
+                    let mut win_end = (win_start + MAX_WINDOW_BYTES).min(raw_line.len());
+                    // Align win_end to UTF-8 char boundary
+                    while win_end < raw_line.len() && (raw_line[win_end] & 0xC0) == 0x80 {
+                        win_end += 1;
+                    }
+                    let win_slice = &raw_line[win_start..win_end];
+                    let line_str = String::from_utf8_lossy(win_slice);
+                    let (norm_line, byte_map) =
+                        normalize_with_byte_map(&line_str, case_sensitive, ignore_accents);
+                    let norm_bytes = norm_line.as_bytes();
+                    let mut search_from = 0usize;
+                    while search_from + norm_needle.len() <= norm_bytes.len() {
+                        let Some(rel) = finder.find(&norm_bytes[search_from..]) else {
+                            break;
+                        };
+                        let n_start = search_from + rel;
+                        let n_end = n_start + norm_needle.len();
+                        if !whole_word || is_whole_word_match(&norm_line, n_start, n_end) {
+                            let orig_start = win_start + byte_map[n_start];
+                            let orig_end = win_start + byte_map[n_end];
+                            // Deduplicate hits that fall inside the overlap zone with the previous window
+                            if orig_start >= prev_emitted_end {
+                                if orig_start > prefix_utf16_byte {
+                                    prefix_utf16_acc += String::from_utf8_lossy(
+                                        &raw_line[prefix_utf16_byte..orig_start],
+                                    )
+                                    .encode_utf16()
+                                    .count() as u32;
+                                    prefix_utf16_byte = orig_start;
+                                }
+                                let match_u16 = String::from_utf8_lossy(
+                                    &raw_line[orig_start..orig_end.min(raw_line.len())],
                                 )
                                 .encode_utf16()
                                 .count() as u32;
-                                prefix_utf16_byte = orig_start;
+                                hits.push(TextSearchHit {
+                                    byte_offset: (chunk_global_offset + line_start + orig_start) as u64,
+                                    match_byte_len: (orig_end.saturating_sub(orig_start)) as u32,
+                                    line_number: line_num,
+                                    col_char_start: prefix_utf16_acc,
+                                    col_char_end: prefix_utf16_acc + match_u16,
+                                });
+                                prev_emitted_end = orig_end.max(orig_start + 1);
                             }
-                            let match_u16 = String::from_utf8_lossy(
-                                &raw_line[orig_start..orig_end.min(raw_line.len())],
-                            )
-                            .encode_utf16()
-                            .count() as u32;
-                            hits.push(TextSearchHit {
-                                byte_offset: (chunk_global_offset + line_start + orig_start) as u64,
-                                match_byte_len: (orig_end.saturating_sub(orig_start)) as u32,
-                                line_number: line_num,
-                                col_char_start: prefix_utf16_acc,
-                                col_char_end: prefix_utf16_acc + match_u16,
-                            });
-                            prev_emitted_end = orig_end.max(orig_start + 1);
+                            search_from = n_end.max(n_start + 1);
+                        } else {
+                            search_from = n_start + 1;
                         }
-                        search_from = n_end.max(n_start + 1);
-                    } else {
-                        search_from = n_start + 1;
                     }
+                    if win_end >= raw_line.len() {
+                        break;
+                    }
+                    let mut next_start = win_end.saturating_sub(overlap);
+                    while next_start < win_end && (raw_line[next_start] & 0xC0) == 0x80 {
+                        next_start += 1;
+                    }
+                    win_start = next_start.max(win_start + 1);
                 }
-                if win_end >= raw_line.len() {
-                    break;
-                }
-                let mut next_start = win_end.saturating_sub(overlap);
-                while next_start < win_end && (raw_line[next_start] & 0xC0) == 0x80 {
-                    next_start += 1;
-                }
-                win_start = next_start.max(win_start + 1);
             }
         }
 

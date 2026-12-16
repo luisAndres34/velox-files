@@ -7,6 +7,7 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.text.TextPaint
 import android.text.TextUtils
+import android.util.TypedValue
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
@@ -644,8 +645,16 @@ class FastSheetCanvasView(context: Context) : View(context) {
         val lastR = min(maxRows - 1, firstR + visRows)
         val lastC = min(maxCols - 1, firstC + visCols)
 
-        cellTextPaint.textSize = 13f * density * zoom
-        headerTextPaint.textSize = 11f * density * zoom.coerceIn(0.8f, 1.25f)
+        cellTextPaint.textSize = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_SP,
+            13f * zoom,
+            resources.displayMetrics
+        )
+        headerTextPaint.textSize = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_SP,
+            11f * zoom.coerceIn(0.8f, 1.25f),
+            resources.displayMetrics
+        )
         if (ellipCacheZoom != zoom) {
             for (i in 0 until cellCount) cellEllipTexts[i] = null
             ellipCacheZoom = zoom

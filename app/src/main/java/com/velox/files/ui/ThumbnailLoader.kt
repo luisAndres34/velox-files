@@ -81,14 +81,19 @@ object ThumbnailLoader {
 
             // Primary fast path: decode directly into Bitmap pixels via AndroidBitmap_lockPixels
             val directBmp = Bitmap.createBitmap(THUMB_PX, THUMB_PX, Bitmap.Config.ARGB_8888)
-            val ok = VeloxNative.decodeThumbIntoBitmap(fullPath, THUMB_PX, true, expectedGen, directBmp)
-            if (ok) {
+            val status = VeloxNative.decodeThumbIntoBitmap(fullPath, THUMB_PX, true, expectedGen, directBmp)
+            if (status == 1) {
                 memCache.put(fullPath, directBmp)
                 mainHandler.post { onReady(fullPath, directBmp) }
                 return@execute
             }
+            if (status == 0) {
+                directBmp.recycle()
+                return@execute
+            }
+            directBmp.recycle()
 
-            // Fallback path if lockPixels unavailable
+            // Fallback path only when lockPixels is unavailable (status == -1)
             val payload = VeloxNative.decodeImageRgba(fullPath, THUMB_PX, true, expectedGen)
                 ?: return@execute
             if (payload.size <= 24) return@execute
@@ -104,5 +109,130 @@ object ThumbnailLoader {
 
             mainHandler.post { onReady(fullPath, bmp) }
         }
+    }
+
+    /**
+     * Unified smart thumbnail loader for Images, Videos (MediaMetadataRetriever),
+     * PDFs (first page via Rust hayro), and APKs (PackageManager icon).
+     */
+    fun requestSmartThumbnail(
+        context: android.content.Context,
+        fullPath: String,
+        category: Int,
+        onReady: (String, Bitmap) -> Unit
+    ) {
+        if (fullPath.isEmpty()) return
+        if (category == VeloxNative.CAT_IMAGE) {
+            requestThumbnail(fullPath, onReady)
+            return
+        }
+        memCache.get(fullPath)?.let {
+            onReady(fullPath, it)
+            return
+        }
+        val expectedGen = scrollGen.get()
+        val appCtx = context.applicationContext
+        executor.execute {
+            if (scrollGen.get() != expectedGen) return@execute
+            memCache.get(fullPath)?.let { cached ->
+                mainHandler.post { onReady(fullPath, cached) }
+                return@execute
+            }
+            val bmp: Bitmap? = try {
+                when (category) {
+                    VeloxNative.CAT_VIDEO -> loadCachedOrDecode(fullPath, expectedGen) {
+                        decodeVideoFrame(fullPath)
+                    }
+                    VeloxNative.CAT_PDF -> decodePdfCover(fullPath, expectedGen)
+                    VeloxNative.CAT_APK -> loadCachedOrDecode(fullPath, expectedGen) {
+                        decodeApkIcon(appCtx, fullPath)
+                    }
+                    else -> null
+                }
+            } catch (_: Throwable) {
+                null
+            }
+            if (bmp != null && scrollGen.get() == expectedGen) {
+                memCache.put(fullPath, bmp)
+                mainHandler.post { onReady(fullPath, bmp) }
+            }
+        }
+    }
+
+    private fun loadCachedOrDecode(
+        path: String,
+        expectedGen: Long,
+        decodeFn: () -> Bitmap?
+    ): Bitmap? {
+        val cachedBmp = Bitmap.createBitmap(THUMB_PX, THUMB_PX, Bitmap.Config.ARGB_8888)
+        if (VeloxNative.getCachedThumbIntoBitmap(path, THUMB_PX, expectedGen, cachedBmp)) {
+            return cachedBmp
+        }
+        cachedBmp.recycle()
+        if (scrollGen.get() != expectedGen) return null
+        val decoded = decodeFn() ?: return null
+        val normalized = normalizeThumbBitmap(decoded)
+        VeloxNative.putCachedThumbFromBitmap(path, THUMB_PX, normalized)
+        return normalized
+    }
+
+    private fun normalizeThumbBitmap(src: Bitmap): Bitmap {
+        if (src.config == Bitmap.Config.ARGB_8888 && src.width <= THUMB_PX * 2 && src.height <= THUMB_PX * 2) {
+            return src
+        }
+        val scale = (THUMB_PX.toFloat() / minOf(src.width, src.height).coerceAtLeast(1)).coerceAtMost(1f)
+        val tw = (src.width * scale).toInt().coerceIn(1, THUMB_PX * 2)
+        val th = (src.height * scale).toInt().coerceIn(1, THUMB_PX * 2)
+        val out = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(out)
+        canvas.drawBitmap(src, null, android.graphics.Rect(0, 0, tw, th), null)
+        if (out !== src) src.recycle()
+        return out
+    }
+
+    private fun decodeVideoFrame(path: String): Bitmap? {
+        val mmr = android.media.MediaMetadataRetriever()
+        return try {
+            mmr.setDataSource(path)
+            val frame = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) {
+                mmr.getScaledFrameAtTime(
+                    -1L,
+                    android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    THUMB_PX * 2,
+                    THUMB_PX * 2
+                )
+            } else {
+                mmr.frameAtTime
+            }
+            frame
+        } catch (_: Throwable) {
+            null
+        } finally {
+            try { mmr.release() } catch (_: Throwable) {}
+        }
+    }
+
+    private fun decodePdfCover(path: String, expectedGen: Long): Bitmap? {
+        val bmp = Bitmap.createBitmap(THUMB_PX, THUMB_PX, Bitmap.Config.ARGB_8888)
+        if (VeloxNative.decodePdfThumbIntoBitmap(path, THUMB_PX, true, expectedGen, bmp)) {
+            return bmp
+        }
+        bmp.recycle()
+        return null
+    }
+
+    @Suppress("DEPRECATION")
+    private fun decodeApkIcon(context: android.content.Context, path: String): Bitmap? {
+        val pm = context.packageManager
+        val info = pm.getPackageArchiveInfo(path, 0) ?: return null
+        val appInfo = info.applicationInfo ?: return null
+        appInfo.sourceDir = path
+        appInfo.publicSourceDir = path
+        val drawable = appInfo.loadIcon(pm) ?: return null
+        val bmp = Bitmap.createBitmap(THUMB_PX, THUMB_PX, Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(bmp)
+        drawable.setBounds(0, 0, THUMB_PX, THUMB_PX)
+        drawable.draw(canvas)
+        return bmp
     }
 }

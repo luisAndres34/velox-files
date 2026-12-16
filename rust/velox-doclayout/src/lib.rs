@@ -215,7 +215,8 @@ mod tests {
         assert!((mobile.pages[0].width_pt - 360.0).abs() < 1.0);
 
         // Unified vello_cpu rasterization succeeds with non-white ink pixels
-        let rgba = doc.render_full_page(0, 306, 396).unwrap();
+        let pixmap = doc.render_full_page(0, 306, 396).unwrap();
+        let rgba = pixmap.data_as_u8_slice();
         assert_eq!(rgba.len(), 306 * 396 * 4);
         assert!(rgba.chunks_exact(4).any(|p| p[0] < 240 || p[1] < 240 || p[2] < 240));
     }
@@ -239,7 +240,8 @@ mod tests {
         assert!(note_hits[0].in_notes);
 
         // Unified vello_cpu rasterization renders slide & table
-        let rgba = doc.render_full_page(0, 480, 270).unwrap();
+        let pixmap = doc.render_full_page(0, 480, 270).unwrap();
+        let rgba = pixmap.data_as_u8_slice();
         assert_eq!(rgba.len(), 480 * 270 * 4);
         assert!(rgba.chunks_exact(4).any(|p| p[0] < 240 || p[1] < 240 || p[2] < 240));
     }
@@ -312,13 +314,14 @@ mod tests {
                 y: 0.0,
                 w: 240.0,
                 h: 100.0,
-                svg_xml: svg.to_string(),
+                parsed: crate::display::parse_svg_once(svg).map(std::sync::Arc::new),
             }],
             text_map: PageTextMap::default(),
             notes: String::new(),
         };
         let doc = DisplayDocument::from_pages(vec![page], 12.0);
-        let rgba = doc.render_full_page(0, 240, 100).unwrap();
+        let pixmap = doc.render_full_page(0, 240, 100).unwrap();
+        let rgba = pixmap.data_as_u8_slice();
         let mut dark_right = 0usize;
         let mut dark_left = 0usize;
         for y in 0..100usize {
@@ -501,13 +504,14 @@ mod tests {
                 y: 0.0,
                 w: 200.0,
                 h: 100.0,
-                svg_xml: svg.to_string(),
+                parsed: crate::display::parse_svg_once(svg).map(std::sync::Arc::new),
             }],
             text_map: PageTextMap::default(),
             notes: String::new(),
         };
         let doc = DisplayDocument::from_pages(vec![page], 12.0);
-        let rgba = doc.render_full_page(0, 200, 100).unwrap();
+        let pixmap = doc.render_full_page(0, 200, 100).unwrap();
+        let rgba = pixmap.data_as_u8_slice();
         let mut upper_ink = 0usize;
         let mut lower_ink = 0usize;
         for y in 0..100usize {
@@ -524,5 +528,19 @@ mod tests {
         }
         assert!(upper_ink > 10, "Expected upper tspan ink, got {upper_ink}");
         assert!(lower_ink > 10, "Expected lower tspan ink, got {lower_ink}");
+    }
+
+    #[test]
+    fn decoded_image_cache_evicts_lru_within_budget() {
+        let cache = crate::display::DecodedImageCache::new(1024 * 1024); // 1 MiB minimum budget
+        let pm1 = std::sync::Arc::new(vello_cpu::Pixmap::new(400, 400)); // ~640 KB
+        let pm2 = std::sync::Arc::new(vello_cpu::Pixmap::new(400, 400)); // ~640 KB
+        cache.put(1, pm1);
+        assert_eq!(cache.len(), 1);
+        cache.put(2, pm2);
+        // Inserting pm2 must evict pm1 so total stays within 1 MiB budget
+        assert_eq!(cache.len(), 1);
+        assert!(cache.get(1).is_none());
+        assert!(cache.get(2).is_some());
     }
 }

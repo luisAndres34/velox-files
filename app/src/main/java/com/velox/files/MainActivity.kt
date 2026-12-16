@@ -26,6 +26,7 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
@@ -36,6 +37,8 @@ import androidx.recyclerview.widget.RecyclerView
 import com.velox.files.nativecore.EngineStats
 import com.velox.files.nativecore.GlobalSearchItem
 import com.velox.files.nativecore.VeloxNative
+import com.velox.files.transfer.TransferManager
+import com.velox.files.transfer.TransferOp
 import com.velox.files.ui.FileListAdapter
 import com.velox.files.ui.FloatingDock
 import com.velox.files.ui.FloatingDockButton
@@ -47,7 +50,9 @@ import com.velox.files.ui.FloatingSearchCapsule
 import com.velox.files.ui.ThumbnailLoader
 import com.velox.files.ui.setFloatingVisible
 import com.velox.files.util.Formatters
+import com.velox.files.util.TrashManager
 import com.velox.files.util.UriOpener
+import com.velox.files.util.VeloxFileOpener
 import com.velox.files.util.VeloxPrefs
 import com.velox.files.viewer.DocxViewerActivity
 import com.velox.files.viewer.ImageViewerActivity
@@ -86,10 +91,32 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
     private lateinit var selectionCountText: TextView
     private lateinit var clipboardBar: LinearLayout
     private lateinit var clipboardText: TextView
+    private lateinit var transferPill: LinearLayout
+    private lateinit var transferTitleText: TextView
+    private lateinit var transferSubtitleText: TextView
+    private lateinit var transferProgressBar: ProgressBar
+    private lateinit var transferCancelBtn: TextView
+    private var notificationPermRequested = false
     private lateinit var permissionOverlay: LinearLayout
     private lateinit var emptyText: TextView
     private lateinit var progressBar: ProgressBar
     private lateinit var topHeaderCard: LinearLayout
+    private lateinit var viewModePill: TextView
+    private lateinit var tabsPill: TextView
+
+    // Multi-tab folder paths
+    private val openTabs = mutableListOf<String>()
+    private var activeTabIdx = 0
+    private var isGridMode = false
+    private var lastAppliedThemeMode = -1
+
+    // Virtual archive folder browsing state (ZIP / TAR.GZ / TAR / 7z)
+    private data class ArchiveRawEntry(val name: String, val size: Long, val isDir: Boolean)
+    private var currentArchivePath: String? = null
+    private var currentArchiveInnerDir: String = ""
+    private var currentArchiveAllEntries: List<ArchiveRawEntry> = emptyList()
+    private var clipboardArchiveSource: String? = null
+    private var clipboardArchiveStripPrefix: String = ""
 
     private val primaryExternalPath: String by lazy {
         Environment.getExternalStorageDirectory().absolutePath
@@ -149,40 +176,102 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
     private var clipboardPaths: List<String> = emptyList()
     private var clipboardIsMove: Boolean = false
 
+    private val openFolderLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        val path = res.data?.getStringExtra(VeloxFileOpener.EXTRA_OPEN_PATH)
+        if (!path.isNullOrEmpty() && File(path).isDirectory) {
+            currentArchivePath = null
+            openDirectory(path)
+        }
+    }
+
     private val dp: Float get() = resources.displayMetrics.density
     private fun Int.dpPx(): Int = (this * dp).toInt()
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        lastAppliedThemeMode = VeloxPrefs.themeMode(this)
+        FloatingPalette.applyTheme(this)
         FloatingMenuKit.enableVeloxEdgeToEdge(this)
         super.onCreate(savedInstanceState)
         showHidden = VeloxPrefs.showHidden(this)
         preferRootFastPath = VeloxPrefs.preferRootFastPath(this)
+        isGridMode = VeloxPrefs.isGridMode(this)
         currentPath = if (preferRootFastPath && VeloxNative.isDataMediaAccessible()) {
             "/data/media/0"
         } else {
             primaryExternalPath
         }
+        openTabs.clear()
+        openTabs.add(currentPath)
+        activeTabIdx = 0
 
         buildUi()
         applyTelemetryVisibility()
         setupBackNavigation()
+        observeTransfers()
 
         if (hasStorageAccess()) {
             permissionOverlay.visibility = View.GONE
-            openDirectory(currentPath)
+            handleShortcutIntent(intent)
+            lifecycleScope.launch(Dispatchers.IO) {
+                TrashManager.purgeExpired30dIfEnabled(applicationContext)
+            }
         } else {
             permissionOverlay.visibility = View.VISIBLE
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (hasStorageAccess()) {
+            handleShortcutIntent(intent)
+        }
+    }
+
+    private fun handleShortcutIntent(intent: Intent?) {
+        when (intent?.action) {
+            "com.velox.files.ACTION_SHORTCUT_DOWNLOADS" -> {
+                val dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).absolutePath
+                openDirectory(if (File(dl).exists()) dl else primaryExternalPath)
+            }
+            "com.velox.files.ACTION_SHORTCUT_SEARCH" -> {
+                openDirectory(currentPath)
+                if (searchCapsule.visibility != View.VISIBLE) toggleSearchCapsule()
+                globalSearchMode = true
+                searchCapsule.setChipActive(searchScopeChip, true, "Global")
+            }
+            "com.velox.files.ACTION_SHORTCUT_ANALYZER" -> {
+                openDirectory(currentPath)
+                showStorageAnalyzerDialog()
+            }
+            else -> openDirectory(currentPath)
+        }
+    }
+
     override fun onResume() {
         super.onResume()
+        val newTheme = VeloxPrefs.themeMode(this)
+        if (lastAppliedThemeMode != -1 && newTheme != lastAppliedThemeMode) {
+            recreate()
+            return
+        }
+        val newHidden = VeloxPrefs.showHidden(this)
+        val hiddenChanged = newHidden != showHidden
+        showHidden = newHidden
+        val newGrid = VeloxPrefs.isGridMode(this)
+        if (newGrid != isGridMode) {
+            toggleGridMode()
+        }
         applyTelemetryVisibility()
         if (hasStorageAccess()) {
             if (permissionOverlay.visibility == View.VISIBLE) {
                 permissionOverlay.visibility = View.GONE
                 openDirectory(currentPath)
-            } else if (sessionId != 0L) {
+            } else if (hiddenChanged && currentArchivePath == null) {
+                openDirectory(currentPath, preserveScroll = true)
+            } else if (sessionId != 0L && currentArchivePath == null) {
                 startWatchLoop()
             }
         }
@@ -319,8 +408,54 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
         }
         headerTop.addView(progressBar)
 
+        viewModePill = TextView(this).apply {
+            text = if (isGridMode) "Lista" else "Grid"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(FloatingPalette.TEXT_PRIMARY)
+            setPadding(9.dpPx(), 5.dpPx(), 9.dpPx(), 5.dpPx())
+            background = FloatingMenuKit.createInteractivePillDrawable(
+                this@MainActivity,
+                FloatingPalette.CHIP_BG,
+                FloatingPalette.DOCK_BORDER,
+                radiusDp = 14f,
+                strokeDp = 1f
+            )
+            setOnClickListener { toggleGridMode() }
+        }
+        headerTop.addView(
+            viewModePill,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = 6.dpPx() }
+        )
+
+        tabsPill = TextView(this).apply {
+            text = "1"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(FloatingPalette.ACCENT)
+            setPadding(9.dpPx(), 5.dpPx(), 9.dpPx(), 5.dpPx())
+            background = FloatingMenuKit.createInteractivePillDrawable(
+                this@MainActivity,
+                FloatingPalette.DOCK_ACTIVE_BG,
+                0x4438BDF8,
+                radiusDp = 14f,
+                strokeDp = 1f
+            )
+            setOnClickListener { showTabsDialog() }
+        }
+        headerTop.addView(
+            tabsPill,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = 6.dpPx() }
+        )
+
         val rootsBtn = TextView(this).apply {
-            text = "Discos"
+            text = "Inicio"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             setTypeface(null, Typeface.BOLD)
             setTextColor(FloatingPalette.ACCENT)
@@ -332,14 +467,14 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
                 radiusDp = 14f,
                 strokeDp = 1f
             )
-            setOnClickListener { showStorageRootsDialog() }
+            setOnClickListener { showDashboardDialog() }
         }
         headerTop.addView(
             rootsBtn,
             LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { marginStart = 8.dpPx() }
+            ).apply { marginStart = 6.dpPx() }
         )
         topHeaderCard.addView(headerTop)
 
@@ -382,8 +517,13 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
             )
         }
 
-        layoutManager = LinearLayoutManager(this)
-        adapter = FileListAdapter(this)
+        val spanCols = ((resources.displayMetrics.widthPixels / dp) / 120f).toInt().coerceIn(2, 4)
+        layoutManager = if (isGridMode) {
+            androidx.recyclerview.widget.GridLayoutManager(this, spanCols)
+        } else {
+            LinearLayoutManager(this)
+        }
+        adapter = FileListAdapter(this).apply { gridMode = isGridMode }
         recyclerView = RecyclerView(this).apply {
             this.layoutManager = this@MainActivity.layoutManager
             this.adapter = this@MainActivity.adapter
@@ -393,6 +533,7 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
             setPadding(0, 4.dpPx(), 0, 116.dpPx())
             setItemViewCacheSize(24)
             recycledViewPool.setMaxRecycledViews(0, 36)
+            recycledViewPool.setMaxRecycledViews(1, 40)
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -526,14 +667,96 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
             cancelClipBtn,
             LinearLayout.LayoutParams(36.dpPx(), 36.dpPx()).apply { marginStart = 4.dpPx() }
         )
+        // Floating Transfer Progress Pill (ForegroundService queue + real MB/s, ETA & Cancel)
+        transferPill = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            background = FloatingMenuKit.createCapsuleBackground(
+                this@MainActivity,
+                FloatingPalette.DOCK_ELEVATED,
+                FloatingPalette.DOCK_BORDER,
+                radiusDp = 20f,
+                strokeDp = 1f
+            )
+            elevation = 12f * dp
+            setPadding(14.dpPx(), 10.dpPx(), 12.dpPx(), 10.dpPx())
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = 8.dpPx()
+            }
+        }
+        val transferHeaderRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val transferTextCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = 8.dpPx()
+            }
+        }
+        transferTitleText = TextView(this).apply {
+            setTextColor(FloatingPalette.TEXT_PRIMARY)
+            textSize = 12.5f
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        transferSubtitleText = TextView(this).apply {
+            setTextColor(FloatingPalette.TEXT_SECONDARY)
+            textSize = 11f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        transferTextCol.addView(transferTitleText)
+        transferTextCol.addView(transferSubtitleText)
+
+        transferCancelBtn = TextView(this).apply {
+            text = "Cancelar"
+            setTextColor(FloatingPalette.DANGER)
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(10.dpPx(), 5.dpPx(), 10.dpPx(), 5.dpPx())
+            background = FloatingMenuKit.createInteractivePillDrawable(
+                this@MainActivity,
+                0x22F85149,
+                0x55F85149,
+                radiusDp = 12f,
+                strokeDp = 1f
+            )
+            setOnClickListener { TransferManager.cancelActive() }
+        }
+        transferHeaderRow.addView(transferTextCol)
+        transferHeaderRow.addView(transferCancelBtn)
+
+        transferProgressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            isIndeterminate = true
+            progressTintList = android.content.res.ColorStateList.valueOf(FloatingPalette.ACCENT)
+            indeterminateTintList = android.content.res.ColorStateList.valueOf(FloatingPalette.ACCENT)
+            progressBackgroundTintList = android.content.res.ColorStateList.valueOf(FloatingPalette.CHIP_BG)
+        }
+        transferPill.addView(transferHeaderRow)
+        transferPill.addView(
+            transferProgressBar,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 4.dpPx()).apply {
+                topMargin = 7.dpPx()
+            }
+        )
+        bottomFloatingStack.addView(transferPill)
+
         bottomFloatingStack.addView(clipboardBar)
 
         mainFloatingDock = FloatingDock(this).apply {
-            addAction(FloatingIcon.HOME, "Inicio") { navigateHomeOrRoots() }
+            addAction(FloatingIcon.HOME, "Inicio") { showDashboardDialog() }
             searchDockBtn = addAction(FloatingIcon.SEARCH, "Buscar") { toggleSearchCapsule() }
             addAction(FloatingIcon.SORT, "Ordenar") { showSortDialog() }
             addAction(FloatingIcon.NEW_FOLDER, "Nuevo") { showCreateFolderDialog() }
-            addAction(FloatingIcon.MORE, "Más") { showSettingsDialog() }
+            addAction(FloatingIcon.MORE, "Ajustes") {
+                startActivity(Intent(this@MainActivity, SettingsActivity::class.java))
+            }
         }
         bottomFloatingStack.addView(
             mainFloatingDock,
@@ -708,16 +931,22 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
         if (paths.size == 1) {
             items.add("Renombrar")
             actions.add { showRenameDialog(paths[0]) }
-            items.add("Propiedades")
+            items.add("Propiedades y Hashes")
             actions.add { showPropertiesDialog(paths[0]) }
+        } else {
+            items.add("Renombrar por lotes")
+            actions.add { showBatchRenameDialog(paths) }
         }
+        items.add("Comprimir en ZIP")
+        actions.add { showCompressToZipDialog(paths) }
         items.add("Compartir")
         actions.add { shareSelectedPaths(paths) }
 
-        AlertDialog.Builder(this)
-            .setTitle("${paths.size} seleccionados")
-            .setItems(items.toTypedArray()) { _, which -> actions[which]() }
-            .show()
+        FloatingMenuKit.showFloatingChoices(
+            context = this,
+            title = "${paths.size} seleccionados",
+            items = items
+        ) { which -> actions[which]() }
     }
 
     private fun shareSelectedPaths(paths: List<String>) {
@@ -764,6 +993,19 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
                     closeSearchCapsule()
                     return
                 }
+                if (currentArchivePath != null) {
+                    if (currentArchiveInnerDir.isNotEmpty()) {
+                        val trimmed = currentArchiveInnerDir.trimEnd('/')
+                        val parentInner = trimmed.substringBeforeLast('/', "")
+                        renderArchiveDir(if (parentInner.isEmpty()) "" else "$parentInner/")
+                    } else {
+                        currentArchivePath = null
+                        currentArchiveInnerDir = ""
+                        currentArchiveAllEntries = emptyList()
+                        openDirectory(currentPath, preserveScroll = true)
+                    }
+                    return
+                }
                 val parent = File(currentPath).parentFile
                 if (parent != null && parent.absolutePath != currentPath && parent.canRead()) {
                     openDirectory(parent.absolutePath)
@@ -783,6 +1025,9 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
     }
 
     fun openDirectory(path: String, preserveScroll: Boolean = false) {
+        currentArchivePath = null
+        currentArchiveInnerDir = ""
+        currentArchiveAllEntries = emptyList()
         val prevScrollPos = if (preserveScroll) layoutManager.findFirstVisibleItemPosition() else 0
         openDirJob?.cancel()
         progressivePollJob?.cancel()
@@ -1158,6 +1403,14 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
         name: String,
         fullPath: String
     ) {
+        if (currentArchivePath != null) {
+            if (isDir) {
+                renderArchiveDir(fullPath)
+            } else {
+                showArchiveFileActionMenu(name, fullPath)
+            }
+            return
+        }
         if (isDir) {
             if (globalSearchMode) {
                 globalSearchMode = false
@@ -1205,6 +1458,16 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
                     putExtra(TextViewerActivity.EXTRA_HEX_MODE, false)
                 })
             }
+            VeloxNative.CAT_ARCHIVE -> {
+                val low = fullPath.lowercase()
+                if (low.endsWith(".zip") || low.endsWith(".7z") ||
+                    low.endsWith(".tar.gz") || low.endsWith(".tgz") || low.endsWith(".tar")
+                ) {
+                    openArchiveAsFolder(fullPath)
+                } else {
+                    showOpenChoiceDialog(name, fullPath)
+                }
+            }
             VeloxNative.CAT_VIDEO, VeloxNative.CAT_AUDIO, VeloxNative.CAT_APK -> {
                 openWithSystemApp(fullPath)
             }
@@ -1224,77 +1487,97 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
             updateSelectionBar()
             return
         }
+        if (currentArchivePath != null) {
+            showArchiveFileActionMenu(File(fullPath.trimEnd('/')).name, fullPath)
+            return
+        }
         val name = File(fullPath).name
-        val options = arrayOf(
-            "Seleccionar varios",
-            "Propiedades",
-            "Abrir como texto",
-            "Abrir en modo binario",
-            "Renombrar",
-            "Copiar",
-            "Mover",
-            "Eliminar",
-            "Abrir con otra app"
-        )
-        AlertDialog.Builder(this)
-            .setTitle(name)
-            .setItems(options) { _, which ->
-                when (which) {
-                    0 -> {
-                        adapter.toggleSelection(entryId)
-                        updateSelectionBar()
-                    }
-                    1 -> showPropertiesDialog(fullPath)
-                    2 -> startActivity(Intent(this, TextViewerActivity::class.java).apply {
-                        putExtra(TextViewerActivity.EXTRA_PATH, fullPath)
-                        putExtra(TextViewerActivity.EXTRA_HEX_MODE, false)
-                    })
-                    3 -> startActivity(Intent(this, TextViewerActivity::class.java).apply {
-                        putExtra(TextViewerActivity.EXTRA_PATH, fullPath)
-                        putExtra(TextViewerActivity.EXTRA_HEX_MODE, true)
-                    })
-                    4 -> showRenameDialog(fullPath)
-                    5 -> {
-                        clipboardPaths = listOf(fullPath)
-                        clipboardIsMove = false
-                        updateClipboardBar()
-                    }
-                    6 -> {
-                        clipboardPaths = listOf(fullPath)
-                        clipboardIsMove = true
-                        updateClipboardBar()
-                    }
-                    7 -> confirmDeletePaths(listOf(fullPath))
-                    8 -> openWithSystemApp(fullPath)
-                }
-            }
-            .show()
+        val low = fullPath.lowercase()
+        val isArchive = low.endsWith(".zip") || low.endsWith(".7z") ||
+            low.endsWith(".tar.gz") || low.endsWith(".tgz") || low.endsWith(".tar")
+
+        val actionItems = mutableListOf<FloatingMenuKit.FloatingActionItem>()
+        val actionHandlers = mutableListOf<() -> Unit>()
+
+        fun addAct(label: String, icon: FloatingIcon, danger: Boolean = false, fn: () -> Unit) {
+            actionItems.add(FloatingMenuKit.FloatingActionItem(label, icon, danger))
+            actionHandlers.add(fn)
+        }
+
+        addAct("Seleccionar varios", FloatingIcon.SELECT_ALL) {
+            adapter.toggleSelection(entryId)
+            updateSelectionBar()
+        }
+        if (isArchive) {
+            addAct("Explorar archivo", FloatingIcon.ARCHIVE) { openArchiveAsFolder(fullPath) }
+            addAct("Extraer todo aquí", FloatingIcon.PASTE) { extractFullArchiveHere(fullPath) }
+        }
+        addAct("Propiedades y Hashes", FloatingIcon.INFO) { showPropertiesDialog(fullPath) }
+        addAct("Abrir como texto", FloatingIcon.EDIT) {
+            startActivity(Intent(this, TextViewerActivity::class.java).apply {
+                putExtra(TextViewerActivity.EXTRA_PATH, fullPath)
+                putExtra(TextViewerActivity.EXTRA_HEX_MODE, false)
+            })
+        }
+        addAct("Abrir en modo binario", FloatingIcon.HEX) {
+            startActivity(Intent(this, TextViewerActivity::class.java).apply {
+                putExtra(TextViewerActivity.EXTRA_PATH, fullPath)
+                putExtra(TextViewerActivity.EXTRA_HEX_MODE, true)
+            })
+        }
+        addAct("Renombrar", FloatingIcon.RENAME) { showRenameDialog(fullPath) }
+        addAct("Copiar", FloatingIcon.COPY) {
+            clipboardArchiveSource = null
+            clipboardArchiveStripPrefix = ""
+            clipboardPaths = listOf(fullPath)
+            clipboardIsMove = false
+            updateClipboardBar()
+        }
+        addAct("Mover / Cortar", FloatingIcon.CUT) {
+            clipboardArchiveSource = null
+            clipboardArchiveStripPrefix = ""
+            clipboardPaths = listOf(fullPath)
+            clipboardIsMove = true
+            updateClipboardBar()
+        }
+        addAct("Comprimir (ZIP / 7z / TAR.GZ)", FloatingIcon.ARCHIVE) {
+            showCompressToZipDialog(listOf(fullPath))
+        }
+        addAct("Abrir con otra app", FloatingIcon.SHARE) { openWithSystemApp(fullPath) }
+        addAct("Eliminar", FloatingIcon.DELETE, danger = true) { confirmDeletePaths(listOf(fullPath)) }
+
+        FloatingMenuKit.showFloatingActionMenu(
+            context = this,
+            title = name,
+            items = actionItems
+        ) { which -> actionHandlers[which]() }
     }
 
     private fun showOpenChoiceDialog(name: String, fullPath: String) {
-        val options = arrayOf(
+        val options = listOf(
             "Ver como texto",
             "Ver en modo binario",
             "Abrir con otra app",
-            "Propiedades"
+            "Propiedades y Hashes"
         )
-        AlertDialog.Builder(this)
-            .setTitle(name)
-            .setItems(options) { _, which ->
-                when (which) {
-                    0 -> startActivity(Intent(this, TextViewerActivity::class.java).apply {
-                        putExtra(TextViewerActivity.EXTRA_PATH, fullPath)
-                        putExtra(TextViewerActivity.EXTRA_HEX_MODE, false)
-                    })
-                    1 -> startActivity(Intent(this, TextViewerActivity::class.java).apply {
-                        putExtra(TextViewerActivity.EXTRA_PATH, fullPath)
-                        putExtra(TextViewerActivity.EXTRA_HEX_MODE, true)
-                    })
-                    2 -> openWithSystemApp(fullPath)
-                    3 -> showPropertiesDialog(fullPath)
-                }
+        FloatingMenuKit.showFloatingChoices(
+            context = this,
+            title = name,
+            items = options
+        ) { which ->
+            when (which) {
+                0 -> startActivity(Intent(this, TextViewerActivity::class.java).apply {
+                    putExtra(TextViewerActivity.EXTRA_PATH, fullPath)
+                    putExtra(TextViewerActivity.EXTRA_HEX_MODE, false)
+                })
+                1 -> startActivity(Intent(this, TextViewerActivity::class.java).apply {
+                    putExtra(TextViewerActivity.EXTRA_PATH, fullPath)
+                    putExtra(TextViewerActivity.EXTRA_HEX_MODE, true)
+                })
+                2 -> openWithSystemApp(fullPath)
+                3 -> showPropertiesDialog(fullPath)
             }
-            .show()
+        }
     }
 
     private fun openWithSystemApp(fullPath: String) {
@@ -1349,10 +1632,27 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
     }
 
     private fun stageClipboard(move: Boolean) {
+        if (currentArchivePath != null) {
+            val innerPaths = adapter.getSelectedArchivePaths()
+            if (innerPaths.isEmpty()) return
+            if (move && !currentArchivePath!!.lowercase().endsWith(".zip")) {
+                Toast.makeText(this, "Cortar desde archivos solo está disponible para .zip (se copiará)", Toast.LENGTH_SHORT).show()
+            }
+            clipboardArchiveSource = currentArchivePath
+            clipboardArchiveStripPrefix = currentArchiveInnerDir
+            clipboardPaths = innerPaths
+            clipboardIsMove = move && currentArchivePath!!.lowercase().endsWith(".zip")
+            adapter.clearSelection()
+            updateSelectionBar()
+            updateClipboardBar()
+            return
+        }
         val paths = adapter.getSelectedEntryIds().mapNotNull { id ->
             VeloxNative.getEntryFullPath(sessionId, id)
         }
         if (paths.isEmpty()) return
+        clipboardArchiveSource = null
+        clipboardArchiveStripPrefix = ""
         clipboardPaths = paths
         clipboardIsMove = move
         adapter.clearSelection()
@@ -1360,38 +1660,138 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
         updateClipboardBar()
     }
 
-    private fun executePaste() {
+    private fun executePaste(conflictModeOverride: Int? = null) {
         val sources = clipboardPaths
         if (sources.isEmpty()) return
+        if (currentArchivePath != null) {
+            Toast.makeText(this, "Navega a una carpeta real para pegar elementos extraídos", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val archiveSrc = clipboardArchiveSource
+        if (archiveSrc != null) {
+            val isMove = clipboardIsMove
+            val strip = clipboardArchiveStripPrefix
+            val destDir = currentPath
+            clipboardPaths = emptyList()
+            clipboardArchiveSource = null
+            clipboardArchiveStripPrefix = ""
+            updateClipboardBar()
+            enqueueTransfer(
+                TransferOp.ExtractArchive(
+                    archivePath = archiveSrc,
+                    innerPrefixes = sources,
+                    stripPrefix = strip,
+                    destDir = destDir,
+                    deleteFromZipAfter = isMove,
+                    openDestAfter = false
+                )
+            )
+            return
+        }
         val isMove = clipboardIsMove
         val destDir = currentPath
-        progressBar.visibility = View.VISIBLE
 
-        lifecycleScope.launch {
-            val okCount = withContext(Dispatchers.IO) {
-                var ok = 0
-                for (src in sources) {
-                    val name = File(src).name
-                    val dst = if (destDir.endsWith('/')) "$destDir$name" else "$destDir/$name"
-                    if (src == dst) continue
-                    val success = if (isMove) {
-                        VeloxNative.moveEntry(src, dst)
-                    } else {
-                        VeloxNative.copyEntry(src, dst)
-                    }
-                    if (success) ok++
-                }
-                ok
+        // Detect file collision before starting transfer and ask user how to resolve
+        if (conflictModeOverride == null) {
+            val hasConflict = sources.any { src ->
+                val name = File(src).name
+                val dst = if (destDir.endsWith('/')) "$destDir$name" else "$destDir/$name"
+                src != dst && File(dst).exists()
             }
-            progressBar.visibility = View.GONE
-            clipboardPaths = emptyList()
-            updateClipboardBar()
-            Toast.makeText(
-                this@MainActivity,
-                "${if (isMove) "Movidos" else "Copiados"} $okCount/${sources.size}",
-                Toast.LENGTH_SHORT
-            ).show()
-            openDirectory(currentPath, preserveScroll = true)
+            if (hasConflict) {
+                FloatingMenuKit.showFloatingChoices(
+                    context = this,
+                    title = "Archivo existente en destino",
+                    subtitle = "Elige cómo resolver los conflictos:",
+                    items = listOf(
+                        "Renombrar automáticamente (recomendado)",
+                        "Sobrescribir existentes",
+                        "Omitir existentes"
+                    )
+                ) { which ->
+                    val mode = when (which) {
+                        0 -> 1
+                        1 -> 0
+                        else -> 2
+                    }
+                    executePaste(conflictModeOverride = mode)
+                }
+                return
+            }
+        }
+
+        val conflictMode = conflictModeOverride ?: 1
+        clipboardPaths = emptyList()
+        updateClipboardBar()
+        enqueueTransfer(
+            TransferOp.CopyMove(
+                sources = sources,
+                destDir = destDir,
+                isMove = isMove,
+                conflictMode = conflictMode
+            )
+        )
+    }
+
+    private fun enqueueTransfer(op: TransferOp) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !notificationPermRequested) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                notificationPermRequested = true
+                ActivityCompat.requestPermissions(
+                    this,
+                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                    1002
+                )
+            }
+        }
+        TransferManager.enqueue(this, op)
+    }
+
+    private fun observeTransfers() {
+        lifecycleScope.launch {
+            TransferManager.state.collect { snap ->
+                if (snap == null) {
+                    transferPill.visibility = View.GONE
+                } else {
+                    transferPill.visibility = View.VISIBLE
+                    transferTitleText.text = if (snap.percent >= 0) {
+                        "${snap.title}  •  ${snap.percent}%"
+                    } else {
+                        snap.title
+                    }
+                    transferSubtitleText.text = snap.subtitle
+                    if (snap.percent < 0) {
+                        if (!transferProgressBar.isIndeterminate) {
+                            transferProgressBar.isIndeterminate = true
+                        }
+                    } else {
+                        if (transferProgressBar.isIndeterminate) {
+                            transferProgressBar.isIndeterminate = false
+                        }
+                        transferProgressBar.progress = snap.percent
+                    }
+                    transferCancelBtn.isEnabled = !snap.isCancelling
+                    transferCancelBtn.alpha = if (snap.isCancelling) 0.45f else 1f
+                }
+            }
+        }
+        lifecycleScope.launch {
+            TransferManager.completions.collect { done ->
+                Toast.makeText(
+                    this@MainActivity,
+                    done.message,
+                    if (done.success) Toast.LENGTH_SHORT else Toast.LENGTH_LONG
+                ).show()
+                if (done.success && done.openDirAfter && done.affectedDir.isNotEmpty() && File(done.affectedDir).isDirectory) {
+                    openDirectory(done.affectedDir)
+                } else if (currentArchivePath == null &&
+                    (done.affectedDir == currentPath || done.affectedDir.startsWith(currentPath))
+                ) {
+                    openDirectory(currentPath, preserveScroll = true)
+                }
+            }
         }
     }
 
@@ -1403,70 +1803,127 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
     }
 
     private fun confirmDeletePaths(paths: List<String>) {
-        AlertDialog.Builder(this)
-            .setTitle("¿Eliminar ${paths.size} elemento(s)?")
-            .setMessage("Esta acción elimina los archivos de forma permanente.")
-            .setPositiveButton("Eliminar") { _, _ ->
-                lifecycleScope.launch {
-                    val ok = withContext(Dispatchers.IO) {
-                        paths.count { VeloxNative.deleteEntry(it) }
+        val useTrash = VeloxPrefs.useTrash(this)
+        FloatingMenuKit.showFloatingConfirm(
+            context = this,
+            title = if (useTrash) "¿Mover ${paths.size} elemento(s) a la papelera?" else "¿Eliminar ${paths.size} elemento(s)?",
+            message = if (useTrash) {
+                "Los archivos se moverán a la papelera y podrás restaurarlos a su ruta original."
+            } else {
+                "Esta acción elimina los archivos de forma permanente."
+            },
+            positiveLabel = if (useTrash) "Mover a papelera" else "Eliminar",
+            danger = !useTrash
+        ) {
+            lifecycleScope.launch {
+                val ok = withContext(Dispatchers.IO) {
+                    if (useTrash) {
+                        TrashManager.moveToTrash(paths)
+                    } else {
+                        val removed = ArrayList<String>(paths.size)
+                        val done = paths.count { p ->
+                            val del = VeloxNative.deleteEntry(p)
+                            if (del) removed.add(p)
+                            del
+                        }
+                        VeloxNative.indexBatchUpdate(removed.toTypedArray(), emptyArray())
+                        done
                     }
-                    adapter.clearSelection()
-                    updateSelectionBar()
-                    Toast.makeText(this@MainActivity, "Eliminados $ok elemento(s)", Toast.LENGTH_SHORT).show()
-                    openDirectory(currentPath, preserveScroll = true)
                 }
+                adapter.clearSelection()
+                updateSelectionBar()
+                Toast.makeText(
+                    this@MainActivity,
+                    if (useTrash) "Movidos $ok a la papelera" else "Eliminados $ok elemento(s)",
+                    Toast.LENGTH_SHORT
+                ).show()
+                openDirectory(currentPath, preserveScroll = true)
             }
-            .setNegativeButton("Cancelar", null)
-            .show()
+        }
     }
 
     private fun showCreateFolderDialog() {
-        val input = EditText(this).apply {
-            hint = "Nombre de la carpeta"
-            setSingleLine(true)
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Nueva carpeta")
-            .setView(input)
-            .setPositiveButton("Crear") { _, _ ->
-                val name = input.text.toString().trim()
-                if (name.isNotEmpty()) {
-                    val dst = if (currentPath.endsWith('/')) "$currentPath$name" else "$currentPath/$name"
-                    if (VeloxNative.createDirectory(dst)) {
-                        openDirectory(currentPath, preserveScroll = true)
-                    } else {
-                        Toast.makeText(this, "No se pudo crear la carpeta", Toast.LENGTH_SHORT).show()
-                    }
+        FloatingMenuKit.showFloatingInput(
+            context = this,
+            title = "Nueva carpeta",
+            hint = "Nombre de la carpeta",
+            positiveLabel = "Crear"
+        ) { raw ->
+            val name = raw.trim()
+            if (name.isNotEmpty()) {
+                val dst = if (currentPath.endsWith('/')) "$currentPath$name" else "$currentPath/$name"
+                if (VeloxNative.createDirectory(dst)) {
+                    lifecycleScope.launch(Dispatchers.IO) { VeloxNative.indexUpsertPath(dst) }
+                    openDirectory(currentPath, preserveScroll = true)
+                } else {
+                    Toast.makeText(this, "No se pudo crear la carpeta", Toast.LENGTH_SHORT).show()
                 }
             }
-            .setNegativeButton("Cancelar", null)
-            .show()
+        }
     }
 
     private fun showRenameDialog(fullPath: String) {
         val file = File(fullPath)
-        val input = EditText(this).apply {
-            setText(file.name)
-            setSingleLine(true)
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Renombrar")
-            .setView(input)
-            .setPositiveButton("Guardar") { _, _ ->
-                val newName = input.text.toString().trim()
-                val parent = file.parent ?: return@setPositiveButton
-                if (newName.isNotEmpty() && newName != file.name) {
-                    val dst = if (parent.endsWith('/')) "$parent$newName" else "$parent/$newName"
-                    if (VeloxNative.renameEntry(fullPath, dst)) {
-                        openDirectory(currentPath, preserveScroll = true)
-                    } else {
-                        Toast.makeText(this, "Error al renombrar", Toast.LENGTH_SHORT).show()
+        FloatingMenuKit.showFloatingInput(
+            context = this,
+            title = "Renombrar",
+            hint = "Nuevo nombre",
+            initialText = file.name,
+            positiveLabel = "Guardar"
+        ) { raw ->
+            val newName = raw.trim()
+            val parent = file.parent ?: return@showFloatingInput
+            if (newName.isNotEmpty() && newName != file.name) {
+                val dst = if (parent.endsWith('/')) "$parent$newName" else "$parent/$newName"
+                if (VeloxNative.renameEntry(fullPath, dst)) {
+                    lifecycleScope.launch(Dispatchers.IO) {
+                        VeloxNative.indexBatchUpdate(arrayOf(fullPath), arrayOf(dst))
                     }
+                    openDirectory(currentPath, preserveScroll = true)
+                } else {
+                    Toast.makeText(this, "Error al renombrar", Toast.LENGTH_SHORT).show()
                 }
             }
-            .setNegativeButton("Cancelar", null)
-            .show()
+        }
+    }
+
+    private fun showBatchRenameDialog(paths: List<String>) {
+        FloatingMenuKit.showFloatingInput(
+            context = this,
+            title = "Renombrar ${paths.size} archivos",
+            subtitle = "Se numerarán secuencialmente conservando su extensión (ej. Foto_001.jpg).",
+            hint = "Prefijo (ej. Vacaciones_)",
+            positiveLabel = "Renombrar"
+        ) { raw ->
+            val prefix = raw.trim()
+            if (prefix.isEmpty()) return@showFloatingInput
+            lifecycleScope.launch {
+                val ok = withContext(Dispatchers.IO) {
+                    var count = 0
+                    val removed = ArrayList<String>(paths.size)
+                    val upserted = ArrayList<String>(paths.size)
+                    paths.forEachIndexed { idx, oldPath ->
+                        val f = File(oldPath)
+                        val parent = f.parent ?: return@forEachIndexed
+                        val ext = f.extension
+                        val num = (idx + 1).toString().padStart(3, '0')
+                        val newName = if (ext.isNotEmpty() && !f.isDirectory) "$prefix$num.$ext" else "$prefix$num"
+                        val dst = if (parent.endsWith('/')) "$parent$newName" else "$parent/$newName"
+                        if (VeloxNative.renameEntry(oldPath, dst)) {
+                            removed.add(oldPath)
+                            upserted.add(dst)
+                            count++
+                        }
+                    }
+                    VeloxNative.indexBatchUpdate(removed.toTypedArray(), upserted.toTypedArray())
+                    count
+                }
+                adapter.clearSelection()
+                updateSelectionBar()
+                Toast.makeText(this@MainActivity, "Renombrados $ok/${paths.size}", Toast.LENGTH_SHORT).show()
+                openDirectory(currentPath, preserveScroll = true)
+            }
+        }
     }
 
     private fun showPropertiesDialog(fullPath: String) {
@@ -1496,27 +1953,817 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
                     if (!isDir) appendLine("Huella rápida: 0x$hash")
                 }
             }
-            AlertDialog.Builder(this@MainActivity)
-                .setTitle("Propiedades")
-                .setMessage(msg)
-                .setPositiveButton("Cerrar", null)
-                .show()
+            FloatingMenuKit.showFloatingInfo(
+                context = this@MainActivity,
+                title = "Propiedades",
+                message = msg,
+                extraActionLabel = if (!isDir) "Calcular SHA-256" else null,
+                onExtraAction = if (!isDir) {
+                    { showHashesDialog(fullPath) }
+                } else null
+            )
         }
+    }
+
+    private fun showHashesDialog(fullPath: String) {
+        progressBar.visibility = View.VISIBLE
+        lifecycleScope.launch {
+            val hashes = withContext(Dispatchers.IO) { VeloxNative.computeFileHashes(fullPath) }
+            progressBar.visibility = View.GONE
+            if (hashes == null || hashes.size < 2) {
+                Toast.makeText(this@MainActivity, "No se pudieron calcular los hashes", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            val sha1 = hashes[0]
+            val sha256 = hashes[1]
+            FloatingMenuKit.showFloatingInfo(
+                context = this@MainActivity,
+                title = "Verificador de Hashes",
+                message = "Archivo: ${File(fullPath).name}\n\nSHA-1:\n$sha1\n\nSHA-256:\n$sha256",
+                extraActionLabel = "Copiar SHA-256"
+            ) {
+                val cm = getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("SHA-256", sha256))
+                Toast.makeText(this@MainActivity, "SHA-256 copiado", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun openArchiveAsFolder(archivePath: String) {
+        progressBar.visibility = View.VISIBLE
+        lifecycleScope.launch {
+            val raw = withContext(Dispatchers.IO) { VeloxNative.listZipEntries(archivePath) }
+            progressBar.visibility = View.GONE
+            if (raw == null) {
+                Toast.makeText(this@MainActivity, "No se pudo abrir el archivo comprimido", Toast.LENGTH_LONG).show()
+                return@launch
+            }
+            val parsed = raw.mapNotNull { row ->
+                val parts = row.split('|', limit = 4)
+                val isD = parts.getOrNull(0) == "1"
+                val sz = parts.getOrNull(1)?.toLongOrNull() ?: 0L
+                val nm = parts.getOrNull(3) ?: return@mapNotNull null
+                ArchiveRawEntry(nm, sz, isD)
+            }
+            currentArchivePath = archivePath
+            currentArchiveAllEntries = parsed
+            renderArchiveDir("")
+        }
+    }
+
+    private fun renderArchiveDir(innerDir: String) {
+        val archivePath = currentArchivePath ?: return
+        currentArchiveInnerDir = innerDir
+        val archiveName = File(archivePath).name
+        titleText.text = if (innerDir.isEmpty()) archiveName else File(innerDir.trimEnd('/')).name
+
+        // Build direct children (virtual subdirectories + files) of `innerDir`
+        val dirsMap = LinkedHashMap<String, FileListAdapter.VirtualArchiveEntry>()
+        val filesList = ArrayList<FileListAdapter.VirtualArchiveEntry>()
+        var nextId = 1
+
+        for (e in currentArchiveAllEntries) {
+            if (!e.name.startsWith(innerDir)) continue
+            val rel = e.name.removePrefix(innerDir)
+            if (rel.isEmpty()) continue
+            val slash = rel.indexOf('/')
+            if (slash >= 0) {
+                val dirName = rel.substring(0, slash)
+                val dirKey = "$innerDir$dirName/"
+                if (dirName.isNotEmpty() && !dirsMap.containsKey(dirKey)) {
+                    dirsMap[dirKey] = FileListAdapter.VirtualArchiveEntry(
+                        id = nextId++,
+                        name = dirName,
+                        innerPath = dirKey,
+                        isDir = true,
+                        size = 0L,
+                        category = VeloxNative.CAT_BINARY
+                    )
+                }
+            } else if (!e.isDir) {
+                filesList.add(
+                    FileListAdapter.VirtualArchiveEntry(
+                        id = nextId++,
+                        name = rel,
+                        innerPath = e.name,
+                        isDir = false,
+                        size = e.size,
+                        category = classifyExtensionForArchive(rel)
+                    )
+                )
+            }
+        }
+        val combined = ArrayList<FileListAdapter.VirtualArchiveEntry>(dirsMap.size + filesList.size)
+        combined.addAll(dirsMap.values.sortedBy { it.name.lowercase() })
+        combined.addAll(filesList.sortedBy { it.name.lowercase() })
+
+        adapter.showArchiveEntries(combined)
+        emptyText.visibility = if (combined.isEmpty()) View.VISIBLE else View.GONE
+        storageSpaceText.text = "${combined.size} elementos en $archiveName"
+        rebuildArchiveBreadcrumbs(archiveName, innerDir)
+    }
+
+    private fun classifyExtensionForArchive(name: String): Int {
+        return when (File(name).extension.lowercase()) {
+            "jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "avif" -> VeloxNative.CAT_IMAGE
+            "pdf" -> VeloxNative.CAT_PDF
+            "doc", "docx" -> VeloxNative.CAT_WORD
+            "xls", "xlsx", "xlsm", "xlsb", "ods", "csv", "tsv" -> VeloxNative.CAT_SHEET
+            "ppt", "pptx", "ppsx" -> VeloxNative.CAT_SLIDE
+            "mp4", "mkv", "webm", "mov", "avi" -> VeloxNative.CAT_VIDEO
+            "mp3", "wav", "flac", "ogg", "m4a", "aac" -> VeloxNative.CAT_AUDIO
+            "zip", "7z", "tar", "gz", "tgz", "rar" -> VeloxNative.CAT_ARCHIVE
+            "apk" -> VeloxNative.CAT_APK
+            "txt", "md", "json", "xml", "kt", "rs", "java", "py", "js", "ts", "html", "css", "log", "yaml", "yml", "toml", "sh", "sql", "c", "cpp", "h" -> VeloxNative.CAT_TEXT
+            else -> VeloxNative.CAT_BINARY
+        }
+    }
+
+    private fun rebuildArchiveBreadcrumbs(archiveName: String, innerDir: String) {
+        breadcrumbContainer.removeAllViews()
+        fun addCrumb(label: String, isLast: Boolean, onClick: () -> Unit) {
+            breadcrumbContainer.addView(TextView(this).apply {
+                text = label
+                setTextColor(if (isLast) FloatingPalette.ACCENT else 0xFFC9D1D9.toInt())
+                textSize = 12.5f
+                typeface = if (isLast) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                setPadding(8.dpPx(), 4.dpPx(), 8.dpPx(), 4.dpPx())
+                background = GradientDrawable().apply {
+                    setColor(if (isLast) 0xFF1A2B3C.toInt() else 0xFF1B222C.toInt())
+                    cornerRadius = 7f * dp
+                }
+                setOnClickListener { onClick() }
+            })
+            if (!isLast) {
+                breadcrumbContainer.addView(TextView(this).apply {
+                    text = " › "
+                    setTextColor(0xFF484F58.toInt())
+                    textSize = 13f
+                })
+            }
+        }
+        addCrumb("Salir", false) {
+            currentArchivePath = null
+            currentArchiveInnerDir = ""
+            currentArchiveAllEntries = emptyList()
+            openDirectory(currentPath, preserveScroll = true)
+        }
+        val parts = innerDir.split('/').filter { it.isNotEmpty() }
+        addCrumb(archiveName, parts.isEmpty()) { renderArchiveDir("") }
+        var acc = ""
+        parts.forEachIndexed { i, seg ->
+            acc += "$seg/"
+            val target = acc
+            addCrumb(seg, i == parts.lastIndex) { renderArchiveDir(target) }
+        }
+        breadcrumbScroll.post { breadcrumbScroll.fullScroll(View.FOCUS_RIGHT) }
+    }
+
+    private fun showArchiveFileActionMenu(name: String, innerPath: String) {
+        val archivePath = currentArchivePath ?: return
+        val isZip = archivePath.lowercase().endsWith(".zip")
+        val items = mutableListOf(
+            FloatingMenuKit.FloatingActionItem("Copiar fuera del archivo", FloatingIcon.COPY),
+            FloatingMenuKit.FloatingActionItem("Extraer todo el archivo", FloatingIcon.PASTE)
+        )
+        val handlers = mutableListOf<() -> Unit>(
+            {
+                clipboardArchiveSource = archivePath
+                clipboardArchiveStripPrefix = currentArchiveInnerDir
+                clipboardPaths = listOf(innerPath)
+                clipboardIsMove = false
+                updateClipboardBar()
+                Toast.makeText(this, "Copiado. Navega a una carpeta real y pulsa Pegar.", Toast.LENGTH_SHORT).show()
+            },
+            { extractFullArchiveHere(archivePath) }
+        )
+        if (isZip) {
+            items.add(1, FloatingMenuKit.FloatingActionItem("Cortar y mover fuera del ZIP", FloatingIcon.CUT))
+            handlers.add(1) {
+                clipboardArchiveSource = archivePath
+                clipboardArchiveStripPrefix = currentArchiveInnerDir
+                clipboardPaths = listOf(innerPath)
+                clipboardIsMove = true
+                updateClipboardBar()
+                Toast.makeText(this, "Cortado del ZIP. Navega a una carpeta real y pulsa Pegar.", Toast.LENGTH_SHORT).show()
+            }
+            items.add(FloatingMenuKit.FloatingActionItem("Eliminar del ZIP", FloatingIcon.DELETE, danger = true))
+            handlers.add {
+                FloatingMenuKit.showFloatingConfirm(
+                    context = this,
+                    title = "¿Eliminar del ZIP?",
+                    message = "Se eliminará '$name' dentro de ${File(archivePath).name}.",
+                    positiveLabel = "Eliminar",
+                    danger = true
+                ) {
+                    progressBar.visibility = View.VISIBLE
+                    lifecycleScope.launch {
+                        val rem = withContext(Dispatchers.IO) {
+                            VeloxNative.deleteZipEntries(archivePath, arrayOf(innerPath))
+                        }
+                        progressBar.visibility = View.GONE
+                        if (rem > 0L) {
+                            Toast.makeText(this@MainActivity, "Eliminado del ZIP", Toast.LENGTH_SHORT).show()
+                            openArchiveAsFolder(archivePath)
+                        } else {
+                            Toast.makeText(this@MainActivity, "No se pudo eliminar del ZIP", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            }
+        }
+        FloatingMenuKit.showFloatingActionMenu(this, name, items) { which -> handlers[which]() }
+    }
+
+    private fun extractFullArchiveHere(archivePath: String) {
+        val parent = File(archivePath).parent ?: currentPath
+        val baseName = File(archivePath).nameWithoutExtension.removeSuffix(".tar").ifEmpty { "extraido" }
+        val dest = if (parent.endsWith('/')) "$parent$baseName" else "$parent/$baseName"
+        enqueueTransfer(
+            TransferOp.ExtractArchive(
+                archivePath = archivePath,
+                innerPrefixes = emptyList(),
+                stripPrefix = "",
+                destDir = dest,
+                deleteFromZipAfter = false,
+                openDestAfter = true
+            )
+        )
+    }
+
+    private fun showCompressToZipDialog(paths: List<String>) {
+        var selectedFormat = 0 // 0=ZIP, 1=TAR.GZ, 2=7z
+        var selectedLevel = 2  // 0=Store, 1=Fast, 2=Normal, 3=Max
+        val base = if (paths.size == 1) File(paths[0]).nameWithoutExtension.ifEmpty { "archivo" } else "archivo"
+
+        lateinit var nameEdit: EditText
+        fun extFor(fmt: Int) = when (fmt) {
+            1 -> ".tar.gz"
+            2 -> ".7z"
+            else -> ".zip"
+        }
+
+        FloatingMenuKit.showFloatingCustom(
+            context = this,
+            title = "Comprimir ${paths.size} elemento(s)",
+            positiveLabel = "Comprimir",
+            negativeLabel = "Cancelar",
+            onPositive = { dlg ->
+                var name = nameEdit.text?.toString()?.trim().orEmpty()
+                if (name.isEmpty()) name = base
+                val expectedExt = extFor(selectedFormat)
+                if (!name.lowercase().endsWith(expectedExt)) name += expectedExt
+                dlg.dismiss()
+                val dest = if (currentPath.endsWith('/')) "$currentPath$name" else "$currentPath/$name"
+                adapter.clearSelection()
+                updateSelectionBar()
+                enqueueTransfer(
+                    TransferOp.CompressArchive(
+                        srcPaths = paths,
+                        destPath = dest,
+                        format = selectedFormat,
+                        level = selectedLevel
+                    )
+                )
+            }
+        ) { body, _ ->
+            nameEdit = EditText(this).apply {
+                setText("$base.zip")
+                setSingleLine(true)
+                setTextColor(FloatingPalette.TEXT_PRIMARY)
+                setHintTextColor(FloatingPalette.TEXT_SECONDARY)
+                setPadding(12.dpPx(), 10.dpPx(), 12.dpPx(), 10.dpPx())
+                background = FloatingMenuKit.createCapsuleBackground(
+                    this@MainActivity,
+                    FloatingPalette.CHIP_BG,
+                    FloatingPalette.DOCK_BORDER,
+                    radiusDp = 12f,
+                    strokeDp = 1f
+                )
+            }
+            body.addView(nameEdit, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+            body.addView(TextView(this).apply {
+                text = "Formato"
+                setTextColor(FloatingPalette.TEXT_SECONDARY)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setPadding(0, 12.dpPx(), 0, 6.dpPx())
+            })
+            val fmtRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            val fmtLabels = listOf("ZIP", "TAR.GZ", "7-Zip (.7z)")
+            val fmtBtns = ArrayList<TextView>()
+            fun refreshFmtChips() {
+                fmtBtns.forEachIndexed { idx, tv ->
+                    val sel = idx == selectedFormat
+                    tv.setTextColor(if (sel) 0xFF04131D.toInt() else FloatingPalette.TEXT_PRIMARY)
+                    tv.background = FloatingMenuKit.createCapsuleBackground(
+                        this@MainActivity,
+                        if (sel) FloatingPalette.ACCENT else FloatingPalette.CHIP_BG,
+                        Color.TRANSPARENT,
+                        radiusDp = 14f,
+                        strokeDp = 0f
+                    )
+                }
+            }
+            fmtLabels.forEachIndexed { idx, lbl ->
+                val tv = TextView(this).apply {
+                    text = lbl
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                    typeface = Typeface.DEFAULT_BOLD
+                    setPadding(12.dpPx(), 7.dpPx(), 12.dpPx(), 7.dpPx())
+                    setOnClickListener {
+                        selectedFormat = idx
+                        val cur = nameEdit.text?.toString().orEmpty()
+                            .removeSuffix(".zip").removeSuffix(".tar.gz").removeSuffix(".7z")
+                        nameEdit.setText("$cur${extFor(idx)}")
+                        refreshFmtChips()
+                    }
+                }
+                fmtBtns.add(tv)
+                fmtRow.addView(tv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = 8.dpPx()
+                })
+            }
+            refreshFmtChips()
+            body.addView(fmtRow)
+
+            body.addView(TextView(this).apply {
+                text = "Nivel de compresión"
+                setTextColor(FloatingPalette.TEXT_SECONDARY)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setPadding(0, 12.dpPx(), 0, 6.dpPx())
+            })
+            val lvlRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            val lvlLabels = listOf("Sin comp.", "Rápida", "Normal", "Máxima")
+            val lvlBtns = ArrayList<TextView>()
+            fun refreshLvlChips() {
+                lvlBtns.forEachIndexed { idx, tv ->
+                    val sel = idx == selectedLevel
+                    tv.setTextColor(if (sel) 0xFF04131D.toInt() else FloatingPalette.TEXT_PRIMARY)
+                    tv.background = FloatingMenuKit.createCapsuleBackground(
+                        this@MainActivity,
+                        if (sel) FloatingPalette.ACCENT else FloatingPalette.CHIP_BG,
+                        Color.TRANSPARENT,
+                        radiusDp = 14f,
+                        strokeDp = 0f
+                    )
+                }
+            }
+            lvlLabels.forEachIndexed { idx, lbl ->
+                val tv = TextView(this).apply {
+                    text = lbl
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    typeface = Typeface.DEFAULT_BOLD
+                    setPadding(10.dpPx(), 7.dpPx(), 10.dpPx(), 7.dpPx())
+                    setOnClickListener {
+                        selectedLevel = idx
+                        refreshLvlChips()
+                    }
+                }
+                lvlBtns.add(tv)
+                lvlRow.addView(tv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = 6.dpPx()
+                })
+            }
+            refreshLvlChips()
+            body.addView(lvlRow)
+        }
+    }
+
+    private fun toggleGridMode() {
+        isGridMode = !isGridMode
+        VeloxPrefs.setGridMode(this, isGridMode)
+        viewModePill.text = if (isGridMode) "Lista" else "Grid"
+        val firstPos = layoutManager.findFirstVisibleItemPosition().coerceAtLeast(0)
+        val spanCols = ((resources.displayMetrics.widthPixels / dp) / 120f).toInt().coerceIn(2, 4)
+        layoutManager = if (isGridMode) {
+            androidx.recyclerview.widget.GridLayoutManager(this, spanCols)
+        } else {
+            LinearLayoutManager(this)
+        }
+        adapter.gridMode = isGridMode
+        recyclerView.layoutManager = layoutManager
+        layoutManager.scrollToPosition(firstPos)
+    }
+
+    private fun showTabsDialog() {
+        if (openTabs.isEmpty()) openTabs.add(currentPath)
+        openTabs[activeTabIdx.coerceIn(0, openTabs.lastIndex)] = currentPath
+
+        FloatingMenuKit.showFloatingCustom(
+            context = this,
+            title = "Pestañas (${openTabs.size})",
+            positiveLabel = "+ Nueva pestaña",
+            negativeLabel = "Cerrar",
+            onPositive = { dlg ->
+                dlg.dismiss()
+                openTabs.add(primaryExternalPath)
+                activeTabIdx = openTabs.lastIndex
+                tabsPill.text = openTabs.size.toString()
+                openDirectory(primaryExternalPath)
+            }
+        ) { body, dlg ->
+            openTabs.forEachIndexed { i, p ->
+                val isSel = i == activeTabIdx
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(12.dpPx(), 10.dpPx(), 8.dpPx(), 10.dpPx())
+                    background = FloatingMenuKit.createInteractivePillDrawable(
+                        this@MainActivity,
+                        if (isSel) FloatingPalette.DOCK_ACTIVE_BG else FloatingPalette.CHIP_BG,
+                        if (isSel) FloatingPalette.ACCENT else Color.TRANSPARENT,
+                        radiusDp = 14f,
+                        strokeDp = if (isSel) 1f else 0f
+                    )
+                    setOnClickListener {
+                        dlg.dismiss()
+                        activeTabIdx = i
+                        openDirectory(openTabs[i])
+                    }
+                }
+                val textCol = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                textCol.addView(TextView(this).apply {
+                    text = friendlyFolderTitle(p)
+                    setTextColor(if (isSel) FloatingPalette.ACCENT else FloatingPalette.TEXT_PRIMARY)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                    typeface = if (isSel) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                    isSingleLine = true
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+                textCol.addView(TextView(this).apply {
+                    text = p
+                    setTextColor(FloatingPalette.TEXT_SECONDARY)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    isSingleLine = true
+                    ellipsize = TextUtils.TruncateAt.START
+                })
+                row.addView(textCol)
+
+                // Individual close (×) button on EVERY tab
+                val closeBtn = TextView(this).apply {
+                    text = "✕"
+                    setTextColor(FloatingPalette.TEXT_SECONDARY)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                    gravity = Gravity.CENTER
+                    setPadding(10.dpPx(), 6.dpPx(), 10.dpPx(), 6.dpPx())
+                    background = FloatingMenuKit.createInteractivePillDrawable(
+                        this@MainActivity,
+                        Color.TRANSPARENT,
+                        Color.TRANSPARENT,
+                        radiusDp = 14f,
+                        strokeDp = 0f
+                    )
+                    setOnClickListener {
+                        dlg.dismiss()
+                        if (openTabs.size > 1) {
+                            openTabs.removeAt(i)
+                            if (activeTabIdx >= openTabs.size) activeTabIdx = openTabs.lastIndex
+                            else if (i < activeTabIdx) activeTabIdx--
+                            tabsPill.text = openTabs.size.toString()
+                            openDirectory(openTabs[activeTabIdx])
+                        } else {
+                            openTabs[0] = primaryExternalPath
+                            openDirectory(primaryExternalPath)
+                        }
+                    }
+                }
+                row.addView(closeBtn)
+
+                body.addView(
+                    row,
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = 6.dpPx() }
+                )
+            }
+        }
+    }
+
+    private fun showDashboardDialog() {
+        val bookmarks = VeloxPrefs.getBookmarks(this)
+        val isBookmarked = bookmarks.contains(currentPath)
+
+        // Custom proportional storage breakdown bar by category
+        class CategoryBreakdownBar : View(this@MainActivity) {
+            private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+            private val rect = android.graphics.RectF()
+            private var segments: List<Pair<Long, Int>> = emptyList()
+
+            fun update(segs: List<Pair<Long, Int>>) {
+                segments = segs.filter { it.first > 0L }
+                invalidate()
+            }
+
+            override fun onDraw(canvas: android.graphics.Canvas) {
+                val w = width.toFloat()
+                val h = height.toFloat()
+                val r = h * 0.5f
+                rect.set(0f, 0f, w, h)
+                paint.color = FloatingPalette.CHIP_BG
+                canvas.drawRoundRect(rect, r, r, paint)
+                val total = segments.sumOf { it.first }
+                if (total <= 0L) return
+                val save = canvas.save()
+                val clip = android.graphics.Path().apply {
+                    addRoundRect(rect, r, r, android.graphics.Path.Direction.CW)
+                }
+                canvas.clipPath(clip)
+                var x = 0f
+                val gap = 2f * dp
+                segments.forEachIndexed { idx, (sz, col) ->
+                    val segW = (sz.toFloat() / total.toFloat()) * w
+                    paint.color = col
+                    val right = if (idx == segments.lastIndex) w else (x + segW - gap).coerceAtLeast(x + 2f)
+                    canvas.drawRect(x, 0f, right, h, paint)
+                    x += segW
+                }
+                canvas.restoreToCount(save)
+            }
+        }
+
+        val breakdownBar = CategoryBreakdownBar()
+        val recentMetaTv = TextView(this).apply {
+            text = "Escaneando últimos 7 días…"
+            setTextColor(FloatingPalette.TEXT_SECONDARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+        }
+        val bucketMetaViews = HashMap<Int, TextView>()
+        val trashSubTv = TextView(this).apply {
+            text = "Papelera"
+            setTextColor(FloatingPalette.TEXT_SECONDARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+        }
+
+        val dialog = FloatingMenuKit.showFloatingCustom(
+            context = this,
+            title = "Inicio",
+            subtitle = storageSpaceText.text?.toString(),
+            negativeLabel = "Cerrar"
+        ) { body, dlg ->
+            // 1. Proportional category bar
+            body.addView(breakdownBar, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                10.dpPx()
+            ).apply { bottomMargin = 12.dpPx() })
+
+            // 2. Recents (7 days) highlight card
+            val recentCard = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(14.dpPx(), 11.dpPx(), 14.dpPx(), 11.dpPx())
+                background = FloatingMenuKit.createInteractivePillDrawable(
+                    this@MainActivity,
+                    FloatingPalette.DOCK_ACTIVE_BG,
+                    0x5538BDF8,
+                    radiusDp = 15f,
+                    strokeDp = 1f
+                )
+                setOnClickListener {
+                    dlg.dismiss()
+                    openFolderLauncher.launch(Intent(this@MainActivity, CategoryFilesActivity::class.java).apply {
+                        putExtra(CategoryFilesActivity.EXTRA_ROOT_PATH, primaryExternalPath)
+                        putExtra(CategoryFilesActivity.EXTRA_BUCKET, VeloxNative.BUCKET_RECENTS)
+                        putExtra(CategoryFilesActivity.EXTRA_TITLE, "Recientes (7 días)")
+                    })
+                }
+            }
+            val recCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            recCol.addView(TextView(this).apply {
+                text = "Recientes (últimos 7 días)"
+                setTextColor(FloatingPalette.ACCENT)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                typeface = Typeface.DEFAULT_BOLD
+            })
+            recCol.addView(recentMetaTv)
+            recentCard.addView(recCol)
+            body.addView(recentCard, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = 10.dpPx() })
+
+            // 3. 2-column Category Grid (Images, Videos, Audio, Documents, Archives, APKs)
+            val mainBuckets = VeloxFileOpener.CATEGORY_BUCKETS.take(6)
+            for (rowIdx in mainBuckets.indices step 2) {
+                val rowLayout = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                }
+                for (colIdx in 0..1) {
+                    val idx = rowIdx + colIdx
+                    if (idx >= mainBuckets.size) break
+                    val style = mainBuckets[idx]
+                    val metaTv = TextView(this).apply {
+                        text = "…"
+                        setTextColor(FloatingPalette.TEXT_SECONDARY)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                    }
+                    bucketMetaViews[style.bucket] = metaTv
+                    val card = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(12.dpPx(), 10.dpPx(), 12.dpPx(), 10.dpPx())
+                        background = FloatingMenuKit.createInteractivePillDrawable(
+                            this@MainActivity,
+                            FloatingPalette.CHIP_BG,
+                            FloatingPalette.DOCK_BORDER,
+                            radiusDp = 14f,
+                            strokeDp = 1f
+                        )
+                        setOnClickListener {
+                            dlg.dismiss()
+                            openFolderLauncher.launch(Intent(this@MainActivity, CategoryFilesActivity::class.java).apply {
+                                putExtra(CategoryFilesActivity.EXTRA_ROOT_PATH, primaryExternalPath)
+                                putExtra(CategoryFilesActivity.EXTRA_BUCKET, style.bucket)
+                                putExtra(CategoryFilesActivity.EXTRA_TITLE, style.title)
+                            })
+                        }
+                    }
+                    val hdr = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                    }
+                    val dot = View(this).apply {
+                        background = FloatingMenuKit.createCapsuleBackground(
+                            this@MainActivity,
+                            style.color,
+                            Color.TRANSPARENT,
+                            radiusDp = 4f,
+                            strokeDp = 0f
+                        )
+                    }
+                    hdr.addView(dot, LinearLayout.LayoutParams(8.dpPx(), 8.dpPx()).apply { marginEnd = 7.dpPx() })
+                    hdr.addView(TextView(this).apply {
+                        text = style.title
+                        setTextColor(FloatingPalette.TEXT_PRIMARY)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                        typeface = Typeface.DEFAULT_BOLD
+                        maxLines = 1
+                    })
+                    card.addView(hdr)
+                    card.addView(metaTv, LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = 3.dpPx() })
+
+                    rowLayout.addView(card, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (colIdx == 0) marginEnd = 6.dpPx()
+                    })
+                }
+                body.addView(rowLayout, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = 6.dpPx() })
+            }
+
+            // 4. Tools Row: Interactive Storage Analyzer + Real Trash
+            val toolsRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            fun makeToolTile(title: String, subView: TextView, onClick: () -> Unit): LinearLayout {
+                return LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(12.dpPx(), 10.dpPx(), 12.dpPx(), 10.dpPx())
+                    background = FloatingMenuKit.createInteractivePillDrawable(
+                        this@MainActivity,
+                        FloatingPalette.SURFACE,
+                        FloatingPalette.DOCK_BORDER,
+                        radiusDp = 14f,
+                        strokeDp = 1f
+                    )
+                    addView(TextView(this@MainActivity).apply {
+                        text = title
+                        setTextColor(FloatingPalette.TEXT_PRIMARY)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                        typeface = Typeface.DEFAULT_BOLD
+                    })
+                    addView(subView)
+                    setOnClickListener {
+                        dlg.dismiss()
+                        onClick()
+                    }
+                }
+            }
+            val analyzerSub = TextView(this).apply {
+                text = "Duplicados y vacías"
+                setTextColor(FloatingPalette.TEXT_SECONDARY)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            }
+            toolsRow.addView(
+                makeToolTile("Analizador", analyzerSub) { showStorageAnalyzerDialog() },
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = 6.dpPx() }
+            )
+            toolsRow.addView(
+                makeToolTile("Papelera", trashSubTv) {
+                    startActivity(Intent(this@MainActivity, TrashActivity::class.java))
+                },
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            )
+            body.addView(toolsRow, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = 4.dpPx()
+                bottomMargin = 10.dpPx()
+            })
+
+            // 5. Quick Access & Bookmarks
+            fun addQuickRow(label: String, onClick: () -> Unit) {
+                val tv = TextView(this).apply {
+                    text = label
+                    setTextColor(FloatingPalette.TEXT_PRIMARY)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                    setPadding(12.dpPx(), 9.dpPx(), 12.dpPx(), 9.dpPx())
+                    background = FloatingMenuKit.createInteractivePillDrawable(
+                        this@MainActivity,
+                        FloatingPalette.CHIP_BG,
+                        Color.TRANSPARENT,
+                        radiusDp = 12f,
+                        strokeDp = 0f
+                    )
+                    setOnClickListener {
+                        dlg.dismiss()
+                        onClick()
+                    }
+                }
+                body.addView(tv, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = 5.dpPx() })
+            }
+
+            addQuickRow("Discos y volúmenes") { showStorageRootsDialog() }
+            addQuickRow("Descargas") {
+                openDirectory(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).absolutePath)
+            }
+            addQuickRow(if (isBookmarked) "★ Quitar carpeta actual de favoritos" else "☆ Guardar carpeta actual en favoritos") {
+                val added = VeloxPrefs.toggleBookmark(this, currentPath)
+                Toast.makeText(this, if (added) "Guardada en favoritos" else "Quitada de favoritos", Toast.LENGTH_SHORT).show()
+            }
+            for (bm in bookmarks) {
+                addQuickRow("★ ${friendlyFolderTitle(bm)}") { openDirectory(bm) }
+            }
+        }
+
+        // Populate live Rust category stats + Trash summary asynchronously while dialog is open
+        lifecycleScope.launch {
+            val (catRaw, trashPair) = withContext(Dispatchers.IO) {
+                val c = VeloxNative.scanStorageCategories(primaryExternalPath)
+                val t = TrashManager.summary()
+                c to t
+            }
+            if (!dialog.isShowing) return@launch
+            trashSubTv.text = if (trashPair.first > 0) {
+                "${trashPair.first} • ${Formatters.formatBytes(trashPair.second)}"
+            } else {
+                "Vacía"
+            }
+            if (catRaw != null && catRaw.size >= 16) {
+                val recCount = catRaw[14]
+                val recBytes = catRaw[15]
+                recentMetaTv.text = "$recCount archivo(s) • ${Formatters.formatBytes(recBytes)}"
+                val segs = ArrayList<Pair<Long, Int>>(7)
+                for (style in VeloxFileOpener.CATEGORY_BUCKETS) {
+                    val idx = style.bucket
+                    val cnt = catRaw[idx * 2]
+                    val b = catRaw[idx * 2 + 1]
+                    bucketMetaViews[idx]?.text = "$cnt • ${Formatters.formatBytes(b)}"
+                    if (b > 0L) segs.add(b to style.color)
+                }
+                breakdownBar.update(segs)
+            } else {
+                recentMetaTv.text = "Toca para explorar"
+            }
+        }
+    }
+
+    private fun showStorageAnalyzerDialog() {
+        openFolderLauncher.launch(Intent(this, StorageAnalyzerActivity::class.java).apply {
+            putExtra(StorageAnalyzerActivity.EXTRA_ROOT_PATH, currentPath)
+        })
     }
 
     private fun showStorageRootsDialog() {
         val roots = Formatters.discoverStorageRoots(preferRootFastPath)
-        val labels = roots.map { "${it.label}\n${it.path}" }.toTypedArray()
-        AlertDialog.Builder(this)
-            .setTitle("Almacenamiento")
-            .setItems(labels) { _, which ->
-                openDirectory(roots[which].path)
-            }
-            .show()
+        val labels = roots.map { "${it.label} (${it.path})" }
+        FloatingMenuKit.showFloatingChoices(
+            context = this,
+            title = "Almacenamiento",
+            items = labels
+        ) { which ->
+            openDirectory(roots[which].path)
+        }
     }
 
     private fun showSortDialog() {
-        val items = arrayOf(
+        val items = listOf(
             "Nombre" + if (sortMode == VeloxNative.SORT_NAME) " ✓" else "",
             "Tamaño" + if (sortMode == VeloxNative.SORT_SIZE) " ✓" else "",
             "Fecha de modificación" + if (sortMode == VeloxNative.SORT_MTIME) " ✓" else "",
@@ -1524,52 +2771,61 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
             "Orden: ${if (sortDescending) "Descendente ↓" else "Ascendente ↑"}",
             "Carpetas primero: ${if (foldersFirst) "Sí" else "No"}"
         )
-        AlertDialog.Builder(this)
-            .setTitle("Ordenar")
-            .setItems(items) { _, which ->
-                when (which) {
-                    0 -> sortMode = VeloxNative.SORT_NAME
-                    1 -> sortMode = VeloxNative.SORT_SIZE
-                    2 -> sortMode = VeloxNative.SORT_MTIME
-                    3 -> sortMode = VeloxNative.SORT_TYPE
-                    4 -> sortDescending = !sortDescending
-                    5 -> foldersFirst = !foldersFirst
-                }
-                if (sessionId != 0L) {
-                    lifecycleScope.launch {
-                        progressBar.visibility = View.VISIBLE
-                        val (vis, stats) = withContext(Dispatchers.IO) {
-                            val v = VeloxNative.sortAndFilterDirectory(
-                                sessionId,
-                                sortMode,
-                                sortDescending,
-                                foldersFirst,
-                                if (globalSearchMode) "" else searchInput.text?.toString().orEmpty()
-                            )
-                            v to VeloxNative.getDirectoryStats(sessionId)
-                        }
-                        val isComplete = stats?.getOrElse(5) { 1L } == 1L
-                        progressBar.visibility = if (isComplete) View.GONE else View.VISIBLE
-                        adapter.updateVisibleCount(vis)
-                        if (stats != null) {
-                            updateHeaderCounts(stats[0].toInt(), isComplete, stats[2], stats[3])
-                            if (!isComplete) {
-                                startProgressivePoll(sessionId, stats.getOrElse(4) { 0L })
-                            }
-                        }
-                        triggerLazyStatForVisible()
+        FloatingMenuKit.showFloatingChoices(
+            context = this,
+            title = "Ordenar",
+            items = items
+        ) { which ->
+            when (which) {
+                0 -> sortMode = VeloxNative.SORT_NAME
+                1 -> sortMode = VeloxNative.SORT_SIZE
+                2 -> sortMode = VeloxNative.SORT_MTIME
+                3 -> sortMode = VeloxNative.SORT_TYPE
+                4 -> sortDescending = !sortDescending
+                5 -> foldersFirst = !foldersFirst
+            }
+            if (sessionId != 0L) {
+                lifecycleScope.launch {
+                    progressBar.visibility = View.VISIBLE
+                    val (vis, stats) = withContext(Dispatchers.IO) {
+                        val v = VeloxNative.sortAndFilterDirectory(
+                            sessionId,
+                            sortMode,
+                            sortDescending,
+                            foldersFirst,
+                            if (globalSearchMode) "" else searchInput.text?.toString().orEmpty()
+                        )
+                        v to VeloxNative.getDirectoryStats(sessionId)
                     }
+                    val isComplete = stats?.getOrElse(5) { 1L } == 1L
+                    progressBar.visibility = if (isComplete) View.GONE else View.VISIBLE
+                    adapter.updateVisibleCount(vis)
+                    if (stats != null) {
+                        updateHeaderCounts(stats[0].toInt(), isComplete, stats[2], stats[3])
+                        if (!isComplete) {
+                            startProgressivePoll(sessionId, stats.getOrElse(4) { 0L })
+                        }
+                    }
+                    triggerLazyStatForVisible()
                 }
             }
-            .show()
+        }
     }
 
     private fun showSettingsDialog() {
         val stats = EngineStats.parse(VeloxNative.getEngineStats())
         val perfEnabled = VeloxPrefs.showPerfMetrics(this)
+        val trashEnabled = VeloxPrefs.useTrash(this)
+        val themeLabel = when (VeloxPrefs.themeMode(this)) {
+            VeloxPrefs.THEME_AMOLED -> "Negro AMOLED"
+            VeloxPrefs.THEME_DYNAMIC -> "Material You"
+            else -> "Oscuro Velox"
+        }
 
         val entries = mutableListOf(
+            "Tema visual: $themeLabel",
             "Mostrar archivos ocultos (.dot): ${if (showHidden) "Sí" else "No"}",
+            "Usar papelera (.velox_trash) al borrar: ${if (trashEnabled) "Sí" else "No"}",
             "Actualizar índice de búsqueda (${stats.indexDocs} archivos)",
             "Limpiar caché de miniaturas (${Formatters.formatBytes(stats.cacheBytes)})",
             "Mostrar métricas de rendimiento: ${if (perfEnabled) "Sí" else "No"}"
@@ -1578,46 +2834,60 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
             entries.add("Acceso directo /data/media/0: ${if (preferRootFastPath) "Activo" else "Inactivo"}")
         }
 
-        AlertDialog.Builder(this)
-            .setTitle("Ajustes")
-            .setItems(entries.toTypedArray()) { _, which ->
-                when (which) {
-                    0 -> {
-                        showHidden = !showHidden
-                        VeloxPrefs.setShowHidden(this, showHidden)
-                        openDirectory(currentPath)
-                    }
-                    1 -> {
-                        Toast.makeText(this, "Indexando archivos en segundo plano…", Toast.LENGTH_SHORT).show()
-                        lifecycleScope.launch {
-                            val root = if (preferRootFastPath && stats.dataMediaAccessible) {
-                                "/data/media/0"
-                            } else {
-                                primaryExternalPath
-                            }
-                            val count = withContext(Dispatchers.IO) {
-                                VeloxNative.rebuildGlobalIndex(root, 200_000)
-                            }
-                            Toast.makeText(this@MainActivity, "$count archivos indexados", Toast.LENGTH_LONG).show()
+        FloatingMenuKit.showFloatingChoices(
+            context = this,
+            title = "Ajustes",
+            items = entries
+        ) { which ->
+            when (which) {
+                0 -> {
+                    val next = (VeloxPrefs.themeMode(this) + 1) % 3
+                    VeloxPrefs.setThemeMode(this, next)
+                    FloatingPalette.applyTheme(this)
+                    recreate()
+                }
+                1 -> {
+                    showHidden = !showHidden
+                    VeloxPrefs.setShowHidden(this, showHidden)
+                    openDirectory(currentPath)
+                }
+                2 -> {
+                    VeloxPrefs.setUseTrash(this, !trashEnabled)
+                    Toast.makeText(
+                        this,
+                        if (!trashEnabled) "Papelera activada (.velox_trash)" else "Borrado directo activado",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+                3 -> {
+                    Toast.makeText(this, "Indexando archivos en segundo plano…", Toast.LENGTH_SHORT).show()
+                    lifecycleScope.launch {
+                        val root = if (preferRootFastPath && stats.dataMediaAccessible) {
+                            "/data/media/0"
+                        } else {
+                            primaryExternalPath
                         }
-                    }
-                    2 -> {
-                        ThumbnailLoader.clearMemoryCache()
-                        VeloxNative.clearThumbnailCache()
-                        Toast.makeText(this, "Caché de miniaturas vaciada", Toast.LENGTH_SHORT).show()
-                    }
-                    3 -> {
-                        VeloxPrefs.setShowPerfMetrics(this, !perfEnabled)
-                        applyTelemetryVisibility()
-                    }
-                    4 -> {
-                        preferRootFastPath = !preferRootFastPath
-                        VeloxPrefs.setPreferRootFastPath(this, preferRootFastPath)
-                        openDirectory(if (preferRootFastPath) "/data/media/0" else primaryExternalPath)
+                        val count = withContext(Dispatchers.IO) {
+                            VeloxNative.rebuildGlobalIndex(root, 200_000)
+                        }
+                        Toast.makeText(this@MainActivity, "$count archivos indexados", Toast.LENGTH_LONG).show()
                     }
                 }
+                4 -> {
+                    ThumbnailLoader.clearMemoryCache()
+                    VeloxNative.clearThumbnailCache()
+                    Toast.makeText(this, "Caché de miniaturas vaciada", Toast.LENGTH_SHORT).show()
+                }
+                5 -> {
+                    VeloxPrefs.setShowPerfMetrics(this, !perfEnabled)
+                    applyTelemetryVisibility()
+                }
+                6 -> {
+                    preferRootFastPath = !preferRootFastPath
+                    VeloxPrefs.setPreferRootFastPath(this, preferRootFastPath)
+                    openDirectory(if (preferRootFastPath) "/data/media/0" else primaryExternalPath)
+                }
             }
-            .setNegativeButton("Cerrar", null)
-            .show()
+        }
     }
 }

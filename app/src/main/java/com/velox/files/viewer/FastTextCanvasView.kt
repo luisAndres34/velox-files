@@ -31,7 +31,15 @@ class FastTextCanvasView(context: Context) : View(context) {
     private var fileSize: Long = 0L
     private var totalLines: Long = 1L
     private var hexMode: Boolean = false
-    private var wordWrap: Boolean = false
+    private var wordWrap: Boolean = true
+    var showLineNumbers: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                wrapSegLru.clear()
+                invalidate()
+            }
+        }
 
     // Active native search state for exact substring highlighting
     private var activeSearchGen: Long = 0L
@@ -49,6 +57,8 @@ class FastTextCanvasView(context: Context) : View(context) {
     private var bottomContentInsetPx: Float = 0f
 
     var onSingleTap: (() -> Unit)? = null
+    var onLineLongPress: ((lineNum: Long, lineText: String) -> Unit)? = null
+    var syntaxHighlightEnabled: Boolean = true
 
     // 96-entry LRU wrapped-segment cache keyed by lineNum for current (textAreaWidth, textSize)
     private var cachedSegAreaWidth: Float = -1f
@@ -57,11 +67,11 @@ class FastTextCanvasView(context: Context) : View(context) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, IntArray>?): Boolean = size > 96
     }
 
-    // Cached highlight array so onDraw doesn't hit JNI every single frame during scrolling
+    // Cached highlight array over entire text window so 1-row scrolling doesn't hit JNI
     private var hlCachedGen: Long = -1L
     private var hlCachedActiveIdx: Int = -2
-    private var hlCachedFirstRow: Long = -1L
-    private var hlCachedVisCount: Int = -1
+    private var hlCachedStartLine: Long = -1L
+    private var hlCachedLineCount: Int = 0
     private var hlCachedArray: LongArray? = null
 
     // Precomputed hex column widths & zero-alloc hex offset buffer
@@ -69,9 +79,10 @@ class FastTextCanvasView(context: Context) : View(context) {
     private var hexDataColW: Float = 0f
     private val hexOffsetChars = CharArray(8)
 
-    // Cached viewport window
+    // Cached viewport window + precomputed line syntax colors
     private var cachedStartLine: Long = -1L
     private var cachedLines: Array<String> = emptyArray()
+    private var cachedLineColors: IntArray = IntArray(0)
     private var cachedHexStartRow: Long = -1L
     private var cachedHexBytes: ByteArray = ByteArray(0)
 
@@ -139,6 +150,18 @@ class FastTextCanvasView(context: Context) : View(context) {
             override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
                 onSingleTap?.invoke()
                 return true
+            }
+
+            override fun onLongPress(e: MotionEvent) {
+                if (hexMode || docId == 0L) return
+                val row = (floor(scrollLine).toLong() + (e.y / lineHeightPx).toLong())
+                    .coerceIn(0L, (totalLines - 1L).coerceAtLeast(0L))
+                val line = ensureLineInCache(row)
+                if (line.isNotEmpty()) {
+                    highlightedRow = row
+                    invalidate()
+                    onLineLongPress?.invoke(row, line)
+                }
             }
 
             override fun onScroll(
@@ -419,11 +442,25 @@ class FastTextCanvasView(context: Context) : View(context) {
     private fun invalidateCache() {
         cachedStartLine = -1L
         cachedLines = emptyArray()
+        cachedLineColors = IntArray(0)
         cachedHexStartRow = -1L
         cachedHexBytes = ByteArray(0)
         wrapSegLru.clear()
         hlCachedGen = -1L
+        hlCachedStartLine = -1L
+        hlCachedLineCount = 0
         hlCachedArray = null
+    }
+
+    private fun fetchTextWindow(fetchStart: Long, fetchCount: Int) {
+        cachedLines = VeloxNative.readTextLines(docId, fetchStart, fetchCount, 262_144) ?: emptyArray()
+        cachedStartLine = fetchStart
+        cachedLineColors = IntArray(cachedLines.size) { resolveLineSyntaxColor(cachedLines[it]) }
+    }
+
+    private fun getCachedLineColor(idx: Int): Int {
+        if (!syntaxHighlightEnabled) return 0xFFE6EDF3.toInt()
+        return if (idx in cachedLineColors.indices) cachedLineColors[idx] else 0xFFE6EDF3.toInt()
     }
 
     private fun currentTextAreaWidth(): Float {
@@ -438,8 +475,7 @@ class FastTextCanvasView(context: Context) : View(context) {
             val visCount = visibleRowCount()
             val fetchStart = (lineNum - 16L).coerceAtLeast(0L)
             val fetchCount = (visCount + 48).coerceAtLeast(72)
-            cachedLines = VeloxNative.readTextLines(docId, fetchStart, fetchCount, 262_144) ?: emptyArray()
-            cachedStartLine = fetchStart
+            fetchTextWindow(fetchStart, fetchCount)
         }
         val idx = (lineNum - cachedStartLine).toInt()
         return if (idx in cachedLines.indices) cachedLines[idx] else ""
@@ -528,6 +564,7 @@ class FastTextCanvasView(context: Context) : View(context) {
     }
 
     private fun computeGutterWidth(): Float {
+        if (!showLineNumbers) return 0f
         val digits = totalLines.toString().length.coerceAtLeast(4)
         return gutterTextPaint.measureText("0".repeat(digits + 2)) + 10f * density
     }
@@ -612,8 +649,10 @@ class FastTextCanvasView(context: Context) : View(context) {
         baselineOffset: Float
     ) {
         val gutterWidth = computeGutterWidth()
-        canvas.drawRect(0f, 0f, gutterWidth, h, gutterBgPaint)
-        canvas.drawLine(gutterWidth, 0f, gutterWidth, h, gutterLinePaint)
+        if (showLineNumbers && gutterWidth > 0f) {
+            canvas.drawRect(0f, 0f, gutterWidth, h, gutterBgPaint)
+            canvas.drawLine(gutterWidth, 0f, gutterWidth, h, gutterLinePaint)
+        }
 
         val requiredEndLine = minOf(firstRow + visCount, totalLines)
         if (cachedStartLine < 0L || firstRow < cachedStartLine ||
@@ -622,24 +661,26 @@ class FastTextCanvasView(context: Context) : View(context) {
             val fetchStart = (firstRow - 16L).coerceAtLeast(0L)
             val fetchCount = (visCount + 48).coerceAtLeast(72)
             // Support real long lines (up to 256 KB, no silent 4 KB truncation!)
-            cachedLines = VeloxNative.readTextLines(docId, fetchStart, fetchCount, 262_144) ?: emptyArray()
-            cachedStartLine = fetchStart
+            fetchTextWindow(fetchStart, fetchCount)
         }
 
-        // Fetch exact substring highlight spans for visible lines in O(log N), cached across frames
+        // Fetch exact substring highlight spans across the cached line window so 1-row scrolling is JNI-free
         val highlights = if (activeSearchGen != 0L) {
             if (hlCachedGen != activeSearchGen ||
                 hlCachedActiveIdx != activeHitIndex ||
-                hlCachedFirstRow != firstRow ||
-                hlCachedVisCount != visCount
+                hlCachedStartLine < 0L ||
+                firstRow < hlCachedStartLine ||
+                requiredEndLine > hlCachedStartLine + hlCachedLineCount
             ) {
+                val hlStart = if (cachedStartLine >= 0L) cachedStartLine else firstRow
+                val hlCount = maxOf(cachedLines.size, visCount)
                 hlCachedArray = VeloxNative.getTextLineHighlights(
-                    docId, activeSearchGen, firstRow, visCount, activeHitIndex
+                    docId, activeSearchGen, hlStart, hlCount, activeHitIndex
                 )
                 hlCachedGen = activeSearchGen
                 hlCachedActiveIdx = activeHitIndex
-                hlCachedFirstRow = firstRow
-                hlCachedVisCount = visCount
+                hlCachedStartLine = hlStart
+                hlCachedLineCount = hlCount
             }
             hlCachedArray
         } else null
@@ -699,27 +740,31 @@ class FastTextCanvasView(context: Context) : View(context) {
             if (line.isNotEmpty()) {
                 val measuredW = codeTextPaint.measureText(line)
                 if (measuredW > widestPx) widestPx = measuredW
+                codeTextPaint.color = getCachedLineColor(idx)
                 canvas.drawText(line, textAreaLeft - scrollXOffset, topY + baselineOffset, codeTextPaint)
             }
         }
+        codeTextPaint.color = 0xFFE6EDF3.toInt()
         maxScrollXDynamic = (widestPx - textAreaWidth + 48f * density).coerceAtLeast(0f)
         if (scrollXOffset > maxScrollXDynamic) {
             scrollXOffset = maxScrollXDynamic
         }
         canvas.restoreToCount(save)
 
-        // Draw line numbers in gutter
-        gutterTextPaint.textAlign = Paint.Align.RIGHT
-        for (i in 0 until visCount) {
-            val lineNum = firstRow + i
-            if (lineNum >= totalLines) break
-            val topY = i * lineHeightPx - fracOffsetPx
-            canvas.drawText(
-                (lineNum + 1L).toString(),
-                gutterWidth - 6f * density,
-                topY + baselineOffset,
-                gutterTextPaint
-            )
+        // Draw line numbers in gutter only when enabled
+        if (showLineNumbers && gutterWidth > 0f) {
+            gutterTextPaint.textAlign = Paint.Align.RIGHT
+            for (i in 0 until visCount) {
+                val lineNum = firstRow + i
+                if (lineNum >= totalLines) break
+                val topY = i * lineHeightPx - fracOffsetPx
+                canvas.drawText(
+                    (lineNum + 1L).toString(),
+                    gutterWidth - 6f * density,
+                    topY + baselineOffset,
+                    gutterTextPaint
+                )
+            }
         }
     }
 
@@ -799,25 +844,78 @@ class FastTextCanvasView(context: Context) : View(context) {
                     }
                 }
 
+                codeTextPaint.color = getCachedLineColor(idx)
                 canvas.drawText(line, charPos, endPos, textAreaLeft, curY + baselineOffset, codeTextPaint)
                 curY += lineHeightPx
                 segIdx++
             }
+            codeTextPaint.color = 0xFFE6EDF3.toInt()
             lineNum++
         }
 
-        // Draw gutter line numbers outside text clip
+        // Draw gutter line numbers outside text clip only when enabled
         canvas.restore()
         canvas.save()
-        gutterTextPaint.textAlign = Paint.Align.RIGHT
-        for ((ln, yTop) in gutterPairs) {
-            canvas.drawText(
-                (ln + 1L).toString(),
-                gutterWidth - 6f * density,
-                yTop + baselineOffset,
-                gutterTextPaint
-            )
+        if (showLineNumbers && gutterWidth > 0f) {
+            gutterTextPaint.textAlign = Paint.Align.RIGHT
+            for ((ln, yTop) in gutterPairs) {
+                canvas.drawText(
+                    (ln + 1L).toString(),
+                    gutterWidth - 6f * density,
+                    yTop + baselineOffset,
+                    gutterTextPaint
+                )
+            }
         }
+    }
+
+    private fun resolveLineSyntaxColor(line: String): Int {
+        val len = line.length
+        var s = 0
+        while (s < len && line[s].isWhitespace()) s++
+        if (s >= len) return 0xFFE6EDF3.toInt()
+
+        // Comments (code / config / shell)
+        if (line.startsWith("//", s) || line.startsWith("#", s) || line.startsWith("/*", s) || line.startsWith("--", s)) {
+            return 0xFF7D8590.toInt()
+        }
+
+        // Bound substring scans to the first ~256 chars so huge minified lines don't stall UI
+        val scanEnd = minOf(len, s + 256)
+        fun hasToken(tok: String): Boolean {
+            val found = line.indexOf(tok, s)
+            return found in s until scanEnd
+        }
+
+        // Log levels
+        if (hasToken("ERROR") || hasToken("FATAL") || hasToken("Exception")) {
+            return 0xFFFF7B72.toInt()
+        }
+        if (hasToken("WARN")) {
+            return 0xFFD29922.toInt()
+        }
+        if (hasToken("INFO")) {
+            return 0xFF79C0FF.toInt()
+        }
+        if (hasToken("DEBUG") || hasToken("TRACE")) {
+            return 0xFF8B949E.toInt()
+        }
+
+        // JSON / YAML / XML / Markdown structural cues
+        if (line[s] == '"' && hasToken("\":")) {
+            return 0xFFA5D6FF.toInt()
+        }
+        var e = len
+        while (e > s && line[e - 1].isWhitespace()) e--
+        if (line[s] == '<' && e > s && line[e - 1] == '>') {
+            return 0xFF7EE787.toInt()
+        }
+        if (line.startsWith("fun ", s) || line.startsWith("fn ", s) || line.startsWith("def ", s) ||
+            line.startsWith("class ", s) || line.startsWith("struct ", s) || line.startsWith("import ", s)
+        ) {
+            return 0xFFD2A8FF.toInt()
+        }
+        return 0xFFE6EDF3.toInt()
     }
 
     private fun drawHexMode(

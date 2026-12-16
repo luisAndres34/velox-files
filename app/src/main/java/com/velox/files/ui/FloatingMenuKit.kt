@@ -32,25 +32,65 @@ import androidx.recyclerview.widget.RecyclerView
 import kotlin.math.min
 
 object FloatingPalette {
-    const val BG = 0xFF0D1117.toInt()
-    const val SURFACE = 0xFF161B22.toInt()
-    const val DOCK_BG = 0xEB161B22.toInt()
-    const val DOCK_ELEVATED = 0xF21F2630.toInt()
-    const val DOCK_BORDER = 0xFF364150.toInt()
-    const val DOCK_ACTIVE_BG = 0x2938BDF8
-    const val ACCENT = 0xFF38BDF8.toInt()
+    var BG = 0xFF0D1117.toInt()
+    var SURFACE = 0xFF161B22.toInt()
+    var DOCK_BG = 0xEB161B22.toInt()
+    var DOCK_ELEVATED = 0xF21F2630.toInt()
+    var DOCK_BORDER = 0xFF364150.toInt()
+    var DOCK_ACTIVE_BG = 0x2938BDF8
+    var ACCENT = 0xFF38BDF8.toInt()
     const val TEXT_PRIMARY = 0xFFF0F6FC.toInt()
     const val TEXT_SECONDARY = 0xFF8B949E.toInt()
     const val DANGER = 0xFFF85149.toInt()
     const val SUCCESS = 0xFF3FB950.toInt()
-    const val CHIP_BG = 0xFF1F2630.toInt()
-    const val RIPPLE = 0x3338BDF8
+    var CHIP_BG = 0xFF1F2630.toInt()
+    var RIPPLE = 0x3338BDF8
+
+    fun applyTheme(context: Context) {
+        val mode = com.velox.files.util.VeloxPrefs.themeMode(context)
+        when (mode) {
+            com.velox.files.util.VeloxPrefs.THEME_AMOLED -> {
+                BG = 0xFF000000.toInt()
+                SURFACE = 0xFF0A0D12.toInt()
+                DOCK_BG = 0xF00B0F14.toInt()
+                DOCK_ELEVATED = 0xF6131820.toInt()
+                DOCK_BORDER = 0xFF28313D.toInt()
+                CHIP_BG = 0xFF141A22.toInt()
+                ACCENT = 0xFF38BDF8.toInt()
+            }
+            com.velox.files.util.VeloxPrefs.THEME_DYNAMIC -> {
+                BG = 0xFF0D1117.toInt()
+                SURFACE = 0xFF161B22.toInt()
+                DOCK_BG = 0xEB161B22.toInt()
+                DOCK_ELEVATED = 0xF21F2630.toInt()
+                DOCK_BORDER = 0xFF364150.toInt()
+                CHIP_BG = 0xFF1F2630.toInt()
+                ACCENT = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                    context.getColor(android.R.color.system_accent1_300)
+                } else {
+                    0xFF38BDF8.toInt()
+                }
+            }
+            else -> {
+                BG = 0xFF0D1117.toInt()
+                SURFACE = 0xFF161B22.toInt()
+                DOCK_BG = 0xEB161B22.toInt()
+                DOCK_ELEVATED = 0xF21F2630.toInt()
+                DOCK_BORDER = 0xFF364150.toInt()
+                CHIP_BG = 0xFF1F2630.toInt()
+                ACCENT = 0xFF38BDF8.toInt()
+            }
+        }
+        DOCK_ACTIVE_BG = (ACCENT and 0x00FFFFFF) or 0x29000000
+        RIPPLE = (ACCENT and 0x00FFFFFF) or 0x33000000
+    }
 }
 
 enum class FloatingIcon {
     HOME, SEARCH, SORT, NEW_FOLDER, MORE, BACK, SHARE, ROTATE, HEX, WRAP, JUMP,
     REFLOW, NOTES, VIEW_MODE, COPY, CUT, DELETE, RENAME, SELECT_ALL, CLOSE, PASTE,
-    ZOOM_FIT, INFO, PREV, NEXT, LIST, FORMULA, UP
+    ZOOM_FIT, INFO, PREV, NEXT, LIST, FORMULA, UP,
+    GRID, THEME, ARCHIVE, ANALYZE, BOOKMARK, EDIT, TABS
 }
 
 /**
@@ -344,6 +384,62 @@ class FloatingIconView(
                 path.moveTo(px(6f), py(11.5f))
                 path.lineTo(px(12f), py(5f))
                 path.lineTo(px(18f), py(11.5f))
+                canvas.drawPath(path, strokePaint)
+            }
+            FloatingIcon.GRID -> {
+                val r = 2f * s
+                rectF.set(px(4f), py(4f), px(10.5f), py(10.5f))
+                canvas.drawRoundRect(rectF, r, r, strokePaint)
+                rectF.set(px(13.5f), py(4f), px(20f), py(10.5f))
+                canvas.drawRoundRect(rectF, r, r, strokePaint)
+                rectF.set(px(4f), py(13.5f), px(10.5f), py(20f))
+                canvas.drawRoundRect(rectF, r, r, strokePaint)
+                rectF.set(px(13.5f), py(13.5f), px(20f), py(20f))
+                canvas.drawRoundRect(rectF, r, r, strokePaint)
+            }
+            FloatingIcon.THEME -> {
+                canvas.drawCircle(px(12f), py(12f), 7f * s, strokePaint)
+                rectF.set(px(12f), py(5f), px(19f), py(19f))
+                canvas.drawArc(rectF, -90f, 180f, true, fillPaint)
+            }
+            FloatingIcon.ARCHIVE -> {
+                rectF.set(px(4f), py(4.5f), px(20f), py(19.5f))
+                canvas.drawRoundRect(rectF, 2.5f * s, 2.5f * s, strokePaint)
+                canvas.drawLine(px(12f), py(5f), px(12f), py(19f), strokePaint)
+                canvas.drawLine(px(9.5f), py(9f), px(14.5f), py(9f), strokePaint)
+                canvas.drawLine(px(9.5f), py(13f), px(14.5f), py(13f), strokePaint)
+            }
+            FloatingIcon.ANALYZE -> {
+                canvas.drawCircle(px(12f), py(12f), 7.5f * s, strokePaint)
+                canvas.drawLine(px(12f), py(12f), px(12f), py(4.5f), strokePaint)
+                canvas.drawLine(px(12f), py(12f), px(18.5f), py(15.5f), strokePaint)
+            }
+            FloatingIcon.BOOKMARK -> {
+                path.moveTo(px(6f), py(4.5f))
+                path.lineTo(px(18f), py(4.5f))
+                path.lineTo(px(18f), py(19.5f))
+                path.lineTo(px(12f), py(15f))
+                path.lineTo(px(6f), py(19.5f))
+                path.close()
+                canvas.drawPath(path, strokePaint)
+            }
+            FloatingIcon.EDIT -> {
+                path.moveTo(px(4.5f), py(19.5f))
+                path.lineTo(px(8.5f), py(18.5f))
+                path.lineTo(px(18.5f), py(8.5f))
+                path.lineTo(px(15.5f), py(5.5f))
+                path.lineTo(px(5.5f), py(15.5f))
+                path.close()
+                canvas.drawPath(path, strokePaint)
+            }
+            FloatingIcon.TABS -> {
+                rectF.set(px(4f), py(6f), px(16f), py(18f))
+                canvas.drawRoundRect(rectF, 2f * s, 2f * s, strokePaint)
+                path.moveTo(px(8f), py(6f))
+                path.lineTo(px(8f), py(4f))
+                path.lineTo(px(20f), py(4f))
+                path.lineTo(px(20f), py(16f))
+                path.lineTo(px(16f), py(16f))
                 canvas.drawPath(path, strokePaint)
             }
         }
@@ -984,6 +1080,359 @@ object FloatingMenuKit {
             marginStart = (12 * density).toInt()
             marginEnd = (12 * density).toInt()
             topMargin = (8 * density).toInt()
+        }
+    }
+
+    // ========================================================================
+    // Unified Floating Dialog / Sheet System (replaces native AlertDialog)
+    // ========================================================================
+
+    fun showFloatingCustom(
+        context: Context,
+        title: String,
+        subtitle: String? = null,
+        cancelable: Boolean = true,
+        positiveLabel: String? = null,
+        positiveDanger: Boolean = false,
+        negativeLabel: String? = null,
+        onNegative: (() -> Unit)? = null,
+        onPositive: ((android.app.Dialog) -> Unit)? = null,
+        contentBuilder: (LinearLayout, android.app.Dialog) -> Unit
+    ): android.app.Dialog {
+        val density = context.resources.displayMetrics.density
+        fun dp(v: Int) = (v * density).toInt()
+
+        val dialog = android.app.Dialog(context)
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+        dialog.setCancelable(cancelable)
+
+        val card = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = createCapsuleBackground(
+                context,
+                FloatingPalette.DOCK_ELEVATED,
+                FloatingPalette.DOCK_BORDER,
+                radiusDp = 24f,
+                strokeDp = 1f
+            )
+            setPadding(dp(20), dp(18), dp(20), dp(16))
+        }
+
+        card.addView(TextView(context).apply {
+            text = title
+            setTextColor(FloatingPalette.TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            typeface = Typeface.DEFAULT_BOLD
+        })
+
+        if (!subtitle.isNullOrEmpty()) {
+            card.addView(TextView(context).apply {
+                text = subtitle
+                setTextColor(FloatingPalette.TEXT_SECONDARY)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setPadding(0, dp(4), 0, 0)
+            })
+        }
+
+        val body = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(12), 0, dp(6))
+        }
+        contentBuilder(body, dialog)
+        val scroll = android.widget.ScrollView(context).apply {
+            isVerticalScrollBarEnabled = true
+            addView(body)
+        }
+        card.addView(
+            scroll,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            ).apply {
+                height = LinearLayout.LayoutParams.WRAP_CONTENT
+            }
+        )
+
+        if (positiveLabel != null || negativeLabel != null) {
+            val btnRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.END or Gravity.CENTER_VERTICAL
+                setPadding(0, dp(10), 0, 0)
+            }
+            if (negativeLabel != null) {
+                btnRow.addView(makeDialogActionPill(context, negativeLabel, FloatingPalette.CHIP_BG, FloatingPalette.TEXT_PRIMARY) {
+                    dialog.dismiss()
+                    onNegative?.invoke()
+                })
+            }
+            if (positiveLabel != null) {
+                val fill = if (positiveDanger) FloatingPalette.DANGER else FloatingPalette.ACCENT
+                val txtCol = if (positiveDanger) 0xFFFFFFFF.toInt() else 0xFF04131D.toInt()
+                val posBtn = makeDialogActionPill(context, positiveLabel, fill, txtCol) {
+                    if (onPositive != null) onPositive(dialog) else dialog.dismiss()
+                }
+                val lp = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = dp(10) }
+                btnRow.addView(posBtn, lp)
+            }
+            card.addView(btnRow)
+        }
+
+        dialog.setContentView(card)
+        dialog.window?.apply {
+            setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+            val maxW = (context.resources.displayMetrics.widthPixels * 0.90f).toInt()
+                .coerceAtMost(dp(440))
+            setLayout(maxW, android.view.ViewGroup.LayoutParams.WRAP_CONTENT)
+            setGravity(Gravity.CENTER)
+        }
+        dialog.show()
+        return dialog
+    }
+
+    private fun makeDialogActionPill(
+        context: Context,
+        label: String,
+        fillColor: Int,
+        textColor: Int,
+        onClick: () -> Unit
+    ): TextView {
+        val density = context.resources.displayMetrics.density
+        fun dp(v: Int) = (v * density).toInt()
+        return TextView(context).apply {
+            text = label
+            setTextColor(textColor)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(18), dp(10), dp(18), dp(10))
+            background = createInteractivePillDrawable(context, fillColor, Color.TRANSPARENT, radiusDp = 18f, strokeDp = 0f)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { onClick() }
+        }
+    }
+
+    data class FloatingActionItem(
+        val label: String,
+        val icon: FloatingIcon,
+        val danger: Boolean = false
+    )
+
+    fun showFloatingActionMenu(
+        context: Context,
+        title: String,
+        items: List<FloatingActionItem>,
+        subtitle: String? = null,
+        onSelected: (Int) -> Unit
+    ): android.app.Dialog {
+        val density = context.resources.displayMetrics.density
+        fun dp(v: Int) = (v * density).toInt()
+        return showFloatingCustom(
+            context = context,
+            title = title,
+            subtitle = subtitle,
+            negativeLabel = "Cerrar"
+        ) { body, dialog ->
+            items.forEachIndexed { idx, item ->
+                val tint = if (item.danger) FloatingPalette.DANGER else FloatingPalette.TEXT_PRIMARY
+                val row = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(14), dp(11), dp(14), dp(11))
+                    background = createInteractivePillDrawable(
+                        context,
+                        FloatingPalette.CHIP_BG,
+                        Color.TRANSPARENT,
+                        radiusDp = 14f,
+                        strokeDp = 0f
+                    )
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        dialog.dismiss()
+                        onSelected(idx)
+                    }
+                }
+                row.addView(
+                    FloatingIconView(context, item.icon, tint, sizeDp = 19),
+                    LinearLayout.LayoutParams(dp(22), dp(22)).apply { marginEnd = dp(12) }
+                )
+                row.addView(TextView(context).apply {
+                    text = item.label
+                    setTextColor(tint)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                body.addView(
+                    row,
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = dp(6) }
+                )
+            }
+        }
+    }
+
+    fun showFloatingChoices(
+        context: Context,
+        title: String,
+        items: List<String>,
+        subtitle: String? = null,
+        selectedIndex: Int = -1,
+        onSelected: (Int) -> Unit
+    ): android.app.Dialog {
+        val density = context.resources.displayMetrics.density
+        fun dp(v: Int) = (v * density).toInt()
+        return showFloatingCustom(
+            context = context,
+            title = title,
+            subtitle = subtitle,
+            negativeLabel = "Cerrar"
+        ) { body, dialog ->
+            items.forEachIndexed { idx, label ->
+                val isSel = idx == selectedIndex
+                val row = TextView(context).apply {
+                    text = if (isSel) "✓  $label" else label
+                    setTextColor(if (isSel) FloatingPalette.ACCENT else FloatingPalette.TEXT_PRIMARY)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                    typeface = if (isSel) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                    setPadding(dp(14), dp(12), dp(14), dp(12))
+                    background = createInteractivePillDrawable(
+                        context,
+                        if (isSel) FloatingPalette.DOCK_ACTIVE_BG else FloatingPalette.CHIP_BG,
+                        if (isSel) FloatingPalette.ACCENT else Color.TRANSPARENT,
+                        radiusDp = 14f,
+                        strokeDp = if (isSel) 1f else 0f
+                    )
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        dialog.dismiss()
+                        onSelected(idx)
+                    }
+                }
+                body.addView(
+                    row,
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = dp(6) }
+                )
+            }
+        }
+    }
+
+    fun showFloatingInput(
+        context: Context,
+        title: String,
+        hint: String,
+        initialText: String = "",
+        subtitle: String? = null,
+        inputType: Int = android.text.InputType.TYPE_CLASS_TEXT,
+        positiveLabel: String = "Aceptar",
+        cancelable: Boolean = true,
+        onCancel: (() -> Unit)? = null,
+        onConfirm: (String) -> Unit
+    ): android.app.Dialog {
+        val density = context.resources.displayMetrics.density
+        fun dp(v: Int) = (v * density).toInt()
+        lateinit var edit: EditText
+        return showFloatingCustom(
+            context = context,
+            title = title,
+            subtitle = subtitle,
+            cancelable = cancelable,
+            positiveLabel = positiveLabel,
+            negativeLabel = "Cancelar",
+            onNegative = onCancel,
+            onPositive = { dlg ->
+                val v = edit.text?.toString() ?: ""
+                dlg.dismiss()
+                onConfirm(v)
+            }
+        ) { body, _ ->
+            edit = EditText(context).apply {
+                this.hint = hint
+                setText(initialText)
+                setSelection(initialText.length)
+                setSingleLine(true)
+                this.inputType = inputType
+                setTextColor(FloatingPalette.TEXT_PRIMARY)
+                setHintTextColor(FloatingPalette.TEXT_SECONDARY)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                background = createCapsuleBackground(
+                    context,
+                    FloatingPalette.CHIP_BG,
+                    FloatingPalette.DOCK_BORDER,
+                    radiusDp = 14f,
+                    strokeDp = 1f
+                )
+            }
+            body.addView(
+                edit,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+    }
+
+    fun showFloatingConfirm(
+        context: Context,
+        title: String,
+        message: String,
+        positiveLabel: String = "Confirmar",
+        danger: Boolean = false,
+        onConfirm: () -> Unit
+    ): android.app.Dialog {
+        return showFloatingCustom(
+            context = context,
+            title = title,
+            positiveLabel = positiveLabel,
+            positiveDanger = danger,
+            negativeLabel = "Cancelar",
+            onPositive = { dlg ->
+                dlg.dismiss()
+                onConfirm()
+            }
+        ) { body, _ ->
+            body.addView(TextView(context).apply {
+                text = message
+                setTextColor(FloatingPalette.TEXT_SECONDARY)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            })
+        }
+    }
+
+    fun showFloatingInfo(
+        context: Context,
+        title: String,
+        message: String,
+        extraActionLabel: String? = null,
+        onExtraAction: (() -> Unit)? = null
+    ): android.app.Dialog {
+        return showFloatingCustom(
+            context = context,
+            title = title,
+            positiveLabel = extraActionLabel,
+            negativeLabel = "Cerrar",
+            onPositive = { dlg ->
+                dlg.dismiss()
+                onExtraAction?.invoke()
+            }
+        ) { body, _ ->
+            body.addView(TextView(context).apply {
+                text = message
+                setTextColor(FloatingPalette.TEXT_PRIMARY)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                setTextIsSelectable(true)
+            })
         }
     }
 }

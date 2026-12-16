@@ -39,6 +39,8 @@ class ContinuousPdfView(context: Context) : View(context) {
         fun renderBasePage(pageIndex: Int, targetWidthPx: Int): Bitmap?
         fun renderBasePage(pageIndex: Int, targetWidthPx: Int, highPriority: Boolean): Bitmap? =
             renderBasePage(pageIndex, targetWidthPx)
+        fun renderBasePage(pageIndex: Int, targetWidthPx: Int, highPriority: Boolean, expectedGen: Long): Bitmap? =
+            renderBasePage(pageIndex, targetWidthPx, highPriority)
         fun renderPageRegion(
             pageIndex: Int,
             scalePxPerPt: Float,
@@ -47,7 +49,17 @@ class ContinuousPdfView(context: Context) : View(context) {
             viewportW: Int,
             viewportH: Int
         ): Bitmap?
+        fun renderPageRegion(
+            pageIndex: Int,
+            scalePxPerPt: Float,
+            viewportX: Float,
+            viewportY: Float,
+            viewportW: Int,
+            viewportH: Int,
+            expectedGen: Long
+        ): Bitmap? = renderPageRegion(pageIndex, scalePxPerPt, viewportX, viewportY, viewportW, viewportH)
         fun getPageHighlights(pageIndex: Int): FloatArray?
+        fun hasActiveSearch(): Boolean = false
         fun bumpRenderGen(): Long = 0L
     }
 
@@ -84,6 +96,7 @@ class ContinuousPdfView(context: Context) : View(context) {
     private var isScrubbingFast: Boolean = false
 
     private var renderer: PageRenderer? = null
+    private var currentRenderGen: Long = 0L
 
     // Multi-page LRU base layer cache (~40 MB max) + fast live-scrub cache (~16 MB max)
     private val baseCache = object : LruCache<Int, Bitmap>(40 * 1024) {
@@ -243,6 +256,7 @@ class ContinuousPdfView(context: Context) : View(context) {
     ) {
         clearAllCaches()
         this.renderer = pageRenderer
+        this.currentRenderGen = pageRenderer.bumpRenderGen()
         this.pageCount = pageCount
         this.pageWidths = FloatArray(pageCount)
         this.pageHeights = FloatArray(pageCount)
@@ -283,9 +297,61 @@ class ContinuousPdfView(context: Context) : View(context) {
 
     fun getCurrentPage(): Int = currentPrimaryPage
 
+    enum class ReadingTheme { LIGHT, SEPIA, DARK_INVERT }
+
+    private var readingTheme: ReadingTheme = ReadingTheme.LIGHT
+
+    private val sepiaFilter = android.graphics.ColorMatrixColorFilter(
+        floatArrayOf(
+            0.96f, 0.04f, 0f, 0f, 0f,
+            0.03f, 0.90f, 0.02f, 0f, 0f,
+            0.01f, 0.04f, 0.78f, 0f, 0f,
+            0f, 0f, 0f, 1f, 0f
+        )
+    )
+    private val darkInvertFilter = android.graphics.ColorMatrixColorFilter(
+        floatArrayOf(
+            -0.88f, 0f, 0f, 0f, 236f,
+            0f, -0.88f, 0f, 0f, 238f,
+            0f, 0f, -0.88f, 0f, 242f,
+            0f, 0f, 0f, 1f, 0f
+        )
+    )
+
+    fun cycleReadingTheme(): ReadingTheme {
+        readingTheme = when (readingTheme) {
+            ReadingTheme.LIGHT -> ReadingTheme.SEPIA
+            ReadingTheme.SEPIA -> ReadingTheme.DARK_INVERT
+            ReadingTheme.DARK_INVERT -> ReadingTheme.LIGHT
+        }
+        applyReadingTheme()
+        return readingTheme
+    }
+
+    fun getReadingTheme(): ReadingTheme = readingTheme
+
+    private fun applyReadingTheme() {
+        when (readingTheme) {
+            ReadingTheme.LIGHT -> {
+                bitmapPaint.colorFilter = null
+                paperPaint.color = 0xFFFFFFFF.toInt()
+            }
+            ReadingTheme.SEPIA -> {
+                bitmapPaint.colorFilter = sepiaFilter
+                paperPaint.color = 0xFFF5ECD7.toInt()
+            }
+            ReadingTheme.DARK_INVERT -> {
+                bitmapPaint.colorFilter = darkInvertFilter
+                paperPaint.color = 0xFF14181F.toInt()
+            }
+        }
+        invalidate()
+    }
+
     fun resetZoom() {
         if (pageCount == 0 || fitScale <= 0f) return
         scroller.forceFinished(true)
+        currentRenderGen = renderer?.bumpRenderGen() ?: 0L
         val anchorCenterY = ((scrollY + height * 0.45f - topMarginPx) / scalePxPerPt).coerceAtLeast(0f)
         scalePxPerPt = fitScale
         scrollX = 0f
@@ -297,6 +363,9 @@ class ContinuousPdfView(context: Context) : View(context) {
     }
 
     fun setFastScrubbing(active: Boolean) {
+        if (isScrubbingFast != active) {
+            currentRenderGen = renderer?.bumpRenderGen() ?: 0L
+        }
         isScrubbingFast = active
         if (!active) {
             invalidate()
@@ -307,12 +376,16 @@ class ContinuousPdfView(context: Context) : View(context) {
     /** Jumps proportionally to `fraction` [0..1] across total document height and returns landing page index. */
     fun scrollToFraction(fraction: Float, deferRender: Boolean): Int {
         scroller.forceFinished(true)
+        if (!isScrubbingFast && deferRender) {
+            currentRenderGen = renderer?.bumpRenderGen() ?: 0L
+        }
         isScrubbingFast = deferRender
         scrollY = fraction.coerceIn(0f, 1f) * maxScrollY()
         clampScroll()
         val page = computePrimaryPage()
         currentPrimaryPage = page
         if (!deferRender) {
+            currentRenderGen = renderer?.bumpRenderGen() ?: 0L
             invalidate()
             scheduleHdRefresh(immediate = true)
         } else {
@@ -324,6 +397,7 @@ class ContinuousPdfView(context: Context) : View(context) {
     fun jumpToPage(pageIndex: Int) {
         if (pageCount == 0) return
         scroller.forceFinished(true)
+        currentRenderGen = renderer?.bumpRenderGen() ?: 0L
         val p = pageIndex.coerceIn(0, pageCount - 1)
         scrollY = (pageYOffsets[p] * scalePxPerPt).coerceIn(0f, maxScrollY())
         clampScroll()
@@ -339,6 +413,7 @@ class ContinuousPdfView(context: Context) : View(context) {
     fun scrollToHighlight(pageIndex: Int, x0: Float, y0: Float, x1: Float, y1: Float) {
         if (pageIndex !in 0 until pageCount || width <= 0 || height <= 0) return
         scroller.forceFinished(true)
+        currentRenderGen = renderer?.bumpRenderGen() ?: 0L
 
         val centerPtX = pageLeftPt(pageIndex) + (x0 + x1) * 0.5f
         val centerPtY = pageYOffsets[pageIndex] + (y0 + y1) * 0.5f
@@ -588,24 +663,26 @@ class ContinuousPdfView(context: Context) : View(context) {
                 canvas.drawBitmap(hd.bitmap, srcRect, dstRectF, bitmapPaint)
             }
 
-            // Draw exact geometric search highlights over the page (never block UI thread on JNI)
-            val hl = highlightCache[p]
-            if (hl == null) {
-                requestPageHighlightsAsync(p)
-            } else if (hl.size >= 5) {
-                var i = 0
-                while (i + 4 < hl.size) {
-                    val hx0 = pxLeft + hl[i] * scalePxPerPt
-                    val hy0 = pxTop + hl[i + 1] * scalePxPerPt
-                    val hx1 = pxLeft + hl[i + 2] * scalePxPerPt
-                    val hy1 = pxTop + hl[i + 3] * scalePxPerPt
-                    val isAct = hl[i + 4] > 0.5f
-                    hlRectF.set(hx0 - 1f * density, hy0 - 1f * density, hx1 + 1f * density, hy1 + 1f * density)
-                    canvas.drawRoundRect(hlRectF, 2f * density, 2f * density, if (isAct) hlActivePaint else hlOtherPaint)
-                    if (isAct) {
-                        canvas.drawRoundRect(hlRectF, 2f * density, 2f * density, hlActiveStroke)
+            // Draw exact geometric search highlights over the page only when a search is active
+            if (renderer?.hasActiveSearch() == true) {
+                val hl = highlightCache[p]
+                if (hl == null) {
+                    requestPageHighlightsAsync(p)
+                } else if (hl.size >= 5) {
+                    var i = 0
+                    while (i + 4 < hl.size) {
+                        val hx0 = pxLeft + hl[i] * scalePxPerPt
+                        val hy0 = pxTop + hl[i + 1] * scalePxPerPt
+                        val hx1 = pxLeft + hl[i + 2] * scalePxPerPt
+                        val hy1 = pxTop + hl[i + 3] * scalePxPerPt
+                        val isAct = hl[i + 4] > 0.5f
+                        hlRectF.set(hx0 - 1f * density, hy0 - 1f * density, hx1 + 1f * density, hy1 + 1f * density)
+                        canvas.drawRoundRect(hlRectF, 2f * density, 2f * density, if (isAct) hlActivePaint else hlOtherPaint)
+                        if (isAct) {
+                            canvas.drawRoundRect(hlRectF, 2f * density, 2f * density, hlActiveStroke)
+                        }
+                        i += 5
                     }
-                    i += 5
                 }
             }
 
@@ -640,10 +717,11 @@ class ContinuousPdfView(context: Context) : View(context) {
         ) return
         val r = renderer ?: return
         val scrubW = ((width - 2f * sideMarginPx) * 0.42f).toInt().coerceIn(280, 480)
+        val genSnap = currentRenderGen
         val future = renderExecutor.submit {
             try {
                 if (Thread.currentThread().isInterrupted) return@submit
-                val bmp = r.renderBasePage(pageIndex, scrubW, highPriority = true)
+                val bmp = r.renderBasePage(pageIndex, scrubW, true, genSnap)
                 if (bmp != null) {
                     scrubCache.put(pageIndex, bmp)
                     mainHandler.post { invalidate() }
@@ -659,10 +737,13 @@ class ContinuousPdfView(context: Context) : View(context) {
         if (baseCache.get(pageIndex) != null || pendingBaseJobs.containsKey(pageIndex)) return
         val r = renderer ?: return
         val targetW = (width - 2f * sideMarginPx).toInt().coerceIn(540, 1440)
+        // Visible high-priority renders use expectedGen = 0L so a global bump never blanks visible pages;
+        // low-priority prefetches carry currentRenderGen so stale prefetches drop cleanly on jumps.
+        val genSnap = if (highPriority) 0L else currentRenderGen
         val future = renderExecutor.submit {
             try {
                 if (Thread.currentThread().isInterrupted) return@submit
-                val bmp = r.renderBasePage(pageIndex, targetW, highPriority)
+                val bmp = r.renderBasePage(pageIndex, targetW, highPriority, genSnap)
                 if (bmp != null) {
                     baseCache.put(pageIndex, bmp)
                     mainHandler.post { invalidate() }
@@ -776,6 +857,7 @@ class ContinuousPdfView(context: Context) : View(context) {
         }
         if (specs.isEmpty()) return
 
+        val genSnap = currentRenderGen
         hdFuture?.cancel(true)
         hdFuture = renderExecutor.submit {
             // Remove HD overlays for pages no longer visible
@@ -796,7 +878,8 @@ class ContinuousPdfView(context: Context) : View(context) {
                     spec.vx,
                     spec.vy,
                     spec.vw,
-                    spec.vh
+                    spec.vh,
+                    genSnap
                 ) ?: continue
                 if (hdGen.get() != myGen) {
                     return@submit

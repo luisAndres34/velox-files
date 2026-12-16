@@ -24,15 +24,10 @@ pub struct DecodedImage {
     pub from_cache: bool,
 }
 
-/// Decodes a thumbnail (checking `redb` + `lz4_flex` cache first) or full image bounded by `max_dim`.
-pub fn decode_image_or_thumb(
-    path: &str,
-    max_dim: u32,
-    use_cache: bool,
-    cache: Option<&ThumbnailCache>,
-) -> io::Result<DecodedImage> {
-    let t0 = Instant::now();
-    let meta = std::fs::metadata(path)?;
+/// Computes the `(inode, mtime_secs, size_bytes)` cache key tuple for `ThumbnailCache`.
+#[allow(unused_variables)]
+#[inline]
+pub fn cache_key_from_metadata(path: &str, meta: &std::fs::Metadata) -> (u64, i64, u64) {
     let size = meta.len();
     let mtime = meta
         .modified()
@@ -56,6 +51,26 @@ pub fn decode_image_or_thumb(
         }
         h
     };
+    (inode, mtime, size)
+}
+
+/// Returns `(inode, mtime_secs, size_bytes)` for `path` for persistent `redb` thumbnail lookups.
+#[inline]
+pub fn file_cache_key_meta(path: &str) -> io::Result<(u64, i64, u64)> {
+    let meta = std::fs::metadata(path)?;
+    Ok(cache_key_from_metadata(path, &meta))
+}
+
+/// Decodes a thumbnail (checking `redb` + `lz4_flex` cache first) or full image bounded by `max_dim`.
+pub fn decode_image_or_thumb(
+    path: &str,
+    max_dim: u32,
+    use_cache: bool,
+    cache: Option<&ThumbnailCache>,
+) -> io::Result<DecodedImage> {
+    let t0 = Instant::now();
+    let meta = std::fs::metadata(path)?;
+    let (inode, mtime, size) = cache_key_from_metadata(path, &meta);
 
     if use_cache {
         if let Some(c) = cache {
@@ -90,8 +105,20 @@ pub fn decode_image_or_thumb(
         let mut head = [0u8; 64 * 1024];
         if let Ok(n) = crate::pool::pread_exact_or_eof(&file, 0, &mut head) {
             if n >= 12 && head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF {
+                let main_orient = extract_exif_orientation(&head[..n]);
                 if let Some(exif_jpeg) = extract_exif_jpeg_thumb(&head[..n]) {
                     if let Ok(mut decoded) = decode_jpeg_zune(exif_jpeg, max_dim) {
+                        if main_orient > 1 {
+                            let (ow, oh, orgba) = apply_exif_orientation(
+                                decoded.rgba,
+                                decoded.width,
+                                decoded.height,
+                                main_orient,
+                            );
+                            decoded.width = ow;
+                            decoded.height = oh;
+                            decoded.rgba = orgba;
+                        }
                         decoded.decoder_name = "exif-thumb+zune";
                         decoded.decode_micros = t0.elapsed().as_micros() as u64;
                         if use_cache {
@@ -339,12 +366,113 @@ pub fn extract_exif_jpeg_thumb(data: &[u8]) -> Option<&[u8]> {
     None
 }
 
+/// Parses EXIF IFD0 Orientation tag (`0x0112`, values 1..=8) from the first ~64 KB of a JPEG.
+pub fn extract_exif_orientation(data: &[u8]) -> u16 {
+    if data.len() < 16 || data[0] != 0xFF || data[1] != 0xD8 {
+        return 1;
+    }
+    let mut pos = 2usize;
+    while pos + 4 <= data.len() {
+        if data[pos] != 0xFF {
+            return 1;
+        }
+        let marker = data[pos + 1];
+        if marker == 0xDA || marker == 0xD9 {
+            return 1;
+        }
+        if marker == 0xFF {
+            pos += 1;
+            continue;
+        }
+        let seg_len = u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as usize;
+        if seg_len < 2 || pos + 2 + seg_len > data.len() {
+            return 1;
+        }
+        let seg = &data[pos + 4..pos + 2 + seg_len];
+        if marker == 0xE1 && seg.len() >= 14 && &seg[0..6] == b"Exif\0\0" {
+            let tiff = &seg[6..];
+            let le = match &tiff[0..2] {
+                b"II" => true,
+                b"MM" => false,
+                _ => return 1,
+            };
+            let rd_u16 = |off: usize| -> Option<u16> {
+                let b: [u8; 2] = tiff.get(off..off + 2)?.try_into().ok()?;
+                Some(if le { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) })
+            };
+            let rd_u32 = |off: usize| -> Option<u32> {
+                let b: [u8; 4] = tiff.get(off..off + 4)?.try_into().ok()?;
+                Some(if le { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) })
+            };
+            if rd_u16(2) != Some(42) {
+                return 1;
+            }
+            let Some(ifd0) = rd_u32(4).map(|v| v as usize) else {
+                return 1;
+            };
+            let Some(n0) = rd_u16(ifd0).map(|v| v as usize) else {
+                return 1;
+            };
+            for i in 0..n0.min(128) {
+                let Some(e) = ifd0.checked_add(2).and_then(|v| v.checked_add(i * 12)) else {
+                    break;
+                };
+                if rd_u16(e) == Some(0x0112) {
+                    if let Some(orient) = rd_u16(e + 8) {
+                        if (1..=8).contains(&orient) {
+                            return orient;
+                        }
+                    }
+                    return 1;
+                }
+            }
+            return 1;
+        }
+        pos += 2 + seg_len;
+    }
+    1
+}
+
+/// Applies EXIF orientation (1..=8) to an RGBA8888 pixel buffer.
+pub fn apply_exif_orientation(rgba: Vec<u8>, w: u32, h: u32, orientation: u16) -> (u32, u32, Vec<u8>) {
+    if orientation <= 1 || orientation > 8 || w == 0 || h == 0 {
+        return (w, h, rgba);
+    }
+    let uw = w as usize;
+    let uh = h as usize;
+    if rgba.len() < uw * uh * 4 {
+        return (w, h, rgba);
+    }
+    let swap_dims = matches!(orientation, 5 | 6 | 7 | 8);
+    let (dw, dh) = if swap_dims { (uh, uw) } else { (uw, uh) };
+    let mut out = vec![0u8; dw * dh * 4];
+    for y in 0..uh {
+        for x in 0..uw {
+            let (dx, dy) = match orientation {
+                2 => (uw - 1 - x, y),
+                3 => (uw - 1 - x, uh - 1 - y),
+                4 => (x, uh - 1 - y),
+                5 => (y, x),
+                6 => (uh - 1 - y, x),
+                7 => (uh - 1 - y, uw - 1 - x),
+                8 => (y, uw - 1 - x),
+                _ => (x, y),
+            };
+            let sp = (y * uw + x) * 4;
+            let dp = (dy * dw + dx) * 4;
+            out[dp..dp + 4].copy_from_slice(&rgba[sp..sp + 4]);
+        }
+    }
+    (dw as u32, dh as u32, out)
+}
+
 fn decode_jpeg_zune(raw: &[u8], max_dim: u32) -> io::Result<DecodedImage> {
     use std::io::Cursor;
     use zune_jpeg::zune_core::colorspace::ColorSpace;
     use zune_jpeg::zune_core::options::DecoderOptions;
     use zune_jpeg::JpegDecoder;
 
+    let orientation = extract_exif_orientation(&raw[..raw.len().min(65536)]);
     let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
     let mut decoder = JpegDecoder::new_with_options(Cursor::new(raw), options);
     let pixels = decoder
@@ -354,10 +482,15 @@ fn decode_jpeg_zune(raw: &[u8], max_dim: u32) -> io::Result<DecodedImage> {
         .info()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Missing JPEG header"))?;
 
-    let orig_w = info.width as u32;
-    let orig_h = info.height as u32;
-
-    let (w, h, rgba) = maybe_downscale_rgba(pixels, orig_w, orig_h, max_dim);
+    let raw_w = info.width as u32;
+    let raw_h = info.height as u32;
+    let (w0, h0, scaled) = maybe_downscale_rgba(pixels, raw_w, raw_h, max_dim);
+    let (w, h, rgba) = apply_exif_orientation(scaled, w0, h0, orientation);
+    let (orig_w, orig_h) = if matches!(orientation, 5 | 6 | 7 | 8) {
+        (raw_h, raw_w)
+    } else {
+        (raw_w, raw_h)
+    };
     Ok(DecodedImage {
         width: w,
         height: h,
@@ -804,6 +937,57 @@ pub mod android_ndk_decode {
             }
             let _ = unlock(env_raw, bitmap);
             true
+        }
+    }
+
+    /// Extracts RGBA8888 pixel bytes from an Android `Bitmap` via `AndroidBitmap_lockPixels`.
+    pub unsafe fn read_rgba_from_android_bitmap(
+        env_raw: *mut RawJNIEnv,
+        bitmap: jobject,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        if bitmap.is_null() {
+            return None;
+        }
+        let api = ndk_api();
+        let (Some(get_info), Some(lock), Some(unlock)) =
+            (api.bmp_get_info, api.bmp_lock, api.bmp_unlock)
+        else {
+            return None;
+        };
+        unsafe {
+            let mut info: AndroidBitmapInfo = std::mem::zeroed();
+            if get_info(env_raw, bitmap, &mut info) != 0
+                || info.format != ANDROID_BITMAP_FORMAT_RGBA_8888
+                || info.width == 0
+                || info.height == 0
+                || info.width > 2048
+                || info.height > 2048
+            {
+                return None;
+            }
+            let mut src_ptr: *mut c_void = ptr::null_mut();
+            if lock(env_raw, bitmap, &mut src_ptr) != 0 || src_ptr.is_null() {
+                return None;
+            }
+            let w = info.width as usize;
+            let h = info.height as usize;
+            let src_stride = info.stride as usize;
+            let row_bytes = w * 4;
+            let mut out = vec![0u8; row_bytes * h];
+            let src_base = src_ptr as *const u8;
+            if src_stride == row_bytes {
+                ptr::copy_nonoverlapping(src_base, out.as_mut_ptr(), row_bytes * h);
+            } else {
+                for y in 0..h {
+                    ptr::copy_nonoverlapping(
+                        src_base.add(y * src_stride),
+                        out.as_mut_ptr().add(y * row_bytes),
+                        row_bytes,
+                    );
+                }
+            }
+            let _ = unlock(env_raw, bitmap);
+            Some((info.width, info.height, out))
         }
     }
 

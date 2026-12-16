@@ -41,6 +41,15 @@ lz4_flex = "0.14"
 # Pure-Rust full-text global search index (LZ4 + mmap)
 tantivy = { version = "0.27", default-features = false, features = ["mmap", "lz4-compression"] }
 
+# Archive browsing/extraction/compression (ZIP, TAR.GZ, 7z), file hashing & text encoding
+zip = { version = "9", default-features = false, features = ["deflate"] }
+flate2 = "1.1"
+tar = "0.4"
+sevenz-rust2 = { version = "0.28", default-features = false, features = ["compress", "util", "aes256", "deflate", "lz4"] }
+sha1 = "0.11"
+sha2 = "0.11"
+encoding_rs = "0.8"
+
 # Logging & FFI
 log = "0.4.35"
 libc = "0.2.191"

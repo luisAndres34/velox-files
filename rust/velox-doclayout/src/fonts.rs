@@ -29,6 +29,7 @@ pub struct FontStyleKey {
 }
 
 /// Zero-copy font backing: static bundled bytes OR read-only `mmap` of `/system/fonts`.
+#[derive(Debug)]
 pub enum FontBytes {
     Static(&'static [u8]),
     Mmap(memmap2::Mmap),

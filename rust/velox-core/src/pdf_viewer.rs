@@ -65,11 +65,10 @@ impl Drop for MmapPdfBytes {
     }
 }
 
-#[derive(Debug, Clone)]
 pub struct RenderedPdfBitmap {
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    pub pixmap: Pixmap,
     pub render_micros: u64,
 }
 
@@ -807,12 +806,70 @@ fn render_region_with_cache<'a>(
     let rh = pixmap.height() as u32;
     // TargetInit::Clear(WHITE) produces opaque premultiplied RGBA8888, which matches Android
     // Bitmap.Config.ARGB_8888 natively — no pixel-by-pixel un-premultiplication loop needed!
-    let rgba = pixmap.data_as_u8_slice().to_vec();
-
     Ok(RenderedPdfBitmap {
         width: rw,
         height: rh,
-        rgba,
+        pixmap,
         render_micros: t0.elapsed().as_micros() as u64,
+    })
+}
+
+/// Renders only page 0 of `path` synchronously on the caller's thread via zero-copy mmap:
+/// - 0 render/worker threads spawned
+/// - 0 iteration over remaining pages' geometry
+/// Intended strictly for instant thumbnail generation (backed by persistent `redb` cache in JNI).
+pub fn render_first_page_thumbnail_mmap(path: &str, max_dim: u32) -> io::Result<RenderedPdfBitmap> {
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Empty or non-file PDF"));
+    }
+    let file = File::open(path)?;
+    let mmap = unsafe { MmapOptions::new().map(&file) }?;
+    let backing: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(MmapPdfBytes {
+        mmap: Some(mmap),
+        temp_cleanup: None,
+    });
+    let sized_backing = Arc::new(SharedPdfBytes(backing));
+    let pdf = Pdf::new_with_password(sized_backing, "")
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
+
+    let page = pdf
+        .pages()
+        .get(0)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "PDF has no pages"))?;
+    let (pw, ph) = page.render_dimensions();
+    let pw = pw.max(1.0);
+    let ph = ph.max(1.0);
+    let target = max_dim.clamp(64, 512);
+    let (out_w, out_h, scale) = if pw <= ph {
+        let h = ((target as f32) * (ph / pw)).round().clamp(64.0, (target * 2) as f32) as u32;
+        (target, h, (target as f32) / pw)
+    } else {
+        let w = ((target as f32) * (pw / ph)).round().clamp(64.0, (target * 2) as f32) as u32;
+        (w, target, (target as f32) / ph)
+    };
+
+    thread_local! {
+        static THUMB_VELLO_RESOURCES: std::cell::RefCell<vello_cpu::Resources> =
+            std::cell::RefCell::new(vello_cpu::Resources::default());
+    }
+    let render_cache = RenderCache::new();
+    let interpreter_settings = InterpreterSettings::default();
+    let render_settings = RenderSettings::default();
+    THUMB_VELLO_RESOURCES.with(|res_cell| {
+        let mut vello_resources = res_cell.borrow_mut();
+        render_region_with_cache(
+            &pdf,
+            &render_cache,
+            &interpreter_settings,
+            &render_settings,
+            &mut vello_resources,
+            0,
+            scale,
+            0.0,
+            0.0,
+            out_w,
+            out_h,
+        )
     })
 }

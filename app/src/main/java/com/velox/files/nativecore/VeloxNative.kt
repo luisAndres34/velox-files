@@ -146,7 +146,28 @@ object VeloxNative {
         useCache: Boolean,
         expectedScrollGen: Long,
         outBitmap: android.graphics.Bitmap
+    ): Int
+
+    external fun decodePdfThumbIntoBitmap(
+        path: String,
+        maxDim: Int,
+        useCache: Boolean,
+        expectedScrollGen: Long,
+        outBitmap: android.graphics.Bitmap
     ): Boolean
+
+    external fun getCachedThumbIntoBitmap(
+        path: String,
+        maxDim: Int,
+        expectedScrollGen: Long,
+        outBitmap: android.graphics.Bitmap
+    ): Boolean
+
+    external fun putCachedThumbFromBitmap(
+        path: String,
+        maxDim: Int,
+        bitmap: android.graphics.Bitmap
+    )
 
     external fun decodeImageRgba(
         path: String,
@@ -334,6 +355,64 @@ object VeloxNative {
     external fun getOfficePageHighlights(docId: Long, searchGen: Long, pageIndex: Int, activeHitIndex: Int): FloatArray?
     external fun getOfficeSearchHitFocus(docId: Long, searchGen: Long, hitIndex: Int): FloatArray?
     external fun getOfficeSearchHitSnippets(docId: Long, searchGen: Long, startIndex: Int, count: Int): Array<String>?
+
+    // Archive Explorer/Extractor/Compressor, Hasher, Safe Copy, Storage Analyzer & Incremental Search
+    external fun listZipEntries(zipPath: String): Array<String>?
+    external fun extractZipToDir(zipPath: String, destDir: String): LongArray?
+    external fun extractArchiveEntries(
+        archivePath: String,
+        innerPrefixes: Array<String>,
+        stripPrefix: String,
+        destDir: String
+    ): LongArray?
+    external fun deleteZipEntries(zipPath: String, innerPrefixes: Array<String>): Long
+    external fun compressPathsToZip(srcPaths: Array<String>, destZip: String): LongArray?
+    external fun compressPathsAdvanced(
+        srcPaths: Array<String>,
+        destPath: String,
+        format: Int,
+        level: Int
+    ): LongArray?
+    external fun computeFileHashes(path: String): Array<String>?
+    external fun copyEntrySafe(src: String, dst: String, conflictMode: Int): Long
+    external fun analyzeStorage(rootPath: String, topLimit: Int): Array<String>?
+    external fun listSiblingImages(path: String): Array<String>?
+    external fun indexUpsertPath(path: String)
+    external fun indexRemovePath(path: String)
+    external fun indexBatchUpdate(removePaths: Array<String>, upsertPaths: Array<String>)
+
+    // Fase A: Cancelable Transfer Task Handles & Storage Category/Recent Scanner
+    const val BUCKET_RECENTS = -1
+    const val BUCKET_IMAGES = 0
+    const val BUCKET_VIDEOS = 1
+    const val BUCKET_AUDIO = 2
+    const val BUCKET_DOCS = 3
+    const val BUCKET_ARCHIVES = 4
+    const val BUCKET_APKS = 5
+    const val BUCKET_OTHER = 6
+
+    external fun createTaskHandle(): Long
+    external fun cancelTask(taskId: Long)
+    external fun getTaskProgress(taskId: Long): LongArray?
+    external fun releaseTaskHandle(taskId: Long)
+    external fun measurePathsBytes(paths: Array<String>, taskId: Long): LongArray?
+    external fun copyEntryWithTask(taskId: Long, src: String, dst: String, conflictMode: Int): Long
+    external fun extractArchiveWithTask(
+        taskId: Long,
+        archivePath: String,
+        innerPrefixes: Array<String>,
+        stripPrefix: String,
+        destDir: String
+    ): LongArray?
+    external fun compressPathsWithTask(
+        taskId: Long,
+        srcPaths: Array<String>,
+        destPath: String,
+        format: Int,
+        level: Int
+    ): LongArray?
+    external fun scanStorageCategories(rootPath: String): LongArray?
+    external fun listCategoryFiles(rootPath: String, bucket: Int, recentDays: Int, limit: Int): Array<String>?
 }
 
 data class EngineStats(

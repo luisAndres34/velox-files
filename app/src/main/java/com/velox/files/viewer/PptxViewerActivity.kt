@@ -350,6 +350,15 @@ class PptxViewerActivity : AppCompatActivity() {
         floatingDock = FloatingDock(this).apply {
             modeDockBtn = addAction(FloatingIcon.VIEW_MODE, "Páginas") { toggleViewMode() }
             notesDockBtn = addAction(FloatingIcon.NOTES, "Notas") { toggleNotesPanel() }
+            addAction(FloatingIcon.THEME, "Tema") {
+                val t = slideView.cycleReadingTheme()
+                val label = when (t) {
+                    ContinuousPdfView.ReadingTheme.LIGHT -> "Tema: Claro"
+                    ContinuousPdfView.ReadingTheme.SEPIA -> "Tema: Sepia"
+                    ContinuousPdfView.ReadingTheme.DARK_INVERT -> "Tema: Nocturno"
+                }
+                Toast.makeText(this@PptxViewerActivity, label, Toast.LENGTH_SHORT).show()
+            }
             searchDockBtn = addAction(FloatingIcon.SEARCH, "Buscar") { toggleSearchBar() }
             addAction(FloatingIcon.JUMP, "Ir a diap.") { if (slideCount > 1) showJumpSlideDialog() }
         }
@@ -454,6 +463,9 @@ class PptxViewerActivity : AppCompatActivity() {
                 finish()
                 return@launch
             }
+            if (password.isNotEmpty()) {
+                window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+            }
             docId = id
             val geom = withContext(Dispatchers.IO) {
                 VeloxNative.getOfficeGeometry(id) ?: FloatArray(0)
@@ -497,36 +509,37 @@ class PptxViewerActivity : AppCompatActivity() {
                     if (totalSearchHits <= 0 || activeSearchGen <= 0L) return null
                     return VeloxNative.getOfficePageHighlights(id, activeSearchGen, pageIndex, currentHitIdx)
                 }
+
+                override fun hasActiveSearch(): Boolean = totalSearchHits > 0 && activeSearchGen > 0L
             }
             slideView.bindDocument(slideCount, geom, renderer)
             scrubberView.setScrubEnabled(slideCount > 1)
             floatingTopBar.setSubtitle("Diapositiva 1 / $slideCount")
             pagedCounterText.text = "Diapositiva 1 de $slideCount"
+            val docKey = source?.path ?: source?.displayName ?: ""
+            if (docKey.isNotEmpty() && slideCount > 1) {
+                val saved = com.velox.files.util.VeloxPrefs.loadReadingFraction(this@PptxViewerActivity, docKey)
+                if (saved > 0.01f) {
+                    slideView.post { slideView.scrollToFraction(saved, deferRender = false) }
+                }
+            }
             refreshCurrentSlideNotes()
         }
     }
 
     private fun promptPasswordDialog(isRetry: Boolean) {
-        val input = EditText(this).apply {
-            hint = "Contraseña de la presentación"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            setSingleLine(true)
+        FloatingMenuKit.showFloatingInput(
+            context = this,
+            title = if (isRetry) "Contraseña incorrecta" else "Presentación protegida",
+            subtitle = "Ingresa la contraseña para abrir ${source?.displayName ?: "el archivo"}",
+            hint = "Contraseña de la presentación",
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+            positiveLabel = "Abrir",
+            cancelable = false,
+            onCancel = { finish() }
+        ) { pw ->
+            openPptxAsync(pw)
         }
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(18.dpPx(), 8.dpPx(), 18.dpPx(), 0)
-            addView(input)
-        }
-        AlertDialog.Builder(this)
-            .setTitle(if (isRetry) "Contraseña incorrecta" else "Presentación protegida")
-            .setMessage("Ingresa la contraseña para abrir ${source?.displayName ?: "el archivo"}")
-            .setView(box)
-            .setCancelable(false)
-            .setNegativeButton("Cancelar") { _, _ -> finish() }
-            .setPositiveButton("Abrir") { _, _ ->
-                openPptxAsync(input.text?.toString() ?: "")
-            }
-            .show()
     }
 
     private fun toggleViewMode() {

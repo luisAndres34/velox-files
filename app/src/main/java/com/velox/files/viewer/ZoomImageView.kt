@@ -138,23 +138,17 @@ class ZoomImageView(context: Context) : View(context) {
     fun getRotationDegrees(): Int = rotationDegrees
 
     fun setDetailOverlay(bmp: Bitmap?, baseRegion: RectF) {
-        val old = detailBitmap
+        // Never call Bitmap.recycle() manually on Android 8+ (minSdk 26): ART NativeAllocationRegistry
+        // frees Bitmaps safely once HWUI RenderThread finishes drawing them.
         detailBitmap = bmp
         detailBaseRect.set(baseRegion)
-        if (old != null && old !== bmp && !old.isRecycled) {
-            old.recycle()
-        }
         invalidate()
     }
 
     fun clearDetailOverlay() {
         pendingViewportRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingViewportRunnable = null
-        val old = detailBitmap
         detailBitmap = null
-        if (old != null && !old.isRecycled) {
-            old.recycle()
-        }
         invalidate()
     }
 

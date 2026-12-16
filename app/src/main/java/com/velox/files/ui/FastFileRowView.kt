@@ -183,9 +183,39 @@ class FastFileRowView(context: Context) : View(context) {
         invalidate()
     }
 
+    fun setSelectionState(selected: Boolean, inSelectionMode: Boolean) {
+        if (this.isSelected == selected && this.selectionMode == inSelectionMode) return
+        this.isSelected = selected
+        this.selectionMode = inSelectionMode
+        invalidate()
+    }
+
     private val thumbShaderPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val thumbMatrix = Matrix()
     private var shaderBitmap: Bitmap? = null
+    private val vectorIconDrawer = FileVectorIconDrawer(density)
+    private var lastTouchX: Float = -1f
+    private var lastTouchY: Float = -1f
+
+    override fun onTouchEvent(event: android.view.MotionEvent): Boolean {
+        if (event.actionMasked == android.view.MotionEvent.ACTION_DOWN ||
+            event.actionMasked == android.view.MotionEvent.ACTION_UP
+        ) {
+            lastTouchX = event.x
+            lastTouchY = event.y
+        }
+        return super.onTouchEvent(event)
+    }
+
+    /** Returns true ONLY if the user tapped directly on the left file/folder icon. */
+    fun wasLastTouchOnIcon(): Boolean {
+        if (lastTouchX < 0f || iconRect.width() <= 0f) return false
+        val slop = 6f * density
+        return lastTouchX >= iconRect.left - slop &&
+            lastTouchX <= iconRect.right + slop &&
+            lastTouchY >= iconRect.top - slop &&
+            lastTouchY <= iconRect.bottom + slop
+    }
 
     private fun updateThumbShader() {
         val bmp = thumbnail
@@ -277,9 +307,7 @@ class FastFileRowView(context: Context) : View(context) {
         } else {
             iconBgPaint.color = categoryColor(category, isDir)
             canvas.drawRoundRect(iconRect, iconRadius, iconRadius, iconBgPaint)
-            val label = if (isDir) "DIR" else Formatters.categoryLabel(category)
-            val textY = iconRect.centerY() - (iconTextPaint.descent() + iconTextPaint.ascent()) * 0.5f
-            canvas.drawText(label, iconRect.centerX(), textY, iconTextPaint)
+            vectorIconDrawer.draw(canvas, iconRect, category, isDir)
         }
 
         // Vertically centered Title & Subtitle derived from exact sp FontMetrics (never overlaps!)

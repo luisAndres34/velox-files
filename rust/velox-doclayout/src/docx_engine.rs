@@ -3,10 +3,11 @@
 
 use crate::container::{decrypt_ooxml_to_mapped, is_encrypted_ooxml, DecryptError, SafeMappedFile};
 use crate::display::{
-    decode_raster_to_pixmap, parse_css_hex_argb, DisplayDocument, DisplayPage, DrawOp,
-    PageTextMap, RunFontMeasurer, DEFAULT_PAGE_GAP_PT,
+    build_text_run_op, parse_css_hex_argb, parse_svg_once, shape_text_run, DecodedImageCache,
+    DisplayDocument, DisplayPage, DrawOp, LazyImage, PageTextMap, ParsedSvg, RunFontMeasurer,
+    DEFAULT_IMAGE_CACHE_BUDGET_BYTES, DEFAULT_PAGE_GAP_PT,
 };
-use crate::fonts::FontStore;
+use crate::fonts::{FontBytes, FontStore};
 use docx_parse::block::BlockContent;
 use docx_parse::formatting::{ParagraphFormatting, TextFormatting};
 use docx_parse::inline::{InlineNode, Run, RunContent};
@@ -19,10 +20,10 @@ use docx_parse::section::SectionProperties;
 use docx_parse::styles::Style;
 use docx_parse::table::Table;
 use docx_parse::xml::ParseLimits;
+use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
-use vello_cpu::Pixmap;
 
 #[derive(Debug)]
 pub enum DocOpenError {
@@ -94,13 +95,26 @@ pub fn open_docx_bytes(
     .map_err(|e| DocOpenError::InvalidFormat(format!("DOCX parse error: {e}")))?;
 
     let parsed = Arc::new((envelope, parts));
-    let doc = layout_docx_package(&parsed.0.document.package, &parsed.1, mobile_width_pt);
+    let shared_images: Arc<RwLock<HashMap<String, LazyImage>>> =
+        Arc::new(RwLock::new(HashMap::new()));
+    let image_lru = Arc::new(DecodedImageCache::new(DEFAULT_IMAGE_CACHE_BUDGET_BYTES));
+    let doc = layout_docx_package(
+        &parsed.0.document.package,
+        &parsed.1,
+        mobile_width_pt,
+        Arc::clone(&shared_images),
+        Arc::clone(&image_lru),
+    );
     let parsed_for_relayout = Arc::clone(&parsed);
+    let images_for_relayout = Arc::clone(&shared_images);
+    let lru_for_relayout = Arc::clone(&image_lru);
     let doc = doc.with_relayout_fn(move |new_mobile_width_pt| {
         layout_docx_package(
             &parsed_for_relayout.0.document.package,
             &parsed_for_relayout.1,
             new_mobile_width_pt,
+            Arc::clone(&images_for_relayout),
+            Arc::clone(&lru_for_relayout),
         )
     });
     Ok(Arc::new(doc))
@@ -115,7 +129,8 @@ struct DocxCtx<'a> {
     styles_by_id: HashMap<String, &'a Style>,
     part_map: HashMap<String, &'a [u8]>,
     rel_map: HashMap<String, String>,
-    decoded_images: HashMap<String, Arc<Pixmap>>,
+    shared_images: Arc<RwLock<HashMap<String, LazyImage>>>,
+    image_lru: Arc<DecodedImageCache>,
     default_font_family: String,
     default_font_size_pt: f32,
     default_para_style: ResolvedParaStyle,
@@ -123,7 +138,12 @@ struct DocxCtx<'a> {
 }
 
 impl<'a> DocxCtx<'a> {
-    fn new(pkg: &'a S9PackageWire, parts: &'a [(String, Vec<u8>)]) -> Self {
+    fn new(
+        pkg: &'a S9PackageWire,
+        parts: &'a [(String, Vec<u8>)],
+        shared_images: Arc<RwLock<HashMap<String, LazyImage>>>,
+        image_lru: Arc<DecodedImageCache>,
+    ) -> Self {
         let mut styles_by_id = HashMap::new();
         let mut default_font_family = "Calibri".to_string();
         let mut default_font_size_pt = 11.0f32;
@@ -175,7 +195,8 @@ impl<'a> DocxCtx<'a> {
             styles_by_id,
             part_map,
             rel_map,
-            decoded_images: HashMap::new(),
+            shared_images,
+            image_lru,
             default_font_family,
             default_font_size_pt,
             default_para_style,
@@ -297,23 +318,28 @@ impl<'a> DocxCtx<'a> {
 
     fn load_image_by_rid(&mut self, rid: &str) -> Option<ImageAsset> {
         let part_path = self.rel_map.get(rid)?.clone();
-        if let Some(pm) = self.decoded_images.get(&part_path) {
-            return Some(ImageAsset::Raster(pm.clone()));
+        if let Some(lazy) = self.shared_images.read().get(&part_path) {
+            return Some(ImageAsset::Raster(lazy.clone()));
         }
         let bytes = *self.part_map.get(&part_path)?;
         if part_path.ends_with(".svg") {
-            let xml = String::from_utf8_lossy(bytes).into_owned();
-            return Some(ImageAsset::Svg(xml));
+            let xml = String::from_utf8_lossy(bytes);
+            return Some(ImageAsset::Svg(parse_svg_once(&xml).map(Arc::new)));
         }
-        let pm = decode_raster_to_pixmap(bytes)?;
-        self.decoded_images.insert(part_path, pm.clone());
-        Some(ImageAsset::Raster(pm))
+        let lazy = LazyImage::from_bytes_with_cache(bytes, Arc::clone(&self.image_lru));
+        let stored = self
+            .shared_images
+            .write()
+            .entry(part_path)
+            .or_insert_with(|| lazy)
+            .clone();
+        Some(ImageAsset::Raster(stored))
     }
 }
 
 enum ImageAsset {
-    Raster(Arc<Pixmap>),
-    Svg(String),
+    Raster(LazyImage),
+    Svg(Option<Arc<ParsedSvg>>),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -681,6 +707,47 @@ impl<'a> LayoutBuilder<'a> {
         let content_w = self.geom.content_width();
         let header_y = (self.geom.margin_top * 0.55).max(16.0);
         let footer_y = self.geom.height_pt - (self.geom.margin_bottom * 0.42).max(12.0);
+        let hf_font = FontStore::global().resolve_face(&self.ctx.default_font_family, false, false);
+        let sans_font = FontStore::global().resolve_face("sans-serif", false, false);
+
+        let build_aligned = |text: String,
+                             font_bytes: &Arc<FontBytes>,
+                             font_size_pt: f32,
+                             argb: u32,
+                             align: Align,
+                             margin_left: f32,
+                             page_w: f32,
+                             baseline_y: f32| -> DrawOp {
+            let (mut shaped, tw) = shape_text_run(0.0, baseline_y, &text, font_bytes, font_size_pt, None);
+            let x = match align {
+                Align::Center => margin_left + ((content_w - tw).max(0.0) * 0.5),
+                Align::Right => margin_left + (content_w - tw).max(0.0),
+                _ => {
+                    if margin_left == 0.0 {
+                        (page_w - tw) * 0.5
+                    } else {
+                        margin_left
+                    }
+                }
+            };
+            for run in &mut shaped {
+                for g in &mut run.glyphs {
+                    g.x += x;
+                }
+            }
+            DrawOp::TextRun {
+                x,
+                baseline_y,
+                text,
+                font_size_pt,
+                underline: false,
+                strike: false,
+                argb,
+                transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                width_pt: tw,
+                shaped,
+            }
+        };
 
         for (idx, page) in self.pages.iter_mut().enumerate() {
             let page_num = idx + 1;
@@ -689,31 +756,16 @@ impl<'a> LayoutBuilder<'a> {
                     .template
                     .replace("{PAGE}", &page_num.to_string())
                     .replace("{NUMPAGES}", &total_pages.to_string());
-                let tw = crate::display::measure_text_width(
-                    &self.ctx.default_font_family,
-                    false,
-                    false,
-                    hdr.font_size_pt,
-                    &text,
-                );
-                let x = match hdr.align {
-                    Align::Center => self.geom.margin_left + ((content_w - tw).max(0.0) * 0.5),
-                    Align::Right => self.geom.margin_left + (content_w - tw).max(0.0),
-                    _ => self.geom.margin_left,
-                };
-                page.ops.push(DrawOp::TextRun {
-                    x,
-                    baseline_y: header_y,
+                page.ops.push(build_aligned(
                     text,
-                    font_family: self.ctx.default_font_family.clone(),
-                    font_size_pt: hdr.font_size_pt,
-                    bold: false,
-                    italic: false,
-                    underline: false,
-                    strike: false,
-                    argb: hdr.argb,
-                    transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-                });
+                    &hf_font,
+                    hdr.font_size_pt,
+                    hdr.argb,
+                    hdr.align,
+                    self.geom.margin_left,
+                    self.geom.width_pt,
+                    header_y,
+                ));
             }
 
             if let Some(ref ftr) = self.footer_tpl {
@@ -721,47 +773,28 @@ impl<'a> LayoutBuilder<'a> {
                     .template
                     .replace("{PAGE}", &page_num.to_string())
                     .replace("{NUMPAGES}", &total_pages.to_string());
-                let tw = crate::display::measure_text_width(
-                    &self.ctx.default_font_family,
-                    false,
-                    false,
-                    ftr.font_size_pt,
-                    &text,
-                );
-                let x = match ftr.align {
-                    Align::Center => self.geom.margin_left + ((content_w - tw).max(0.0) * 0.5),
-                    Align::Right => self.geom.margin_left + (content_w - tw).max(0.0),
-                    _ => self.geom.margin_left,
-                };
-                page.ops.push(DrawOp::TextRun {
-                    x,
-                    baseline_y: footer_y,
+                page.ops.push(build_aligned(
                     text,
-                    font_family: self.ctx.default_font_family.clone(),
-                    font_size_pt: ftr.font_size_pt,
-                    bold: false,
-                    italic: false,
-                    underline: false,
-                    strike: false,
-                    argb: ftr.argb,
-                    transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-                });
+                    &hf_font,
+                    ftr.font_size_pt,
+                    ftr.argb,
+                    ftr.align,
+                    self.geom.margin_left,
+                    self.geom.width_pt,
+                    footer_y,
+                ));
             } else {
                 let label = format!("{page_num}");
-                let lw = crate::display::measure_text_width("sans-serif", false, false, 8.5, &label);
-                page.ops.push(DrawOp::TextRun {
-                    x: (self.geom.width_pt - lw) * 0.5,
-                    baseline_y: footer_y,
-                    text: label,
-                    font_family: "sans-serif".to_string(),
-                    font_size_pt: 8.5,
-                    bold: false,
-                    italic: false,
-                    underline: false,
-                    strike: false,
-                    argb: 0xFF9CA3AF,
-                    transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-                });
+                page.ops.push(build_aligned(
+                    label,
+                    &sans_font,
+                    8.5,
+                    0xFF9CA3AF,
+                    Align::Left,
+                    0.0,
+                    self.geom.width_pt,
+                    footer_y,
+                ));
             }
         }
     }
@@ -863,6 +896,7 @@ impl<'a> LayoutBuilder<'a> {
 
         // Wrap into visual lines (breaking cleanly on spaces & explicit line/page breaks)
         let lines = wrap_inline_items(&items, avail_w, ps.indent_first_line_pt);
+        let total_para_lines = lines.len();
 
         for (line_idx, line) in lines.into_iter().enumerate() {
             if line.page_break {
@@ -917,9 +951,26 @@ impl<'a> LayoutBuilder<'a> {
             let mut pen_x = start_x;
             let baseline_y = self.cursor_y + line.ascent_pt;
 
+            // Real justified text: distribute slack across inter-segment gaps on non-final lines
+            let justify_extra = if ps.align == Align::Justify
+                && line_idx + 1 < total_para_lines
+                && line.segments.len() > 1
+            {
+                let slack = (avail_w - indent - line.width_pt).max(0.0);
+                let gaps = (line.segments.len() - 1) as f32;
+                (slack / gaps).min(14.0)
+            } else {
+                0.0
+            };
+
             for seg in line.segments {
                 match seg {
-                    LineSeg::Text { text, style, width } => {
+                    LineSeg::Text {
+                        text,
+                        style,
+                        font_bytes,
+                        width,
+                    } => {
                         if let Some(hl) = style.highlight_argb {
                             self.cur_ops.push(DrawOp::FillRect {
                                 x: pen_x,
@@ -930,56 +981,47 @@ impl<'a> LayoutBuilder<'a> {
                                 rx: 1.0,
                             });
                         }
-                        self.cur_ops.push(DrawOp::TextRun {
-                            x: pen_x,
-                            baseline_y,
-                            text: text.clone(),
-                            font_family: style.font_family.clone(),
-                            font_size_pt: style.font_size_pt,
-                            bold: style.bold,
-                            italic: style.italic,
-                            underline: style.underline,
-                            strike: style.strike,
-                            argb: style.argb,
-                            transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-                        });
-                        // Record exact per-char bounding boxes for geometric search
-                        record_text_boxes(
-                            &mut self.cur_text,
-                            &text,
+                        self.cur_ops.push(build_text_run_op(
                             pen_x,
-                            baseline_y - style.font_size_pt * 0.85,
-                            baseline_y + style.font_size_pt * 0.25,
-                            &style.font_family,
-                            style.bold,
-                            style.italic,
+                            baseline_y,
+                            text,
+                            &font_bytes,
                             style.font_size_pt,
-                        );
-                        pen_x += width;
+                            style.underline,
+                            style.strike,
+                            style.argb,
+                            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                            Some((
+                                &mut self.cur_text,
+                                baseline_y - style.font_size_pt * 0.85,
+                                baseline_y + style.font_size_pt * 0.25,
+                            )),
+                        ));
+                        pen_x += width + justify_extra;
                     }
                     LineSeg::Image { asset, w, h } => {
                         let iy = self.cursor_y + (line_h - h).max(0.0) * 0.5;
                         match asset {
-                            ImageAsset::Raster(pm) => {
+                            ImageAsset::Raster(image) => {
                                 self.cur_ops.push(DrawOp::RasterImage {
                                     x: pen_x,
                                     y: iy,
                                     w,
                                     h,
-                                    pixmap: pm,
+                                    image,
                                     crop: [0.0; 4],
                                     rotation_deg: 0.0,
                                     flip_h: false,
                                     flip_v: false,
                                 });
                             }
-                            ImageAsset::Svg(xml) => {
+                            ImageAsset::Svg(parsed) => {
                                 self.cur_ops.push(DrawOp::Svg {
                                     x: pen_x,
                                     y: iy,
                                     w,
                                     h,
-                                    svg_xml: xml,
+                                    parsed,
                                 });
                             }
                         }
@@ -1169,31 +1211,29 @@ impl<'a> LayoutBuilder<'a> {
                     let mut pen_x = mc.x + pad_x;
                     let baseline_y = cy + line.ascent_pt;
                     for seg in line.segments {
-                        if let LineSeg::Text { text, style, width } = seg {
-                            self.cur_ops.push(DrawOp::TextRun {
-                                x: pen_x,
-                                baseline_y,
-                                text: text.clone(),
-                                font_family: style.font_family.clone(),
-                                font_size_pt: style.font_size_pt,
-                                bold: style.bold,
-                                italic: style.italic,
-                                underline: style.underline,
-                                strike: style.strike,
-                                argb: style.argb,
-                                transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-                            });
-                            record_text_boxes(
-                                &mut self.cur_text,
-                                &text,
+                        if let LineSeg::Text {
+                            text,
+                            style,
+                            font_bytes,
+                            width,
+                        } = seg
+                        {
+                            self.cur_ops.push(build_text_run_op(
                                 pen_x,
-                                baseline_y - style.font_size_pt * 0.85,
-                                baseline_y + style.font_size_pt * 0.25,
-                                &style.font_family,
-                                style.bold,
-                                style.italic,
+                                baseline_y,
+                                text,
+                                &font_bytes,
                                 style.font_size_pt,
-                            );
+                                style.underline,
+                                style.strike,
+                                style.argb,
+                                [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                                Some((
+                                    &mut self.cur_text,
+                                    baseline_y - style.font_size_pt * 0.85,
+                                    baseline_y + style.font_size_pt * 0.25,
+                                )),
+                            ));
                             pen_x += width;
                         }
                     }
@@ -1213,6 +1253,8 @@ fn layout_docx_package(
     pkg: &S9PackageWire,
     parts: &[(String, Vec<u8>)],
     mobile_width_pt: f32,
+    shared_images: Arc<RwLock<HashMap<String, LazyImage>>>,
+    image_lru: Arc<DecodedImageCache>,
 ) -> DisplayDocument {
     let sec = pkg
         .document
@@ -1223,7 +1265,7 @@ fn layout_docx_package(
         .or(pkg.document.final_section_properties.as_ref());
 
     let geom = PageGeometry::from_section(sec, mobile_width_pt);
-    let ctx = DocxCtx::new(pkg, parts);
+    let ctx = DocxCtx::new(pkg, parts, shared_images, image_lru);
     let mut builder = LayoutBuilder::new(ctx, geom);
     builder.layout_blocks(&pkg.document.content);
 
@@ -1406,6 +1448,7 @@ enum LineSeg {
     Text {
         text: String,
         style: ResolvedRunStyle,
+        font_bytes: Arc<FontBytes>,
         width: f32,
     },
     Image {
@@ -1550,6 +1593,7 @@ fn wrap_inline_items(
                                 cur_segs.push(LineSeg::Text {
                                     text: std::mem::take(&mut chunk),
                                     style: style.clone(),
+                                    font_bytes: Arc::clone(&font_bytes),
                                     width: cw,
                                 });
                                 cur_w = cw;
@@ -1565,6 +1609,7 @@ fn wrap_inline_items(
                             cur_segs.push(LineSeg::Text {
                                 text: chunk,
                                 style: style.clone(),
+                                font_bytes: Arc::clone(&font_bytes),
                                 width: cw,
                             });
                             cur_w += cw;
@@ -1596,6 +1641,7 @@ fn wrap_inline_items(
                             cur_segs.push(LineSeg::Text {
                                 text: token.to_string(),
                                 style: style.clone(),
+                                font_bytes: Arc::clone(&font_bytes),
                                 width: tw,
                             });
                         }
@@ -1610,28 +1656,6 @@ fn wrap_inline_items(
 
     flush(&mut lines, &mut cur_segs, &mut cur_w, &mut cur_h, &mut cur_asc, &mut line_max_w);
     lines
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn record_text_boxes(
-    map: &mut PageTextMap,
-    text: &str,
-    start_x: f32,
-    y0: f32,
-    y1: f32,
-    font_family: &str,
-    bold: bool,
-    italic: bool,
-    font_size_pt: f32,
-) {
-    let font_bytes = FontStore::global().resolve_face(font_family, bold, italic);
-    let measurer = RunFontMeasurer::new(&font_bytes, font_size_pt);
-    let mut pen_x = start_x;
-    for ch in text.chars() {
-        let adv = measurer.char_advance(ch);
-        map.push_char(ch, [pen_x, y0, pen_x + adv, y1]);
-        pen_x += adv;
-    }
 }
 
 fn extract_header_footer_template(

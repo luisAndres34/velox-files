@@ -35,6 +35,12 @@ struct DirectorySession {
     revision: AtomicU64,
 }
 
+struct TransferTaskState {
+    cancel: AtomicBool,
+    bytes_done: AtomicU64,
+    files_done: AtomicU64,
+}
+
 struct EngineRegistry {
     dirs: RwLock<HashMap<i64, Arc<DirectorySession>>>,
     docs: RwLock<HashMap<i64, Arc<MappedDocument>>>,
@@ -43,6 +49,7 @@ struct EngineRegistry {
     office_docs: RwLock<HashMap<i64, Arc<DisplayDocument>>>,
     staged_files: RwLock<HashMap<i64, (Arc<velox_doclayout::SafeMappedFile>, String)>>,
     watches: RwLock<HashMap<i64, Arc<DirectoryWatcher>>>,
+    tasks: RwLock<HashMap<i64, Arc<TransferTaskState>>>,
     thumb_cache: RwLock<Option<Arc<ThumbnailCache>>>,
     search_index: RwLock<Option<Arc<GlobalSearchIndex>>>,
     cache_dir: RwLock<Option<PathBuf>>,
@@ -57,6 +64,7 @@ static REGISTRY: Lazy<EngineRegistry> = Lazy::new(|| EngineRegistry {
     office_docs: RwLock::new(HashMap::new()),
     staged_files: RwLock::new(HashMap::new()),
     watches: RwLock::new(HashMap::new()),
+    tasks: RwLock::new(HashMap::new()),
     thumb_cache: RwLock::new(None),
     search_index: RwLock::new(None),
     cache_dir: RwLock::new(None),
@@ -79,6 +87,18 @@ fn get_or_init_thumb_cache() -> Option<Arc<ThumbnailCache>> {
         return Some(arc);
     }
     None
+}
+
+/// Lazily opens `tantivy` global search index ONLY if it was already created on disk.
+fn get_existing_search_index() -> Option<Arc<GlobalSearchIndex>> {
+    if let Some(idx) = REGISTRY.search_index.read().clone() {
+        return Some(idx);
+    }
+    let idir = REGISTRY.index_dir.read().clone()?;
+    if !idir.join("meta.json").is_file() {
+        return None;
+    }
+    get_or_init_search_index()
 }
 
 /// Lazily opens `tantivy` global search index on first search/rebuild (never on `Application.onCreate`).
@@ -124,6 +144,28 @@ where
     unowned_env
         .with_env(|env| -> jni::errors::Result<T> { Ok(f(env)) })
         .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+#[inline]
+fn read_string_array<'local>(
+    env: &mut Env<'local>,
+    arr: &JObjectArray<'local, JString<'local>>,
+) -> Vec<String> {
+    if arr.is_null() {
+        return Vec::new();
+    }
+    let Ok(len) = arr.len(env) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        if let Ok(elem) = arr.get_element(env, i) {
+            if let Some(s) = get_string(env, &elem) {
+                out.push(s);
+            }
+        }
+    }
+    out
 }
 
 #[inline]
@@ -637,7 +679,7 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getAllVisible
 }
 
 /// Decodes a thumbnail directly into a Kotlin `Bitmap` via `AndroidBitmap_lockPixels`
-/// (zero `jbyteArray` copy on the JVM heap).
+/// Returns `1` on success, `0` on cancel/decode error, `-1` if `lockPixels` failed.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_decodeThumbIntoBitmap<'local>(
     unowned_env: EnvUnowned<'local>,
@@ -647,17 +689,17 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_decodeThumbIn
     use_cache: jboolean,
     expected_scroll_gen: jlong,
     out_bitmap: jni::objects::JObject<'local>,
-) -> jboolean {
+) -> jint {
     #[cfg(target_os = "android")]
     {
         return with_env_safe(unowned_env, |env| {
             if expected_scroll_gen > 0
                 && (expected_scroll_gen as u64) < current_scroll_generation()
             {
-                return JNI_FALSE;
+                return 0;
             }
             let Some(p) = get_string(env, &path) else {
-                return JNI_FALSE;
+                return 0;
             };
             let cache = get_or_init_thumb_cache();
             let Ok(img) = image_decoder::decode_image_or_thumb(
@@ -666,7 +708,7 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_decodeThumbIn
                 use_cache,
                 cache.as_deref(),
             ) else {
-                return JNI_FALSE;
+                return 0;
             };
             let ok = unsafe {
                 image_decoder::android_ndk_decode::copy_center_crop_rgba_into_android_bitmap(
@@ -677,6 +719,79 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_decodeThumbIn
                     img.height,
                 )
             };
+            if ok { 1 } else { -1 }
+        });
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (unowned_env, path, max_dim, use_cache, expected_scroll_gen, out_bitmap);
+        0
+    }
+}
+
+/// Renders only page 0 of a PDF via zero-copy mmap (0 worker threads spawned, persistent `redb` cache)
+/// directly into `out_bitmap` via `AndroidBitmap_lockPixels`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_decodePdfThumbIntoBitmap<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    path: JString<'local>,
+    max_dim: jint,
+    use_cache: jboolean,
+    expected_scroll_gen: jlong,
+    out_bitmap: JObject<'local>,
+) -> jboolean {
+    #[cfg(target_os = "android")]
+    {
+        return with_env_safe(unowned_env, |env| {
+            if out_bitmap.is_null() {
+                return JNI_FALSE;
+            }
+            if expected_scroll_gen > 0
+                && (expected_scroll_gen as u64) < current_scroll_generation()
+            {
+                return JNI_FALSE;
+            }
+            let Some(p) = get_string(env, &path) else {
+                return JNI_FALSE;
+            };
+            let tag_dim = max_dim.clamp(64, 512) as u32;
+            let cache = if use_cache { get_or_init_thumb_cache() } else { None };
+            let key_meta = image_decoder::file_cache_key_meta(&p).ok();
+
+            if let (Some(c), Some((inode, mtime, size))) = (cache.as_deref(), key_meta) {
+                if let Some(hit) = c.get(inode, mtime, size, tag_dim) {
+                    let ok = unsafe {
+                        image_decoder::android_ndk_decode::copy_center_crop_rgba_into_android_bitmap(
+                            env.get_raw(),
+                            out_bitmap.as_raw(),
+                            &hit.rgba,
+                            hit.width,
+                            hit.height,
+                        )
+                    };
+                    if ok {
+                        return JNI_TRUE;
+                    }
+                }
+            }
+
+            let Ok(bmp) = crate::pdf_viewer::render_first_page_thumbnail_mmap(&p, tag_dim) else {
+                return JNI_FALSE;
+            };
+            let rgba = bmp.pixmap.data_as_u8_slice();
+            if let (Some(c), Some((inode, mtime, size))) = (cache.as_deref(), key_meta) {
+                let _ = c.put(inode, mtime, size, tag_dim, bmp.width, bmp.height, rgba);
+            }
+            let ok = unsafe {
+                image_decoder::android_ndk_decode::copy_center_crop_rgba_into_android_bitmap(
+                    env.get_raw(),
+                    out_bitmap.as_raw(),
+                    rgba,
+                    bmp.width,
+                    bmp.height,
+                )
+            };
             if ok { JNI_TRUE } else { JNI_FALSE }
         });
     }
@@ -684,6 +799,99 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_decodeThumbIn
     {
         let _ = (unowned_env, path, max_dim, use_cache, expected_scroll_gen, out_bitmap);
         JNI_FALSE
+    }
+}
+
+/// Checks persistent `redb` cache for `(path, max_dim)` and populates `out_bitmap` on hit.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getCachedThumbIntoBitmap<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    path: JString<'local>,
+    max_dim: jint,
+    expected_scroll_gen: jlong,
+    out_bitmap: JObject<'local>,
+) -> jboolean {
+    #[cfg(target_os = "android")]
+    {
+        return with_env_safe(unowned_env, |env| {
+            if out_bitmap.is_null() {
+                return JNI_FALSE;
+            }
+            if expected_scroll_gen > 0
+                && (expected_scroll_gen as u64) < current_scroll_generation()
+            {
+                return JNI_FALSE;
+            }
+            let Some(p) = get_string(env, &path) else {
+                return JNI_FALSE;
+            };
+            let Some(cache) = get_or_init_thumb_cache() else {
+                return JNI_FALSE;
+            };
+            let Ok((inode, mtime, size)) = image_decoder::file_cache_key_meta(&p) else {
+                return JNI_FALSE;
+            };
+            let Some(hit) = cache.get(inode, mtime, size, max_dim.clamp(1, 512) as u32) else {
+                return JNI_FALSE;
+            };
+            let ok = unsafe {
+                image_decoder::android_ndk_decode::copy_center_crop_rgba_into_android_bitmap(
+                    env.get_raw(),
+                    out_bitmap.as_raw(),
+                    &hit.rgba,
+                    hit.width,
+                    hit.height,
+                )
+            };
+            if ok { JNI_TRUE } else { JNI_FALSE }
+        });
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (unowned_env, path, max_dim, expected_scroll_gen, out_bitmap);
+        JNI_FALSE
+    }
+}
+
+/// Persists a Kotlin-decoded `ARGB_8888` thumbnail (Video/APK) into the asynchronous `redb` cache.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_putCachedThumbFromBitmap<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    path: JString<'local>,
+    max_dim: jint,
+    bitmap: JObject<'local>,
+) {
+    #[cfg(target_os = "android")]
+    {
+        with_env_safe(unowned_env, |env| {
+            if bitmap.is_null() {
+                return;
+            }
+            let Some(p) = get_string(env, &path) else {
+                return;
+            };
+            let Some(cache) = get_or_init_thumb_cache() else {
+                return;
+            };
+            let Ok((inode, mtime, size)) = image_decoder::file_cache_key_meta(&p) else {
+                return;
+            };
+            let Some((w, h, rgba)) = (unsafe {
+                image_decoder::android_ndk_decode::read_rgba_from_android_bitmap(
+                    env.get_raw(),
+                    bitmap.as_raw(),
+                )
+            }) else {
+                return;
+            };
+            let _ = cache.put(inode, mtime, size, max_dim.clamp(1, 512) as u32, w, h, &rgba);
+        });
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (unowned_env, path, max_dim, bitmap);
     }
 }
 
@@ -1506,7 +1714,7 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_renderPdfFull
                 crate::image_decoder::android_ndk_decode::copy_rgba_into_android_bitmap(
                     env.get_raw(),
                     out_bitmap.as_raw(),
-                    &bmp.rgba,
+                    bmp.pixmap.data_as_u8_slice(),
                     bmp.width,
                     bmp.height,
                 )
@@ -1562,7 +1770,7 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_renderPdfRegi
                 crate::image_decoder::android_ndk_decode::copy_rgba_into_android_bitmap(
                     env.get_raw(),
                     out_bitmap.as_raw(),
-                    &bmp.rgba,
+                    bmp.pixmap.data_as_u8_slice(),
                     bmp.width,
                     bmp.height,
                 )
@@ -1716,12 +1924,13 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getPdfSearchH
 }
 
 fn pack_pdf_bitmap(env: &mut Env<'_>, bmp: &crate::pdf_viewer::RenderedPdfBitmap) -> jbyteArray {
-    let mut out = Vec::with_capacity(16 + bmp.rgba.len());
+    let slice = bmp.pixmap.data_as_u8_slice();
+    let mut out = Vec::with_capacity(16 + slice.len());
     out.extend_from_slice(&bmp.width.to_le_bytes());
     out.extend_from_slice(&bmp.height.to_le_bytes());
     out.extend_from_slice(&(bmp.render_micros.min(u32::MAX as u64) as u32).to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&bmp.rgba);
+    out.extend_from_slice(slice);
 
     env.byte_array_from_slice(&out)
         .map(|a| a.into_raw())
@@ -2653,9 +2862,10 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_renderOfficeF
         let h = ((w as f32) * (page.height_pt / page.width_pt.max(1.0)))
             .round()
             .clamp(64.0, 3840.0) as u32;
-        let Some(rgba) = doc.render_full_page(idx, w, h) else {
+        let Some(pixmap) = doc.render_full_page(idx, w, h) else {
             return std::ptr::null_mut();
         };
+        let rgba = pixmap.data_as_u8_slice();
         let micros = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
         // Same 16-byte header format as `renderPdfFullPage`: [w, h, renderMicros, 0] + premul RGBA8888
         let mut out = Vec::with_capacity(16 + rgba.len());
@@ -2663,7 +2873,7 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_renderOfficeF
         out.extend_from_slice(&h.to_le_bytes());
         out.extend_from_slice(&micros.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&rgba);
+        out.extend_from_slice(rgba);
         env.byte_array_from_slice(&out)
             .map(|a| a.into_raw())
             .unwrap_or(std::ptr::null_mut())
@@ -2689,7 +2899,7 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_renderOfficeR
         let t0 = std::time::Instant::now();
         let w = vw.clamp(16, 4096) as u32;
         let h = vh.clamp(16, 4096) as u32;
-        let Some(rgba) = doc.render_region(
+        let Some(pixmap) = doc.render_region(
             page_index.max(0) as usize,
             scale,
             vx.round() as i32,
@@ -2699,13 +2909,14 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_renderOfficeR
         ) else {
             return std::ptr::null_mut();
         };
+        let rgba = pixmap.data_as_u8_slice();
         let micros = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
         let mut out = Vec::with_capacity(16 + rgba.len());
         out.extend_from_slice(&w.to_le_bytes());
         out.extend_from_slice(&h.to_le_bytes());
         out.extend_from_slice(&micros.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&rgba);
+        out.extend_from_slice(rgba);
         env.byte_array_from_slice(&out)
             .map(|a| a.into_raw())
             .unwrap_or(std::ptr::null_mut())
@@ -2736,14 +2947,14 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_renderOfficeF
             let idx = page_index.max(0) as usize;
             let w = target_width.clamp(64, 2560) as u32;
             let h = target_height.clamp(64, 3840) as u32;
-            let Some(rgba) = doc.render_full_page(idx, w, h) else {
+            let Some(pixmap) = doc.render_full_page(idx, w, h) else {
                 return false;
             };
             unsafe {
                 crate::image_decoder::android_ndk_decode::copy_rgba_into_android_bitmap(
                     env.get_raw(),
                     out_bitmap.as_raw(),
-                    &rgba,
+                    pixmap.data_as_u8_slice(),
                     w,
                     h,
                 )
@@ -2783,7 +2994,7 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_renderOfficeR
             };
             let w = vw.clamp(16, 4096) as u32;
             let h = vh.clamp(16, 4096) as u32;
-            let Some(rgba) = doc.render_region(
+            let Some(pixmap) = doc.render_region(
                 page_index.max(0) as usize,
                 scale,
                 vx.round() as i32,
@@ -2797,7 +3008,7 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_renderOfficeR
                 crate::image_decoder::android_ndk_decode::copy_rgba_into_android_bitmap(
                     env.get_raw(),
                     out_bitmap.as_raw(),
-                    &rgba,
+                    pixmap.data_as_u8_slice(),
                     w,
                     h,
                 )
@@ -2922,4 +3133,641 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getOfficeSear
         );
         make_string_array(env, &snips)
     })
+}
+
+// ============================================================================
+// Archive Browser / Extractor / Compressor, Hasher, Safe Copy & Storage Analyzer
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_listZipEntries<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    zip_path: JString<'local>,
+) -> jobjectArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(p) = get_string(env, &zip_path) else {
+            return std::ptr::null_mut();
+        };
+        let Ok(entries) = crate::archive_ops::list_zip_entries(&p) else {
+            return std::ptr::null_mut();
+        };
+        let encoded: Vec<String> = entries
+            .iter()
+            .map(|e| {
+                format!(
+                    "{}|{}|{}|{}",
+                    if e.is_dir { 1 } else { 0 },
+                    e.size,
+                    e.compressed_size,
+                    e.name
+                )
+            })
+            .collect();
+        make_string_array(env, &encoded)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_extractZipToDir<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    zip_path: JString<'local>,
+    dest_dir: JString<'local>,
+) -> jlongArray {
+    with_env_safe(unowned_env, |env| {
+        let (Some(zp), Some(dd)) = (get_string(env, &zip_path), get_string(env, &dest_dir)) else {
+            return std::ptr::null_mut();
+        };
+        let cancel = AtomicBool::new(false);
+        match crate::archive_ops::extract_zip_to_dir(&zp, &dd, &cancel) {
+            Ok((files, bytes)) => make_long_array(env, &[files as jlong, bytes as jlong]),
+            Err(_) => std::ptr::null_mut(),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_compressPathsToZip<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    src_paths: JObjectArray<'local, JString<'local>>,
+    dest_zip: JString<'local>,
+) -> jlongArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(dz) = get_string(env, &dest_zip) else {
+            return std::ptr::null_mut();
+        };
+        let Ok(len) = src_paths.len(env) else {
+            return std::ptr::null_mut();
+        };
+        let mut paths = Vec::with_capacity(len);
+        for i in 0..len {
+            if let Ok(elem) = src_paths.get_element(env, i) {
+                if let Some(s) = get_string(env, &elem) {
+                    paths.push(s);
+                }
+            }
+        }
+        let cancel = AtomicBool::new(false);
+        match crate::archive_ops::compress_paths_to_zip(&paths, &dz, &cancel) {
+            Ok((files, bytes)) => make_long_array(env, &[files as jlong, bytes as jlong]),
+            Err(_) => std::ptr::null_mut(),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_extractArchiveEntries<
+    'local,
+>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    archive_path: JString<'local>,
+    inner_prefixes: JObjectArray<'local, JString<'local>>,
+    strip_prefix: JString<'local>,
+    dest_dir: JString<'local>,
+) -> jlongArray {
+    with_env_safe(unowned_env, |env| {
+        let (Some(ap), Some(dd)) = (get_string(env, &archive_path), get_string(env, &dest_dir)) else {
+            return std::ptr::null_mut();
+        };
+        let strip = get_string(env, &strip_prefix).unwrap_or_default();
+        let mut prefixes = Vec::new();
+        if !inner_prefixes.is_null() {
+            if let Ok(len) = inner_prefixes.len(env) {
+                for i in 0..len {
+                    if let Ok(elem) = inner_prefixes.get_element(env, i) {
+                        if let Some(s) = get_string(env, &elem) {
+                            prefixes.push(s);
+                        }
+                    }
+                }
+            }
+        }
+        let cancel = AtomicBool::new(false);
+        let strip_opt = if strip.is_empty() { None } else { Some(strip.as_str()) };
+        match crate::archive_ops::extract_archive_entries(&ap, &prefixes, strip_opt, &dd, &cancel) {
+            Ok((files, bytes)) => make_long_array(env, &[files as jlong, bytes as jlong]),
+            Err(_) => std::ptr::null_mut(),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_deleteZipEntries<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    zip_path: JString<'local>,
+    inner_prefixes: JObjectArray<'local, JString<'local>>,
+) -> jlong {
+    with_env_safe(unowned_env, |env| {
+        let Some(zp) = get_string(env, &zip_path) else {
+            return -1;
+        };
+        let mut prefixes = Vec::new();
+        if !inner_prefixes.is_null() {
+            if let Ok(len) = inner_prefixes.len(env) {
+                for i in 0..len {
+                    if let Ok(elem) = inner_prefixes.get_element(env, i) {
+                        if let Some(s) = get_string(env, &elem) {
+                            prefixes.push(s);
+                        }
+                    }
+                }
+            }
+        }
+        let cancel = AtomicBool::new(false);
+        match crate::archive_ops::delete_zip_entries(&zp, &prefixes, &cancel) {
+            Ok(removed) => removed as jlong,
+            Err(_) => -1,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_compressPathsAdvanced<
+    'local,
+>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    src_paths: JObjectArray<'local, JString<'local>>,
+    dest_path: JString<'local>,
+    format: jint,
+    level: jint,
+) -> jlongArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(dp) = get_string(env, &dest_path) else {
+            return std::ptr::null_mut();
+        };
+        let Ok(len) = src_paths.len(env) else {
+            return std::ptr::null_mut();
+        };
+        let mut paths = Vec::with_capacity(len);
+        for i in 0..len {
+            if let Ok(elem) = src_paths.get_element(env, i) {
+                if let Some(s) = get_string(env, &elem) {
+                    paths.push(s);
+                }
+            }
+        }
+        let cancel = AtomicBool::new(false);
+        match crate::archive_ops::compress_paths(
+            &paths,
+            &dp,
+            format.clamp(0, 2) as u8,
+            level.clamp(0, 3) as u8,
+            &cancel,
+        ) {
+            Ok((files, bytes)) => make_long_array(env, &[files as jlong, bytes as jlong]),
+            Err(_) => std::ptr::null_mut(),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_computeFileHashes<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    path: JString<'local>,
+) -> jobjectArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(p) = get_string(env, &path) else {
+            return std::ptr::null_mut();
+        };
+        let Ok((sha1, sha256)) = fs_ops::compute_file_hashes(&p) else {
+            return std::ptr::null_mut();
+        };
+        make_string_array(env, &[sha1, sha256])
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_copyEntrySafe<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    src: JString<'local>,
+    dst: JString<'local>,
+    conflict_mode: jint,
+) -> jlong {
+    with_env_safe(unowned_env, |env| {
+        let (Some(s), Some(d)) = (get_string(env, &src), get_string(env, &dst)) else {
+            return -1;
+        };
+        let cancel = AtomicBool::new(false);
+        let progress = AtomicU64::new(0);
+        match fs_ops::copy_entry_with_progress(&s, &d, conflict_mode.clamp(0, 2) as u8, &cancel, &progress) {
+            Ok(bytes) => bytes as jlong,
+            Err(_) => -1,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_analyzeStorage<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    root_path: JString<'local>,
+    top_limit: jint,
+) -> jobjectArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(root) = get_string(env, &root_path) else {
+            return std::ptr::null_mut();
+        };
+        let Ok(rep) = fs_ops::analyze_storage(&root, top_limit.clamp(5, 50) as usize) else {
+            return std::ptr::null_mut();
+        };
+        let mut rows = Vec::new();
+        rows.push(format!(
+            "SUMMARY|{}|{}|{}",
+            rep.total_files, rep.total_dirs, rep.total_bytes
+        ));
+        for (sz, p) in rep.top_folders {
+            rows.push(format!("DIR|{sz}|{p}"));
+        }
+        for (sz, p) in rep.largest_files {
+            rows.push(format!("FILE|{sz}|{p}"));
+        }
+        for (sz, group) in rep.duplicate_groups {
+            rows.push(format!("DUP|{sz}|{}", group.join("|")));
+        }
+        for empty_dir in rep.empty_dirs {
+            rows.push(format!("EMPTY|{empty_dir}"));
+        }
+        for (sz, apk_path) in rep.orphan_apks {
+            rows.push(format!("APK|{sz}|{apk_path}"));
+        }
+        make_string_array(env, &rows)
+    })
+}
+
+// ============================================================================
+// Fase A: Cancelable Transfer Task Handles & Category/Recent Storage Scanner
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_createTaskHandle<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> jlong {
+    let id = next_handle();
+    let state = Arc::new(TransferTaskState {
+        cancel: AtomicBool::new(false),
+        bytes_done: AtomicU64::new(0),
+        files_done: AtomicU64::new(0),
+    });
+    REGISTRY.tasks.write().insert(id, state);
+    id
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_cancelTask<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    task_id: jlong,
+) {
+    if let Some(st) = REGISTRY.tasks.read().get(&task_id) {
+        st.cancel.store(true, Ordering::Release);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getTaskProgress<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    task_id: jlong,
+) -> jlongArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(st) = REGISTRY.tasks.read().get(&task_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let bytes = st.bytes_done.load(Ordering::Relaxed) as jlong;
+        let files = st.files_done.load(Ordering::Relaxed) as jlong;
+        let cancelled = if st.cancel.load(Ordering::Acquire) { 1 } else { 0 };
+        make_long_array(env, &[bytes, files, cancelled])
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_releaseTaskHandle<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    task_id: jlong,
+) {
+    if let Some(st) = REGISTRY.tasks.write().remove(&task_id) {
+        st.cancel.store(true, Ordering::Release);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_measurePathsBytes<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    paths: JObjectArray<'local, JString<'local>>,
+    task_id: jlong,
+) -> jlongArray {
+    with_env_safe(unowned_env, |env| {
+        let list = read_string_array(env, &paths);
+        let state = REGISTRY.tasks.read().get(&task_id).cloned();
+        let fallback_cancel = AtomicBool::new(false);
+        let cancel_ref = state.as_deref().map(|s| &s.cancel).unwrap_or(&fallback_cancel);
+        let (total_files, total_bytes) = fs_ops::measure_paths_recursive(&list, cancel_ref);
+        make_long_array(env, &[total_files as jlong, total_bytes as jlong])
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_copyEntryWithTask<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    task_id: jlong,
+    src: JString<'local>,
+    dst: JString<'local>,
+    conflict_mode: jint,
+) -> jlong {
+    with_env_safe(unowned_env, |env| {
+        let (Some(s), Some(d)) = (get_string(env, &src), get_string(env, &dst)) else {
+            return -1;
+        };
+        let state = REGISTRY.tasks.read().get(&task_id).cloned();
+        let fallback_cancel = AtomicBool::new(false);
+        let fallback_bytes = AtomicU64::new(0);
+        let (cancel_ref, bytes_ref, files_opt) = match state.as_deref() {
+            Some(st) => (&st.cancel, &st.bytes_done, Some(&st.files_done)),
+            None => (&fallback_cancel, &fallback_bytes, None),
+        };
+        match fs_ops::copy_entry_with_progress_full(
+            &s,
+            &d,
+            conflict_mode.clamp(0, 2) as u8,
+            cancel_ref,
+            bytes_ref,
+            files_opt,
+        ) {
+            Ok(bytes) => bytes as jlong,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => -2,
+            Err(_) => -1,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_extractArchiveWithTask<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    task_id: jlong,
+    archive_path: JString<'local>,
+    inner_prefixes: JObjectArray<'local, JString<'local>>,
+    strip_prefix: JString<'local>,
+    dest_dir: JString<'local>,
+) -> jlongArray {
+    with_env_safe(unowned_env, |env| {
+        let (Some(ap), Some(dd)) = (get_string(env, &archive_path), get_string(env, &dest_dir)) else {
+            return std::ptr::null_mut();
+        };
+        let strip = get_string(env, &strip_prefix).unwrap_or_default();
+        let prefixes = read_string_array(env, &inner_prefixes);
+        let state = REGISTRY.tasks.read().get(&task_id).cloned();
+        let fallback_cancel = AtomicBool::new(false);
+        let (cancel_ref, bytes_opt, files_opt) = match state.as_deref() {
+            Some(st) => (&st.cancel, Some(&st.bytes_done), Some(&st.files_done)),
+            None => (&fallback_cancel, None, None),
+        };
+        let strip_opt = if strip.is_empty() { None } else { Some(strip.as_str()) };
+        match crate::archive_ops::extract_archive_entries_with_progress(
+            &ap, &prefixes, strip_opt, &dd, cancel_ref, bytes_opt, files_opt,
+        ) {
+            Ok((files, bytes)) => make_long_array(env, &[files as jlong, bytes as jlong]),
+            Err(_) => std::ptr::null_mut(),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_compressPathsWithTask<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    task_id: jlong,
+    src_paths: JObjectArray<'local, JString<'local>>,
+    dest_path: JString<'local>,
+    format: jint,
+    level: jint,
+) -> jlongArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(dp) = get_string(env, &dest_path) else {
+            return std::ptr::null_mut();
+        };
+        let paths = read_string_array(env, &src_paths);
+        let state = REGISTRY.tasks.read().get(&task_id).cloned();
+        let fallback_cancel = AtomicBool::new(false);
+        let (cancel_ref, bytes_opt, files_opt) = match state.as_deref() {
+            Some(st) => (&st.cancel, Some(&st.bytes_done), Some(&st.files_done)),
+            None => (&fallback_cancel, None, None),
+        };
+        match crate::archive_ops::compress_paths_with_progress(
+            &paths,
+            &dp,
+            format.clamp(0, 2) as u8,
+            level.clamp(0, 3) as u8,
+            cancel_ref,
+            bytes_opt,
+            files_opt,
+        ) {
+            Ok((files, bytes)) => make_long_array(env, &[files as jlong, bytes as jlong]),
+            Err(_) => std::ptr::null_mut(),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_scanStorageCategories<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    root_path: JString<'local>,
+) -> jlongArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(root) = get_string(env, &root_path) else {
+            return std::ptr::null_mut();
+        };
+        let Ok(sum) = fs_ops::scan_storage_categories(&root) else {
+            return std::ptr::null_mut();
+        };
+        let mut out = [0 as jlong; 16];
+        for i in 0..7 {
+            out[i * 2] = sum.counts[i] as jlong;
+            out[i * 2 + 1] = sum.bytes[i] as jlong;
+        }
+        out[14] = sum.recent_7d_count as jlong;
+        out[15] = sum.recent_7d_bytes as jlong;
+        make_long_array(env, &out)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_listCategoryFiles<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    root_path: JString<'local>,
+    bucket: jint,
+    recent_days: jint,
+    limit: jint,
+) -> jobjectArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(root) = get_string(env, &root_path) else {
+            return std::ptr::null_mut();
+        };
+        let Ok(items) = fs_ops::list_category_files(
+            &root,
+            bucket,
+            recent_days.clamp(1, 365) as u32,
+            limit.clamp(10, 5000) as usize,
+        ) else {
+            return std::ptr::null_mut();
+        };
+        let rows: Vec<String> = items
+            .into_iter()
+            .map(|(mtime, size, cat, path)| format!("{mtime}|{size}|{cat}|{path}"))
+            .collect();
+        make_string_array(env, &rows)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_indexUpsertPath<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    path: JString<'local>,
+) {
+    with_env_safe(unowned_env, |env| {
+        if let Some(p) = get_string(env, &path) {
+            if let Some(idx) = get_existing_search_index() {
+                idx.upsert_path(&p);
+            }
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_indexRemovePath<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    path: JString<'local>,
+) {
+    with_env_safe(unowned_env, |env| {
+        if let Some(p) = get_string(env, &path) {
+            if let Some(idx) = get_existing_search_index() {
+                idx.remove_path(&p);
+            }
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_listSiblingImages<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    path: JString<'local>,
+) -> jobjectArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(p) = get_string(env, &path) else {
+            return std::ptr::null_mut();
+        };
+        let Some(parent) = std::path::Path::new(&p).parent() else {
+            return std::ptr::null_mut();
+        };
+        fn is_img_ext(name: &str) -> bool {
+            let Some((_, ext)) = name.rsplit_once('.') else {
+                return false;
+            };
+            ext.eq_ignore_ascii_case("jpg")
+                || ext.eq_ignore_ascii_case("jpeg")
+                || ext.eq_ignore_ascii_case("png")
+                || ext.eq_ignore_ascii_case("webp")
+                || ext.eq_ignore_ascii_case("gif")
+                || ext.eq_ignore_ascii_case("bmp")
+                || ext.eq_ignore_ascii_case("heic")
+                || ext.eq_ignore_ascii_case("heif")
+                || ext.eq_ignore_ascii_case("avif")
+        }
+
+        let parent_str = parent.to_string_lossy();
+        let base = parent_str.trim_end_matches('/');
+        let mut names: Vec<(String, String)> = Vec::new();
+
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        {
+            use rustix::fd::AsFd;
+            use rustix::fs::{open, FileType, Mode, OFlags, RawDir};
+            if let Ok(fd) = open(
+                parent,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                let mut raw_buf: Vec<std::mem::MaybeUninit<u8>> =
+                    vec![std::mem::MaybeUninit::uninit(); 64 * 1024];
+                let mut raw_dir = RawDir::new(fd.as_fd(), &mut raw_buf);
+                while let Some(entry_res) = raw_dir.next() {
+                    let Ok(entry) = entry_res else { break };
+                    if entry.file_type() != FileType::RegularFile {
+                        continue;
+                    }
+                    let nb = entry.file_name().to_bytes();
+                    if nb.is_empty() || nb == b"." || nb == b".." {
+                        continue;
+                    }
+                    if let Ok(name) = std::str::from_utf8(nb) {
+                        if is_img_ext(name) {
+                            names.push((name.to_ascii_lowercase(), name.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "android", target_os = "linux")))]
+        {
+            if let Ok(rd) = std::fs::read_dir(parent) {
+                for item in rd.flatten() {
+                    if let Ok(ft) = item.file_type() {
+                        if !ft.is_file() {
+                            continue;
+                        }
+                    }
+                    let name = item.file_name().to_string_lossy().into_owned();
+                    if is_img_ext(&name) {
+                        names.push((name.to_ascii_lowercase(), name));
+                    }
+                }
+            }
+        }
+
+        names.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let paths: Vec<String> = names
+            .into_iter()
+            .map(|(_, name)| {
+                if base.is_empty() {
+                    format!("/{name}")
+                } else {
+                    format!("{base}/{name}")
+                }
+            })
+            .collect();
+        make_string_array(env, &paths)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_indexBatchUpdate<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    remove_paths: JObjectArray<'local, JString<'local>>,
+    upsert_paths: JObjectArray<'local, JString<'local>>,
+) {
+    with_env_safe(unowned_env, |env| {
+        let Some(idx) = get_existing_search_index() else {
+            return;
+        };
+        let removes = read_string_array(env, &remove_paths);
+        let upserts = read_string_array(env, &upsert_paths);
+        idx.batch_update(&removes, &upserts);
+    });
 }

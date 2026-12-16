@@ -13,4 +13,10 @@
     <string name="grant_access">Conceder acceso</string>
     <string name="search_hint">Buscar archivos…</string>
     <string name="empty_folder">Esta carpeta está vacía</string>
+    <string name="shortcut_downloads_short">Descargas</string>
+    <string name="shortcut_downloads_long">Abrir Descargas</string>
+    <string name="shortcut_search_short">Buscar</string>
+    <string name="shortcut_search_long">Búsqueda global</string>
+    <string name="shortcut_analyzer_short">Espacio</string>
+    <string name="shortcut_analyzer_long">Analizador de almacenamiento</string>
 </resources>

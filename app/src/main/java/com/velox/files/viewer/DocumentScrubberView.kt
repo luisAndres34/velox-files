@@ -8,6 +8,7 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.os.Handler
 import android.os.Looper
+import android.util.TypedValue
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
@@ -47,7 +48,11 @@ class DocumentScrubberView(context: Context) : View(context) {
     }
     private val bubbleTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = 0xFFF0F6FC.toInt()
-        textSize = 12.5f * density
+        textSize = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_SP,
+            12.5f,
+            resources.displayMetrics
+        )
         typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
     }
 

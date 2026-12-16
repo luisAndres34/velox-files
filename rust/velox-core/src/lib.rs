@@ -1,5 +1,6 @@
 //! VeloxFiles Native Core — 100% Rust ultra-low-latency storage, viewer, cache & search engine.
 
+pub mod archive_ops;
 pub mod fs_ops;
 pub mod image_decoder;
 pub mod jni_bridge;
@@ -196,5 +197,143 @@ mod tests {
         let hits2 = idx.search("sunset", 20);
         assert_eq!(hits2.len(), 1);
         assert_eq!(hits2[0].name, "sunset_beach.jpg");
+    }
+
+    #[test]
+    fn test_archive_ops_hashes_and_storage_analyzer() {
+        let dir = tempdir().unwrap();
+        let src1 = dir.path().join("alpha.txt");
+        let src2 = dir.path().join("beta_dup.txt");
+        let payload = vec![b'V'; 80 * 1024];
+        fs::write(&src1, &payload).unwrap();
+        fs::write(&src2, &payload).unwrap();
+
+        let (sha1_a, sha256_a) = crate::fs_ops::compute_file_hashes(src1.to_str().unwrap()).unwrap();
+        let (_, sha256_b) = crate::fs_ops::compute_file_hashes(src2.to_str().unwrap()).unwrap();
+        assert_eq!(sha1_a.len(), 40);
+        assert_eq!(sha256_a.len(), 64);
+        assert_eq!(sha256_a, sha256_b);
+
+        let report = crate::fs_ops::analyze_storage(dir.path().to_str().unwrap(), 10).unwrap();
+        assert_eq!(report.total_files, 2);
+        assert_eq!(report.duplicate_groups.len(), 1);
+        assert_eq!(report.duplicate_groups[0].1.len(), 2);
+
+        let zip_path = dir.path().join("bundle.zip");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let (packed_files, _) = crate::archive_ops::compress_paths_to_zip(
+            &[src1.to_string_lossy().into_owned()],
+            zip_path.to_str().unwrap(),
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(packed_files, 1);
+
+        let entries = crate::archive_ops::list_zip_entries(zip_path.to_str().unwrap()).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "alpha.txt");
+
+        let out_dir = dir.path().join("extracted");
+        let (ext_files, ext_bytes) = crate::archive_ops::extract_zip_to_dir(
+            zip_path.to_str().unwrap(),
+            out_dir.to_str().unwrap(),
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(ext_files, 1);
+        assert_eq!(ext_bytes as usize, payload.len());
+    }
+
+    #[test]
+    fn test_fase_a_categories_measure_progress_and_empty_dirs_apks() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        let dir = tempdir().unwrap();
+        let empty_sub = dir.path().join("EmptySub");
+        fs::create_dir(&empty_sub).unwrap();
+        let media_dir = dir.path().join("Media");
+        fs::create_dir(&media_dir).unwrap();
+        let img = media_dir.join("photo.jpg");
+        let doc = media_dir.join("notes.pdf");
+        let apk = dir.path().join("installer.apk");
+        fs::write(&img, vec![1u8; 4096]).unwrap();
+        fs::write(&doc, vec![2u8; 2048]).unwrap();
+        fs::write(&apk, vec![3u8; 8192]).unwrap();
+
+        // Storage analyzer detects empty_dirs + orphan_apks + largest_files
+        let rep = crate::fs_ops::analyze_storage(dir.path().to_str().unwrap(), 10).unwrap();
+        assert_eq!(rep.empty_dirs.len(), 1);
+        assert!(rep.empty_dirs[0].ends_with("EmptySub"));
+        assert_eq!(rep.orphan_apks.len(), 1);
+        assert_eq!(rep.orphan_apks[0].0, 8192);
+        assert_eq!(rep.largest_files.len(), 3);
+        assert_eq!(rep.largest_files[0].0, 8192);
+
+        // Category scanner + lister
+        let sum = crate::fs_ops::scan_storage_categories(dir.path().to_str().unwrap()).unwrap();
+        assert_eq!(sum.counts[crate::fs_ops::BUCKET_IMAGES], 1);
+        assert_eq!(sum.bytes[crate::fs_ops::BUCKET_IMAGES], 4096);
+        assert_eq!(sum.counts[crate::fs_ops::BUCKET_DOCS], 1);
+        assert_eq!(sum.counts[crate::fs_ops::BUCKET_APKS], 1);
+        assert_eq!(sum.recent_7d_count, 3);
+
+        let apks = crate::fs_ops::list_category_files(
+            dir.path().to_str().unwrap(),
+            crate::fs_ops::BUCKET_APKS as i32,
+            7,
+            50,
+        )
+        .unwrap();
+        assert_eq!(apks.len(), 1);
+        assert!(apks[0].3.ends_with("installer.apk"));
+
+        let recents = crate::fs_ops::list_category_files(
+            dir.path().to_str().unwrap(),
+            -1,
+            7,
+            50,
+        )
+        .unwrap();
+        assert_eq!(recents.len(), 3);
+
+        // Measure + progress tracking on copy and archive
+        let cancel = AtomicBool::new(false);
+        let (tot_f, tot_b) = crate::fs_ops::measure_paths_recursive(
+            &[media_dir.to_string_lossy().into_owned()],
+            &cancel,
+        );
+        assert_eq!(tot_f, 2);
+        assert_eq!(tot_b, 6144);
+
+        let bytes_prog = AtomicU64::new(0);
+        let files_prog = AtomicU64::new(0);
+        let copy_dst = dir.path().join("MediaCopy");
+        crate::fs_ops::copy_entry_with_progress_full(
+            media_dir.to_str().unwrap(),
+            copy_dst.to_str().unwrap(),
+            0,
+            &cancel,
+            &bytes_prog,
+            Some(&files_prog),
+        )
+        .unwrap();
+        assert_eq!(bytes_prog.load(Ordering::Relaxed), 6144);
+        assert_eq!(files_prog.load(Ordering::Relaxed), 2);
+
+        let zip_bytes = AtomicU64::new(0);
+        let zip_files = AtomicU64::new(0);
+        let zpath = dir.path().join("prog.zip");
+        crate::archive_ops::compress_paths_with_progress(
+            &[media_dir.to_string_lossy().into_owned()],
+            zpath.to_str().unwrap(),
+            crate::archive_ops::FMT_ZIP,
+            crate::archive_ops::LEVEL_NORMAL,
+            &cancel,
+            Some(&zip_bytes),
+            Some(&zip_files),
+        )
+        .unwrap();
+        assert_eq!(zip_bytes.load(Ordering::Relaxed), 6144);
+        assert_eq!(zip_files.load(Ordering::Relaxed), 2);
     }
 }
