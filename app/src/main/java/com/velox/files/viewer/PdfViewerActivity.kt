@@ -394,7 +394,7 @@ class PdfViewerActivity : AppCompatActivity() {
                     pageCount = outcome.pageCount
                     floatingTopBar.setSubtitle("Página 1 de $pageCount")
                     scrubberView.setScrubEnabled(pageCount > 1)
-                    pdfView.bindDocument(pageCount, outcome.flatGeometry, buildPageRenderer())
+                    pdfView.bindDocument(pageCount, outcome.flatGeometry, buildPageRenderer(outcome.flatGeometry))
                 }
             }
         }
@@ -450,13 +450,24 @@ class PdfViewerActivity : AppCompatActivity() {
         }
     }
 
-    private fun buildPageRenderer(): ContinuousPdfView.PageRenderer {
+    private fun buildPageRenderer(flatGeometry: FloatArray): ContinuousPdfView.PageRenderer {
         return object : ContinuousPdfView.PageRenderer {
-            override fun renderBasePage(pageIndex: Int, targetWidthPx: Int): Bitmap? {
+            override fun renderBasePage(pageIndex: Int, targetWidthPx: Int): Bitmap? =
+                renderBasePage(pageIndex, targetWidthPx, highPriority = true)
+
+            override fun renderBasePage(pageIndex: Int, targetWidthPx: Int, highPriority: Boolean): Bitmap? {
                 if (useRustHayro && rustPdfId != 0L) {
-                    val bytes = VeloxNative.renderPdfFullPage(rustPdfId, pageIndex, targetWidthPx)
-                        ?: return null
-                    return decodePdfRgbaPayload(bytes)
+                    val base = pageIndex * 3
+                    val pw = flatGeometry.getOrElse(base) { 612f }.coerceAtLeast(1f)
+                    val ph = flatGeometry.getOrElse(base + 1) { 792f }.coerceAtLeast(1f)
+                    val w = targetWidthPx.coerceIn(64, 2560)
+                    val scale = (w.toFloat() / pw).coerceIn(0.1f, 8.0f)
+                    val h = kotlin.math.round(ph * scale).toInt().coerceIn(64, 4096)
+                    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    if (VeloxNative.renderPdfFullPageIntoBitmap(rustPdfId, pageIndex, w, highPriority, 0L, bmp)) {
+                        return bmp
+                    }
+                    return null
                 }
                 val nr = nativeRenderer ?: return null
                 return synchronized(nr) {
@@ -480,10 +491,16 @@ class PdfViewerActivity : AppCompatActivity() {
                 viewportH: Int
             ): Bitmap? {
                 if (useRustHayro && rustPdfId != 0L) {
-                    val bytes = VeloxNative.renderPdfRegion(
-                        rustPdfId, pageIndex, scalePxPerPt, viewportX, viewportY, viewportW, viewportH
-                    ) ?: return null
-                    return decodePdfRgbaPayload(bytes)
+                    val w = viewportW.coerceIn(16, 4096)
+                    val h = viewportH.coerceIn(16, 4096)
+                    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    if (VeloxNative.renderPdfRegionIntoBitmap(
+                            rustPdfId, pageIndex, scalePxPerPt, viewportX, viewportY, w, h, true, 0L, bmp
+                        )
+                    ) {
+                        return bmp
+                    }
+                    return null
                 }
                 val nr = nativeRenderer ?: return null
                 return synchronized(nr) {
@@ -504,6 +521,9 @@ class PdfViewerActivity : AppCompatActivity() {
                 if (!useRustHayro || rustPdfId == 0L || activeSearchGen == 0L) return null
                 return VeloxNative.getPdfPageHighlights(rustPdfId, activeSearchGen, pageIndex, currentHitIdx)
             }
+
+            override fun bumpRenderGen(): Long =
+                if (useRustHayro && rustPdfId != 0L) VeloxNative.bumpPdfRenderGen(rustPdfId) else 0L
         }
     }
 

@@ -11,7 +11,7 @@
 use crate::pdf_search::{
     extract_page_text_with_cache, search_page_text, PageTextIndex, PdfSearchHit,
 };
-use crossbeam_channel::{bounded, Sender};
+use crossbeam_channel::{bounded, select, Sender};
 use hayro::hayro_interpret::{InterpreterCache, InterpreterSettings};
 use hayro::hayro_syntax::{DecryptionError, LoadPdfError, Pdf};
 use hayro::kurbo::Affine;
@@ -81,6 +81,7 @@ enum RenderReq {
         viewport_y: f32,
         viewport_w: u32,
         viewport_h: u32,
+        expected_gen: u64,
         reply: Sender<io::Result<RenderedPdfBitmap>>,
     },
     Shutdown,
@@ -88,7 +89,8 @@ enum RenderReq {
 
 struct PdfSearchState {
     generation: u64,
-    hits: Vec<PdfSearchHit>,
+    per_page: Vec<Vec<PdfSearchHit>>,
+    total_hits: usize,
     complete: bool,
 }
 
@@ -101,8 +103,10 @@ pub struct PdfDocumentHandle {
     pub max_page_width: f32,
     pub total_height: f32,
 
-    render_tx: Sender<RenderReq>,
-    /// Second lightweight `Pdf` handle sharing the exact same `Arc<MmapPdfBytes>` for parallel text extraction.
+    high_tx: Sender<RenderReq>,
+    low_tx: Sender<RenderReq>,
+    render_gen: Arc<AtomicU64>,
+    /// Single shared `Pdf` instance powering both render workers and parallel text extraction.
     search_pdf: Arc<Pdf>,
     text_pages: Arc<RwLock<Vec<Option<Arc<PageTextIndex>>>>>,
     indexed_pages: Arc<AtomicUsize>,
@@ -219,11 +223,11 @@ impl PdfDocumentHandle {
             })
         };
 
-        let render_pdf = parse_pdf(sized_backing.clone(), password)?;
-        let search_pdf = Arc::new(parse_pdf(sized_backing, password)?);
+        // Parse PDF ONCE and share Arc<Pdf> across render workers and parallel text search!
+        let pdf = Arc::new(parse_pdf(sized_backing, password)?);
 
         // Precompute full document page geometry instantly (zero rasterization)
-        let pages = render_pdf.pages();
+        let pages = pdf.pages();
         let page_count = pages.len();
         let mut page_widths = Vec::with_capacity(page_count);
         let mut page_heights = Vec::with_capacity(page_count);
@@ -247,46 +251,73 @@ impl PdfDocumentHandle {
             cur_y += h + if i + 1 < page_count { PDF_PAGE_GAP_PT } else { 0.0 };
         }
 
-        // Dedicated render thread holding ONE persistent `RenderCache` across the entire document lifetime!
-        let (render_tx, render_rx) = bounded::<RenderReq>(64);
-        let _ = thread::Builder::new()
-            .name("velox-pdf-render".to_string())
-            .spawn(move || {
-                let render_cache = RenderCache::new();
-                let interpreter_settings = InterpreterSettings::default();
-                let render_settings = RenderSettings::default();
-                let mut vello_resources = vello_cpu::Resources::default();
+        // 2 persistent render worker threads with priority channels (visible/HD > prefetch)
+        // and generation-based stale-job cancellation; each worker owns its own RenderCache + Resources.
+        let (high_tx, high_rx) = bounded::<RenderReq>(32);
+        let (low_tx, low_rx) = bounded::<RenderReq>(64);
+        let render_gen = Arc::new(AtomicU64::new(1));
 
-                while let Ok(req) = render_rx.recv() {
-                    match req {
-                        RenderReq::Shutdown => break,
-                        RenderReq::Region {
-                            page_index,
-                            scale,
-                            viewport_x,
-                            viewport_y,
-                            viewport_w,
-                            viewport_h,
-                            reply,
-                        } => {
-                            let res = render_region_with_cache(
-                                &render_pdf,
-                                &render_cache,
-                                &interpreter_settings,
-                                &render_settings,
-                                &mut vello_resources,
+        for worker_idx in 0..2 {
+            let worker_pdf = Arc::clone(&pdf);
+            let h_rx = high_rx.clone();
+            let l_rx = low_rx.clone();
+            let r_gen = Arc::clone(&render_gen);
+            let _ = thread::Builder::new()
+                .name(format!("velox-pdf-render-{worker_idx}"))
+                .spawn(move || {
+                    let render_cache = RenderCache::new();
+                    let interpreter_settings = InterpreterSettings::default();
+                    let render_settings = RenderSettings::default();
+                    let mut vello_resources = vello_cpu::Resources::default();
+
+                    loop {
+                        // Always prefer high-priority visible/HD jobs over low-priority prefetch
+                        let req = match h_rx.try_recv() {
+                            Ok(r) => r,
+                            Err(_) => select! {
+                                recv(h_rx) -> msg => match msg { Ok(r) => r, Err(_) => break },
+                                recv(l_rx) -> msg => match msg { Ok(r) => r, Err(_) => break },
+                            },
+                        };
+                        match req {
+                            RenderReq::Shutdown => break,
+                            RenderReq::Region {
                                 page_index,
                                 scale,
                                 viewport_x,
                                 viewport_y,
                                 viewport_w,
                                 viewport_h,
-                            );
-                            let _ = reply.send(res);
+                                expected_gen,
+                                reply,
+                            } => {
+                                if expected_gen != 0 && expected_gen < r_gen.load(Ordering::Acquire)
+                                {
+                                    let _ = reply.send(Err(io::Error::new(
+                                        io::ErrorKind::Interrupted,
+                                        "Stale render cancelled",
+                                    )));
+                                    continue;
+                                }
+                                let res = render_region_with_cache(
+                                    &worker_pdf,
+                                    &render_cache,
+                                    &interpreter_settings,
+                                    &render_settings,
+                                    &mut vello_resources,
+                                    page_index,
+                                    scale,
+                                    viewport_x,
+                                    viewport_y,
+                                    viewport_w,
+                                    viewport_h,
+                                );
+                                let _ = reply.send(res);
+                            }
                         }
                     }
-                }
-            });
+                });
+        }
 
         let text_pages = Arc::new(RwLock::new(vec![None; page_count]));
         let indexed_pages = Arc::new(AtomicUsize::new(0));
@@ -294,7 +325,8 @@ impl PdfDocumentHandle {
         let search_gen = Arc::new(AtomicU64::new(0));
         let search_state = Arc::new(RwLock::new(PdfSearchState {
             generation: 0,
-            hits: Vec::new(),
+            per_page: vec![Vec::new(); page_count],
+            total_hits: 0,
             complete: true,
         }));
 
@@ -309,8 +341,10 @@ impl PdfDocumentHandle {
             page_y_offsets,
             max_page_width: max_w,
             total_height: cur_y.max(1.0),
-            render_tx,
-            search_pdf,
+            high_tx,
+            low_tx,
+            render_gen,
+            search_pdf: pdf,
             text_pages,
             indexed_pages,
             doc_closed,
@@ -341,7 +375,21 @@ impl PdfDocumentHandle {
         out
     }
 
+    pub fn bump_render_gen(&self) -> u64 {
+        self.render_gen.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
     pub fn render_full_page(&self, page_index: usize, target_width: u32) -> io::Result<RenderedPdfBitmap> {
+        self.render_full_page_with_priority(page_index, target_width, true, 0)
+    }
+
+    pub fn render_full_page_with_priority(
+        &self,
+        page_index: usize,
+        target_width: u32,
+        high_priority: bool,
+        expected_gen: u64,
+    ) -> io::Result<RenderedPdfBitmap> {
         if page_index >= self.page_count {
             return Err(io::Error::new(io::ErrorKind::NotFound, "Page out of range"));
         }
@@ -350,7 +398,16 @@ impl PdfDocumentHandle {
         let out_w = target_width.clamp(64, 2048);
         let scale = (out_w as f32) / pt_w;
         let out_h = ((pt_h * scale).round() as u32).clamp(64, 4096);
-        self.render_region(page_index, scale, 0.0, 0.0, out_w, out_h)
+        self.render_region_with_priority(
+            page_index,
+            scale,
+            0.0,
+            0.0,
+            out_w,
+            out_h,
+            high_priority,
+            expected_gen,
+        )
     }
 
     pub fn render_region(
@@ -362,18 +419,47 @@ impl PdfDocumentHandle {
         viewport_w: u32,
         viewport_h: u32,
     ) -> io::Result<RenderedPdfBitmap> {
+        self.render_region_with_priority(
+            page_index,
+            scale,
+            viewport_x,
+            viewport_y,
+            viewport_w,
+            viewport_h,
+            true,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_region_with_priority(
+        &self,
+        page_index: usize,
+        scale: f32,
+        viewport_x: f32,
+        viewport_y: f32,
+        viewport_w: u32,
+        viewport_h: u32,
+        high_priority: bool,
+        expected_gen: u64,
+    ) -> io::Result<RenderedPdfBitmap> {
         let (reply_tx, reply_rx) = bounded(1);
-        self.render_tx
-            .send(RenderReq::Region {
-                page_index,
-                scale,
-                viewport_x,
-                viewport_y,
-                viewport_w,
-                viewport_h,
-                reply: reply_tx,
-            })
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "PDF render thread closed"))?;
+        let tx = if high_priority {
+            &self.high_tx
+        } else {
+            &self.low_tx
+        };
+        tx.send(RenderReq::Region {
+            page_index,
+            scale,
+            viewport_x,
+            viewport_y,
+            viewport_w,
+            viewport_h,
+            expected_gen,
+            reply: reply_tx,
+        })
+        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "PDF render thread closed"))?;
         reply_rx
             .recv()
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "PDF render cancelled"))?
@@ -383,14 +469,17 @@ impl PdfDocumentHandle {
         let search_gen = self.search_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let mut st = self.search_state.write();
         st.generation = search_gen;
-        st.hits.clear();
+        for p in &mut st.per_page {
+            p.clear();
+        }
+        st.total_hits = 0;
         st.complete = true;
     }
 
     /// Starts an incremental, parallel, cancelable PDF search:
     /// 1. Extracts & searches `priority_page` FIRST (< 5 ms!) so visible page highlights appear immediately.
-    /// 2. Extracts & searches all remaining pages in parallel with `rayon` in waves, accumulating the
-    ///    exact document-wide total without arbitrary caps!
+    /// 2. Extracts & searches all remaining pages in parallel with `rayon` in waves, storing hits per-page
+    ///    with ZERO `O(P * H)` re-cloning!
     pub fn start_search_async(
         &self,
         query: String,
@@ -403,7 +492,14 @@ impl PdfDocumentHandle {
         {
             let mut st = self.search_state.write();
             st.generation = search_gen;
-            st.hits.clear();
+            if st.per_page.len() != self.page_count {
+                st.per_page = vec![Vec::new(); self.page_count];
+            } else {
+                for p in &mut st.per_page {
+                    p.clear();
+                }
+            }
+            st.total_hits = 0;
             st.complete = query.is_empty() || self.page_count == 0;
         }
         if query.is_empty() || self.page_count == 0 {
@@ -499,13 +595,11 @@ impl PdfDocumentHandle {
                     if st.generation != search_gen {
                         return;
                     }
-                    st.hits = prio_hits.clone();
+                    st.total_hits += prio_hits.len();
+                    st.per_page[prio] = prio_hits;
                 }
 
-                // Phase 2: Parallel search across all pages in waves (document order)
-                let mut per_page_hits: Vec<Vec<PdfSearchHit>> = vec![Vec::new(); total_pages];
-                per_page_hits[prio] = prio_hits;
-
+                // Phase 2: Parallel search across all pages in waves — ZERO cloning of previous pages!
                 let remaining: Vec<usize> = (0..total_pages).filter(|&p| p != prio).collect();
                 const WAVE: usize = 12;
 
@@ -539,24 +633,15 @@ impl PdfDocumentHandle {
                         return;
                     }
 
-                    let mut added_any = false;
+                    let mut st = state_arc.write();
+                    if st.generation != search_gen {
+                        return;
+                    }
                     for (p, h) in results {
                         if !h.is_empty() {
-                            added_any = true;
+                            st.total_hits += h.len();
+                            st.per_page[p] = h;
                         }
-                        per_page_hits[p] = h;
-                    }
-
-                    if added_any {
-                        let mut flat = Vec::new();
-                        for part in &per_page_hits {
-                            flat.extend_from_slice(part);
-                        }
-                        let mut st = state_arc.write();
-                        if st.generation != search_gen {
-                            return;
-                        }
-                        st.hits = flat;
                     }
                 }
 
@@ -575,7 +660,7 @@ impl PdfDocumentHandle {
         if st.generation != search_gen {
             return (0, idx, self.page_count, true);
         }
-        (st.hits.len(), idx, self.page_count, st.complete)
+        (st.total_hits, idx, self.page_count, st.complete)
     }
 
     /// Flat `[x0, y0, x1, y1, isActive, ...]` for every match on `page_index`.
@@ -586,16 +671,15 @@ impl PdfDocumentHandle {
         active_hit_index: i32,
     ) -> Vec<f32> {
         let st = self.search_state.read();
-        if st.generation != search_gen || st.hits.is_empty() {
+        let p_idx = page_index as usize;
+        if st.generation != search_gen || p_idx >= st.per_page.len() || st.per_page[p_idx].is_empty()
+        {
             return Vec::new();
         }
-        let first = st.hits.partition_point(|h| h.page_index < page_index);
+        let page_offset: usize = st.per_page[..p_idx].iter().map(|v| v.len()).sum();
         let mut out = Vec::new();
-        for (rel_i, hit) in st.hits[first..].iter().enumerate() {
-            if hit.page_index != page_index {
-                break;
-            }
-            let is_active = if (first + rel_i) as i32 == active_hit_index {
+        for (rel_i, hit) in st.per_page[p_idx].iter().enumerate() {
+            let is_active = if (page_offset + rel_i) as i32 == active_hit_index {
                 1.0f32
             } else {
                 0.0f32
@@ -614,25 +698,47 @@ impl PdfDocumentHandle {
     /// Returns `[page_index, x0, y0, x1, y1]` for focal scrolling to `hit_index`.
     pub fn get_search_hit_focus(&self, search_gen: u64, hit_index: usize) -> Option<[f32; 5]> {
         let st = self.search_state.read();
-        if st.generation != search_gen {
+        if st.generation != search_gen || hit_index >= st.total_hits {
             return None;
         }
-        let hit = st.hits.get(hit_index)?;
-        let r = hit.rects.first().copied().unwrap_or([0.0, 0.0, 50.0, 14.0]);
-        Some([hit.page_index as f32, r[0], r[1], r[2], r[3]])
+        let mut rem = hit_index;
+        for part in &st.per_page {
+            if rem < part.len() {
+                let hit = &part[rem];
+                let r = hit.rects.first().copied().unwrap_or([0.0, 0.0, 50.0, 14.0]);
+                return Some([hit.page_index as f32, r[0], r[1], r[2], r[3]]);
+            }
+            rem -= part.len();
+        }
+        None
     }
 
     /// Returns `"pageIndex|snippet"` entries for the collapsible match results list.
     pub fn get_search_hit_snippets(&self, search_gen: u64, start: usize, count: usize) -> Vec<String> {
         let st = self.search_state.read();
-        if st.generation != search_gen || start >= st.hits.len() {
+        if st.generation != search_gen || start >= st.total_hits || count == 0 {
             return Vec::new();
         }
-        let end = start.saturating_add(count).min(st.hits.len());
-        st.hits[start..end]
-            .iter()
-            .map(|h| format!("{}|{}", h.page_index, h.snippet))
-            .collect()
+        let mut out = Vec::with_capacity(count.min(st.total_hits - start));
+        let mut skipped = 0usize;
+        for part in &st.per_page {
+            if out.len() >= count {
+                break;
+            }
+            if skipped + part.len() <= start {
+                skipped += part.len();
+                continue;
+            }
+            let local_start = start.saturating_sub(skipped);
+            for hit in &part[local_start..] {
+                out.push(format!("{}|{}", hit.page_index, hit.snippet));
+                if out.len() >= count {
+                    break;
+                }
+            }
+            skipped += part.len();
+        }
+        out
     }
 }
 
@@ -640,7 +746,10 @@ impl Drop for PdfDocumentHandle {
     fn drop(&mut self) {
         self.doc_closed.store(true, Ordering::Release);
         self.search_gen.fetch_add(1, Ordering::AcqRel);
-        let _ = self.render_tx.try_send(RenderReq::Shutdown);
+        self.render_gen.fetch_add(1, Ordering::AcqRel);
+        for _ in 0..2 {
+            let _ = self.high_tx.try_send(RenderReq::Shutdown);
+        }
     }
 }
 
@@ -696,22 +805,9 @@ fn render_region_with_cache<'a>(
 
     let rw = pixmap.width() as u32;
     let rh = pixmap.height() as u32;
-    let raw_premul = pixmap.data_as_u8_slice();
-    let mut rgba = vec![255u8; (rw as usize) * (rh as usize) * 4];
-    for (dst, src) in rgba.chunks_exact_mut(4).zip(raw_premul.chunks_exact(4)) {
-        let a = src[3];
-        if a == 255 {
-            dst.copy_from_slice(src);
-        } else if a == 0 {
-            dst.copy_from_slice(&[255, 255, 255, 255]);
-        } else {
-            let af = a as u16;
-            dst[0] = ((src[0] as u16 * 255) / af).min(255) as u8;
-            dst[1] = ((src[1] as u16 * 255) / af).min(255) as u8;
-            dst[2] = ((src[2] as u16 * 255) / af).min(255) as u8;
-            dst[3] = 255;
-        }
-    }
+    // TargetInit::Clear(WHITE) produces opaque premultiplied RGBA8888, which matches Android
+    // Bitmap.Config.ARGB_8888 natively — no pixel-by-pixel un-premultiplication loop needed!
+    let rgba = pixmap.data_as_u8_slice().to_vec();
 
     Ok(RenderedPdfBitmap {
         width: rw,

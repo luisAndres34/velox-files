@@ -2,12 +2,13 @@ package com.velox.files.ui
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapShader
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Paint
-import android.graphics.Path
-import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.text.TextPaint
 import android.text.TextUtils
@@ -99,13 +100,9 @@ class FastFileRowView(context: Context) : View(context) {
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
     }
-    private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
-
     // Pre-allocated geometry objects (zero allocation in onDraw)
     private val iconRect = RectF()
     private val badgeRect = RectF()
-    private val bmpSrcRect = Rect()
-    private val clipPath = Path()
 
     // Bound row state
     private var rawTitle: String = ""
@@ -186,9 +183,41 @@ class FastFileRowView(context: Context) : View(context) {
         invalidate()
     }
 
+    private val thumbShaderPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val thumbMatrix = Matrix()
+    private var shaderBitmap: Bitmap? = null
+
+    private fun updateThumbShader() {
+        val bmp = thumbnail
+        if (bmp == null || bmp.isRecycled || iconRect.width() <= 0f) {
+            thumbShaderPaint.shader = null
+            shaderBitmap = null
+            return
+        }
+        val bw = bmp.width.toFloat().coerceAtLeast(1f)
+        val bh = bmp.height.toFloat().coerceAtLeast(1f)
+        val side = minOf(bw, bh)
+        val sx = (bw - side) * 0.5f
+        val sy = (bh - side) * 0.5f
+        val scale = iconRect.width() / side
+        val shader = if (shaderBitmap === bmp && thumbShaderPaint.shader != null) {
+            thumbShaderPaint.shader as BitmapShader
+        } else {
+            shaderBitmap = bmp
+            BitmapShader(bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).also {
+                thumbShaderPaint.shader = it
+            }
+        }
+        thumbMatrix.setTranslate(-sx, -sy)
+        thumbMatrix.postScale(scale, scale)
+        thumbMatrix.postTranslate(iconRect.left, iconRect.top)
+        shader.setLocalMatrix(thumbMatrix)
+    }
+
     fun setThumbnailIfMatching(fullPath: String, bmp: Bitmap) {
         if (this.boundFullPath == fullPath) {
             this.thumbnail = bmp
+            updateThumbShader()
             invalidate()
         }
     }
@@ -204,8 +233,16 @@ class FastFileRowView(context: Context) : View(context) {
         val avail = (viewWidth - textLeft - rightReserved).coerceAtLeast(48f * density)
         if (avail != lastEllipsizeWidth || ellipsizedTitle.isEmpty()) {
             lastEllipsizeWidth = avail
-            ellipsizedTitle = TextUtils.ellipsize(rawTitle, titlePaint, avail, TextUtils.TruncateAt.END)
-            ellipsizedSubtitle = TextUtils.ellipsize(rawSubtitle, subtitlePaint, avail, TextUtils.TruncateAt.END)
+            ellipsizedTitle = if (titlePaint.measureText(rawTitle) <= avail) {
+                rawTitle
+            } else {
+                TextUtils.ellipsize(rawTitle, titlePaint, avail, TextUtils.TruncateAt.END)
+            }
+            ellipsizedSubtitle = if (subtitlePaint.measureText(rawSubtitle) <= avail) {
+                rawSubtitle
+            } else {
+                TextUtils.ellipsize(rawSubtitle, subtitlePaint, avail, TextUtils.TruncateAt.END)
+            }
         }
     }
 
@@ -218,8 +255,7 @@ class FastFileRowView(context: Context) : View(context) {
         super.onSizeChanged(w, h, oldw, oldh)
         val iconTop = (h - iconSize) * 0.5f
         iconRect.set(padH, iconTop, padH + iconSize, iconTop + iconSize)
-        clipPath.reset()
-        clipPath.addRoundRect(iconRect, iconRadius, iconRadius, Path.Direction.CW)
+        updateThumbShader()
         recomputeEllipsis(w)
     }
 
@@ -231,19 +267,13 @@ class FastFileRowView(context: Context) : View(context) {
             canvas.drawRect(0f, 0f, w, h, bgSelectedPaint)
         }
 
-        // Left icon or decoded thumbnail
+        // Left icon or decoded thumbnail (BitmapShader avoids HWUI clipPath stencil overhead!)
         val bmp = thumbnail
         if (bmp != null && !bmp.isRecycled) {
-            val save = canvas.save()
-            canvas.clipPath(clipPath)
-            val bw = bmp.width
-            val bh = bmp.height
-            val side = minOf(bw, bh)
-            val sx = (bw - side) / 2
-            val sy = (bh - side) / 2
-            bmpSrcRect.set(sx, sy, sx + side, sy + side)
-            canvas.drawBitmap(bmp, bmpSrcRect, iconRect, bitmapPaint)
-            canvas.restoreToCount(save)
+            if (shaderBitmap !== bmp || thumbShaderPaint.shader == null) {
+                updateThumbShader()
+            }
+            canvas.drawRoundRect(iconRect, iconRadius, iconRadius, thumbShaderPaint)
         } else {
             iconBgPaint.color = categoryColor(category, isDir)
             canvas.drawRoundRect(iconRect, iconRadius, iconRadius, iconBgPaint)

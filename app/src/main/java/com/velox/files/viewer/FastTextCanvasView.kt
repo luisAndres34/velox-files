@@ -50,11 +50,24 @@ class FastTextCanvasView(context: Context) : View(context) {
 
     var onSingleTap: (() -> Unit)? = null
 
-    // Single-line wrapped segment cache so dragging through huge wrapped lines stays 120 FPS
-    private var cachedSegLineNum: Long = -1L
+    // 96-entry LRU wrapped-segment cache keyed by lineNum for current (textAreaWidth, textSize)
     private var cachedSegAreaWidth: Float = -1f
     private var cachedSegTextSize: Float = -1f
-    private var cachedSegs: IntArray = IntArray(0)
+    private val wrapSegLru = object : LinkedHashMap<Long, IntArray>(96, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, IntArray>?): Boolean = size > 96
+    }
+
+    // Cached highlight array so onDraw doesn't hit JNI every single frame during scrolling
+    private var hlCachedGen: Long = -1L
+    private var hlCachedActiveIdx: Int = -2
+    private var hlCachedFirstRow: Long = -1L
+    private var hlCachedVisCount: Int = -1
+    private var hlCachedArray: LongArray? = null
+
+    // Precomputed hex column widths & zero-alloc hex offset buffer
+    private var hexOffsetColW: Float = 0f
+    private var hexDataColW: Float = 0f
+    private val hexOffsetChars = CharArray(8)
 
     // Cached viewport window
     private var cachedStartLine: Long = -1L
@@ -99,7 +112,7 @@ class FastTextCanvasView(context: Context) : View(context) {
                 val focusedLine = scrollLine + (detector.focusY / oldLineH)
                 fontSizeSp = (fontSizeSp * detector.scaleFactor).coerceIn(8.5f, 26f)
                 applyFontMetrics()
-                cachedSegLineNum = -1L
+                wrapSegLru.clear()
                 if (!hexMode && wordWrap) {
                     val topLine = floor(scrollLine).toLong().coerceIn(0L, (totalLines - 1L).coerceAtLeast(0L))
                     val segCount = (getWrappedSegmentsForLine(topLine, currentTextAreaWidth()).size / 2).coerceAtLeast(1)
@@ -207,6 +220,8 @@ class FastTextCanvasView(context: Context) : View(context) {
         hexAsciiPaint.textSize = px
         val fm = codeTextPaint.fontMetrics
         lineHeightPx = (fm.descent - fm.ascent + 5f * density).coerceAtLeast(14f * density)
+        hexOffsetColW = gutterTextPaint.measureText("00000000  ")
+        hexDataColW = codeTextPaint.measureText("FF FF FF FF FF FF FF FF  FF FF FF FF FF FF FF FF ")
     }
 
     fun bindDocument(docId: Long, fileSize: Long, totalLines: Long, hexMode: Boolean) {
@@ -250,7 +265,7 @@ class FastTextCanvasView(context: Context) : View(context) {
         this.wordWrap = enabled
         this.wrapSubLineOffset = 0.0
         this.scrollLine = floor(this.scrollLine)
-        this.cachedSegLineNum = -1L
+        this.wrapSegLru.clear()
         if (enabled) scrollXOffset = 0f
         invalidate()
     }
@@ -260,6 +275,7 @@ class FastTextCanvasView(context: Context) : View(context) {
     fun setSearchHighlights(searchGen: Long, activeHitIdx: Int) {
         this.activeSearchGen = searchGen
         this.activeHitIndex = activeHitIdx
+        this.hlCachedGen = -1L
         invalidate()
     }
 
@@ -405,7 +421,9 @@ class FastTextCanvasView(context: Context) : View(context) {
         cachedLines = emptyArray()
         cachedHexStartRow = -1L
         cachedHexBytes = ByteArray(0)
-        cachedSegLineNum = -1L
+        wrapSegLru.clear()
+        hlCachedGen = -1L
+        hlCachedArray = null
     }
 
     private fun currentTextAreaWidth(): Float {
@@ -456,18 +474,15 @@ class FastTextCanvasView(context: Context) : View(context) {
     }
 
     private fun getWrappedSegmentsForLine(lineNum: Long, textAreaWidth: Float): IntArray {
-        if (cachedSegLineNum == lineNum &&
-            cachedSegAreaWidth == textAreaWidth &&
-            cachedSegTextSize == codeTextPaint.textSize
-        ) {
-            return cachedSegs
+        if (cachedSegAreaWidth != textAreaWidth || cachedSegTextSize != codeTextPaint.textSize) {
+            wrapSegLru.clear()
+            cachedSegAreaWidth = textAreaWidth
+            cachedSegTextSize = codeTextPaint.textSize
         }
+        wrapSegLru[lineNum]?.let { return it }
         val line = ensureLineInCache(lineNum)
         val segs = computeWrappedSegments(line, textAreaWidth)
-        cachedSegLineNum = lineNum
-        cachedSegAreaWidth = textAreaWidth
-        cachedSegTextSize = codeTextPaint.textSize
-        cachedSegs = segs
+        wrapSegLru[lineNum] = segs
         return segs
     }
 
@@ -611,9 +626,22 @@ class FastTextCanvasView(context: Context) : View(context) {
             cachedStartLine = fetchStart
         }
 
-        // Fetch exact substring highlight spans for visible lines in O(log N)
+        // Fetch exact substring highlight spans for visible lines in O(log N), cached across frames
         val highlights = if (activeSearchGen != 0L) {
-            VeloxNative.getTextLineHighlights(docId, activeSearchGen, firstRow, visCount, activeHitIndex)
+            if (hlCachedGen != activeSearchGen ||
+                hlCachedActiveIdx != activeHitIndex ||
+                hlCachedFirstRow != firstRow ||
+                hlCachedVisCount != visCount
+            ) {
+                hlCachedArray = VeloxNative.getTextLineHighlights(
+                    docId, activeSearchGen, firstRow, visCount, activeHitIndex
+                )
+                hlCachedGen = activeSearchGen
+                hlCachedActiveIdx = activeHitIndex
+                hlCachedFirstRow = firstRow
+                hlCachedVisCount = visCount
+            }
+            hlCachedArray
         } else null
 
         val textAreaLeft = gutterWidth + 8f * density
@@ -723,11 +751,7 @@ class FastTextCanvasView(context: Context) : View(context) {
             if (idx !in cachedLines.indices) break
             val line = cachedLines[idx]
 
-            val segs = if (lineNum == firstRow) {
-                getWrappedSegmentsForLine(lineNum, textAreaWidth)
-            } else {
-                computeWrappedSegments(line, textAreaWidth)
-            }
+            val segs = getWrappedSegmentsForLine(lineNum, textAreaWidth)
             val segCount = (segs.size / 2).coerceAtLeast(1)
             val firstSeg = if (lineNum == firstRow) startSubInt.coerceIn(0, segCount - 1) else 0
 
@@ -817,8 +841,8 @@ class FastTextCanvasView(context: Context) : View(context) {
 
         gutterTextPaint.textAlign = Paint.Align.LEFT
         val padL = 8f * density
-        val offsetColW = gutterTextPaint.measureText("00000000  ")
-        val hexColX = padL + offsetColW
+        val hexColX = padL + hexOffsetColW
+        val asciiX = hexColX + hexDataColW
 
         for (i in 0 until visCount) {
             val row = firstRow + i
@@ -828,8 +852,13 @@ class FastTextCanvasView(context: Context) : View(context) {
                 canvas.drawRect(0f, topY, w, topY + lineHeightPx, highlightRowPaint)
             }
             val byteOff = row * 16L
+            for (d in 0 until 8) {
+                hexOffsetChars[7 - d] = hexChars[((byteOff ushr (d * 4)) and 0xFL).toInt()]
+            }
             canvas.drawText(
-                String.format("%08X", byteOff),
+                hexOffsetChars,
+                0,
+                8,
                 padL,
                 topY + baselineOffset,
                 gutterTextPaint
@@ -851,16 +880,14 @@ class FastTextCanvasView(context: Context) : View(context) {
                 }
                 if (b == 7) hexLineBuilder.append(' ')
             }
-            val hexStr = hexLineBuilder.toString()
-            canvas.drawText(hexStr, hexColX, topY + baselineOffset, codeTextPaint)
+            canvas.drawText(hexLineBuilder, 0, hexLineBuilder.length, hexColX, topY + baselineOffset, codeTextPaint)
 
             hexLineBuilder.setLength(0)
             for (b in 0 until rowLen) {
                 val c = cachedHexBytes[relByte + b].toInt() and 0xFF
                 hexLineBuilder.append(if (c in 32..126) c.toChar() else '.')
             }
-            val asciiX = hexColX + codeTextPaint.measureText("FF FF FF FF FF FF FF FF  FF FF FF FF FF FF FF FF ")
-            canvas.drawText(hexLineBuilder.toString(), asciiX, topY + baselineOffset, hexAsciiPaint)
+            canvas.drawText(hexLineBuilder, 0, hexLineBuilder.length, asciiX, topY + baselineOffset, hexAsciiPaint)
         }
     }
 }

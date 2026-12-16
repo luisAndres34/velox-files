@@ -106,6 +106,39 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
     private var spaceJob: Job? = null
     private var lastKnownFreeBytes: Long = -1L
 
+    // 3-slot LRU cache of recent directory sessions for 0 ms Back/Up navigation
+    private data class CachedDirSession(
+        val sessionId: Long,
+        val watchId: Long,
+        val watchEpoch: Long,
+        val sortMode: Int,
+        val sortDescending: Boolean,
+        val foldersFirst: Boolean,
+        val showHidden: Boolean
+    )
+    private val recentSessions = object : LinkedHashMap<String, CachedDirSession>(4, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedDirSession>): Boolean {
+            if (size > 3) {
+                val old = eldest.value
+                if (old.sessionId != 0L && old.sessionId != sessionId) {
+                    VeloxNative.closeDirectory(old.sessionId)
+                }
+                if (old.watchId != 0L && old.watchId != watchId) {
+                    VeloxNative.stopWatch(old.watchId)
+                }
+                return true
+            }
+            return false
+        }
+    }
+
+    // Conflated non-overlapping viewport statx state (prevents piling Dispatchers.IO calls at 120 Hz)
+    private var lastStatSession: Long = -1L
+    private var lastStatFirst: Int = -1
+    private var lastStatLast: Int = -1
+    private var pendingStatFirst: Int = -1
+    private var pendingStatCount: Int = 0
+
     private var sortMode: Int = VeloxNative.SORT_NAME
     private var sortDescending: Boolean = false
     private var foldersFirst: Boolean = true
@@ -174,6 +207,11 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
             VeloxNative.closeDirectory(sessionId)
             sessionId = 0L
         }
+        for (cached in recentSessions.values) {
+            if (cached.watchId != 0L) VeloxNative.stopWatch(cached.watchId)
+            if (cached.sessionId != 0L) VeloxNative.closeDirectory(cached.sessionId)
+        }
+        recentSessions.clear()
         super.onDestroy()
     }
 
@@ -752,9 +790,91 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
         statJob?.cancel()
         watchJob?.cancel()
 
+        // Park current session into 3-slot LRU cache before switching folders (for 0 ms Back/Up!)
+        if (!preserveScroll && sessionId != 0L && currentPath.isNotEmpty() && currentPath != path) {
+            val prevCached = recentSessions.put(
+                currentPath,
+                CachedDirSession(
+                    sessionId = sessionId,
+                    watchId = watchId,
+                    watchEpoch = lastWatchEpoch,
+                    sortMode = sortMode,
+                    sortDescending = sortDescending,
+                    foldersFirst = foldersFirst,
+                    showHidden = showHidden
+                )
+            )
+            if (prevCached != null && prevCached.sessionId != sessionId) {
+                VeloxNative.closeDirectory(prevCached.sessionId)
+                if (prevCached.watchId != 0L) VeloxNative.stopWatch(prevCached.watchId)
+            }
+            sessionId = 0L
+            watchId = 0L
+        } else if (preserveScroll) {
+            // Explicit refresh invalidates any cached copy of this path
+            recentSessions.remove(path)?.let { stale ->
+                if (stale.sessionId != sessionId && stale.sessionId != 0L) {
+                    VeloxNative.closeDirectory(stale.sessionId)
+                }
+                if (stale.watchId != watchId && stale.watchId != 0L) {
+                    VeloxNative.stopWatch(stale.watchId)
+                }
+            }
+        }
+
         // Update UI chrome immediately so folder navigation feels instantaneous
         titleText.text = friendlyFolderTitle(path)
         rebuildBreadcrumbs(path)
+
+        // 0 ms LRU hit when returning to a recent folder whose inotify epoch and sort/hidden match!
+        val cachedHit = if (!preserveScroll) recentSessions.remove(path) else null
+        if (cachedHit != null) {
+            val watchUnchanged = cachedHit.watchId != 0L &&
+                VeloxNative.getWatchEpoch(cachedHit.watchId) == cachedHit.watchEpoch
+            val sameParams = cachedHit.sortMode == sortMode &&
+                cachedHit.sortDescending == sortDescending &&
+                cachedHit.foldersFirst == foldersFirst &&
+                cachedHit.showHidden == showHidden
+            val cachedStats = if (watchUnchanged && sameParams) {
+                VeloxNative.getDirectoryStats(cachedHit.sessionId)
+            } else null
+
+            if (cachedStats != null) {
+                currentPath = path
+                sessionId = cachedHit.sessionId
+                watchId = cachedHit.watchId
+                lastWatchEpoch = cachedHit.watchEpoch
+                lastStatSession = -1L
+
+                val totalCount = cachedStats[0].toInt()
+                val visibleCount = cachedStats[1].toInt()
+                val scanMicros = cachedStats[2]
+                val sortMicros = cachedStats[3]
+                val rev = cachedStats.getOrElse(4) { 1L }
+                val isComplete = cachedStats.getOrElse(5) { 1L } == 1L
+
+                val q = searchInput.text?.toString()?.trim().orEmpty()
+                val finalVisible = if (!globalSearchMode && q.isNotEmpty()) {
+                    VeloxNative.sortAndFilterDirectory(sessionId, sortMode, sortDescending, foldersFirst, q)
+                } else visibleCount
+
+                adapter.attachDirectorySession(sessionId, currentPath, finalVisible)
+                layoutManager.scrollToPosition(0)
+                emptyText.visibility = if (finalVisible == 0 && isComplete) View.VISIBLE else View.GONE
+                progressBar.visibility = if (isComplete) View.GONE else View.VISIBLE
+                updateHeaderCounts(totalCount, isComplete, scanMicros, sortMicros)
+                updateSelectionBar()
+                scrollHideController.show()
+                triggerLazyStatForVisible()
+                startWatchLoop()
+                if (!isComplete) startProgressivePoll(sessionId, rev)
+                return
+            } else {
+                VeloxNative.closeDirectory(cachedHit.sessionId)
+                if (cachedHit.watchId != 0L) VeloxNative.stopWatch(cachedHit.watchId)
+            }
+        }
+
         progressBar.visibility = View.VISIBLE
 
         openDirJob = lifecycleScope.launch {
@@ -920,13 +1040,28 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
         val count = (last - first + 1).coerceAtLeast(16)
         val activeSession = sessionId
 
-        statJob?.cancel()
+        if (activeSession == lastStatSession && first == lastStatFirst && last == lastStatLast) {
+            return
+        }
+        lastStatSession = activeSession
+        lastStatFirst = first
+        lastStatLast = last
+        pendingStatFirst = first
+        pendingStatCount = count
+
+        // Conflated non-overlapping worker: never stacks overlapping statVisibleWindow calls on Dispatchers.IO
+        if (statJob?.isActive == true) return
         statJob = lifecycleScope.launch {
-            val newlyStatted = withContext(Dispatchers.IO) {
-                VeloxNative.statVisibleWindow(activeSession, first, count, 18)
-            }
-            if (newlyStatted > 0 && activeSession == sessionId && !adapter.isGlobalMode()) {
-                adapter.refreshCurrentWindow(first, count)
+            while (isActive && sessionId == activeSession && pendingStatFirst >= 0) {
+                val reqFirst = pendingStatFirst
+                val reqCount = pendingStatCount
+                pendingStatFirst = -1
+                val newlyStatted = withContext(Dispatchers.IO) {
+                    VeloxNative.statVisibleWindow(activeSession, reqFirst, reqCount, 18)
+                }
+                if (newlyStatted > 0 && activeSession == sessionId && !adapter.isGlobalMode()) {
+                    adapter.refreshCurrentWindow(reqFirst, reqCount)
+                }
             }
         }
     }

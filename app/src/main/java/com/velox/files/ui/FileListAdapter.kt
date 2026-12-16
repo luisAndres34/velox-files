@@ -6,6 +6,8 @@ import com.velox.files.nativecore.GlobalSearchItem
 import com.velox.files.nativecore.VeloxNative
 import com.velox.files.nativecore.WindowRecordReader
 import com.velox.files.util.Formatters
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 /**
  * Zero-Copy RecyclerView Adapter reading directly out of Rust's double-buffered `DirectByteBuffer`
@@ -29,6 +31,9 @@ class FileListAdapter(
     private var currentDirPath: String = ""
     private var itemCountCached: Int = 0
     private val reader = WindowRecordReader()
+    // Single reusable ART-owned DirectByteBuffer (zero allocateDirect/Cleaner churn on scroll)
+    private var reusableWindowBuf: ByteBuffer =
+        ByteBuffer.allocateDirect(64 * 1024).order(ByteOrder.LITTLE_ENDIAN)
 
     // Global Tantivy search results mode
     private var globalMode: Boolean = false
@@ -38,7 +43,14 @@ class FileListAdapter(
     var selectionMode: Boolean = false
         private set
 
-    class RowHolder(val rowView: FastFileRowView) : RecyclerView.ViewHolder(rowView)
+    class RowHolder(val rowView: FastFileRowView) : RecyclerView.ViewHolder(rowView) {
+        var boundEntryId: Int = -1
+        var boundIsDir: Boolean = false
+        var boundCategory: Int = VeloxNative.CAT_BINARY
+        var boundName: String = ""
+        var boundFullPath: String = ""
+        var boundIsGlobal: Boolean = false
+    }
 
     fun attachDirectorySession(newSessionId: Long, dirPath: String, visibleCount: Int) {
         globalMode = false
@@ -97,18 +109,9 @@ class FileListAdapter(
 
     fun selectAllVisible() {
         if (globalMode || sessionId == 0L || itemCountCached <= 0) return
-        val tempReader = WindowRecordReader()
-        var pos = 0
-        while (pos < itemCountCached) {
-            val buf = VeloxNative.getVisibleWindowBuffer(sessionId, pos, WINDOW_SIZE) ?: break
-            tempReader.attach(buf, pos)
-            val count = tempReader.rowCount
-            if (count <= 0) break
-            val end = (pos + count).coerceAtMost(itemCountCached)
-            for (p in pos until end) {
-                selectedIds.add(tempReader.entryId(p - pos))
-            }
-            pos = end
+        val ids = VeloxNative.getAllVisibleEntryIds(sessionId) ?: return
+        for (id in ids) {
+            selectedIds.add(id)
         }
         selectionMode = selectedIds.isNotEmpty()
         notifyDataSetChanged()
@@ -133,8 +136,17 @@ class FileListAdapter(
             return
         }
         val start = (position - 16).coerceAtLeast(0)
-        val buf = VeloxNative.getVisibleWindowBuffer(sessionId, start, WINDOW_SIZE)
-        reader.attach(buf, start)
+        var written = VeloxNative.fillVisibleWindowBuffer(sessionId, start, WINDOW_SIZE, reusableWindowBuf)
+        if (written < 0) {
+            val needed = (-written).coerceAtLeast(64 * 1024)
+            reusableWindowBuf = ByteBuffer.allocateDirect((needed * 3) / 2).order(ByteOrder.LITTLE_ENDIAN)
+            written = VeloxNative.fillVisibleWindowBuffer(sessionId, start, WINDOW_SIZE, reusableWindowBuf)
+        }
+        if (written > 0) {
+            reader.attach(reusableWindowBuf, start)
+        } else {
+            reader.attach(null, 0)
+        }
     }
 
     override fun getItemCount(): Int = if (globalMode) globalItems.size else itemCountCached
@@ -146,7 +158,27 @@ class FileListAdapter(
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
         }
-        return RowHolder(view)
+        val holder = RowHolder(view)
+        view.setOnClickListener {
+            if (holder.boundFullPath.isEmpty()) return@setOnClickListener
+            if (!holder.boundIsGlobal && selectionMode) {
+                toggleSelection(holder.boundEntryId)
+            } else {
+                callbacks.onEntryClick(
+                    holder.boundEntryId,
+                    holder.boundIsDir,
+                    holder.boundCategory,
+                    holder.boundName,
+                    holder.boundFullPath
+                )
+            }
+        }
+        view.setOnLongClickListener {
+            if (holder.boundIsGlobal || holder.boundFullPath.isEmpty()) return@setOnLongClickListener false
+            callbacks.onEntryLongClick(holder.boundEntryId, holder.boundFullPath)
+            true
+        }
+        return holder
     }
 
     override fun onBindViewHolder(holder: RowHolder, position: Int) {
@@ -158,6 +190,13 @@ class FileListAdapter(
             val cachedThumb = if (!item.isDir && item.category == VeloxNative.CAT_IMAGE) {
                 ThumbnailLoader.getCached(item.path)
             } else null
+
+            holder.boundEntryId = position
+            holder.boundIsDir = item.isDir
+            holder.boundCategory = item.category
+            holder.boundName = item.name
+            holder.boundFullPath = item.path
+            holder.boundIsGlobal = true
 
             holder.rowView.bind(
                 entryId = position,
@@ -179,10 +218,6 @@ class FileListAdapter(
                     holder.rowView.setThumbnailIfMatching(loadedPath, bmp)
                 }
             }
-            holder.rowView.setOnClickListener {
-                callbacks.onEntryClick(position, item.isDir, item.category, item.name, item.path)
-            }
-            holder.rowView.setOnLongClickListener(null)
             return
         }
 
@@ -202,6 +237,13 @@ class FileListAdapter(
         val statState = reader.statState(local)
         val flags = reader.flags(local)
         val isDir = reader.isDirLike(local)
+
+        holder.boundEntryId = entryId
+        holder.boundIsDir = isDir
+        holder.boundCategory = category
+        holder.boundName = name
+        holder.boundFullPath = fullPath
+        holder.boundIsGlobal = false
 
         val cachedThumb = if (!isDir && category == VeloxNative.CAT_IMAGE) {
             ThumbnailLoader.getCached(fullPath)
@@ -226,18 +268,6 @@ class FileListAdapter(
             ThumbnailLoader.requestThumbnail(fullPath) { loadedPath, bmp ->
                 holder.rowView.setThumbnailIfMatching(loadedPath, bmp)
             }
-        }
-
-        holder.rowView.setOnClickListener {
-            if (selectionMode) {
-                toggleSelection(entryId)
-            } else {
-                callbacks.onEntryClick(entryId, isDir, category, name, fullPath)
-            }
-        }
-        holder.rowView.setOnLongClickListener {
-            callbacks.onEntryLongClick(entryId, fullPath)
-            true
         }
     }
 }

@@ -7,7 +7,7 @@
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use std::collections::HashMap;
-use std::io::{Cursor, Read};
+use std::io::{BufReader, Cursor, Read};
 
 #[derive(Debug, Clone, Default)]
 pub struct XlsxSheetLayoutMeta {
@@ -17,6 +17,8 @@ pub struct XlsxSheetLayoutMeta {
     pub col_widths: HashMap<u32, f32>,
     /// Row index (0-based) -> height in points.
     pub row_heights: HashMap<u32, f32>,
+    /// Merged cell ranges `[r0, c0, r1, c1]` (0-based inclusive).
+    pub merged_regions: Vec<[u32; 4]>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -300,20 +302,53 @@ fn normalize_rel_target(base_dir: &str, raw: &str) -> String {
     parts.join("/")
 }
 
-/// Parses `<sheetViews><pane>`, `<cols>`, and `<row ht="...">` for a single `.xlsx` sheet XML
-/// using case-insensitive ZIP path resolution.
+fn parse_a1_cell_ref(s: &str) -> Option<(u32, u32)> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut col = 0u32;
+    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+        let ch = bytes[i].to_ascii_uppercase();
+        col = col.checked_mul(26)?.checked_add((ch - b'A') as u32 + 1)?;
+        i += 1;
+    }
+    if col == 0 || i >= bytes.len() {
+        return None;
+    }
+    let row: u32 = s[i..].parse().ok()?;
+    if row == 0 {
+        return None;
+    }
+    Some((row - 1, col - 1))
+}
+
+fn parse_merge_ref(ref_str: &str) -> Option<[u32; 4]> {
+    let (a, b) = ref_str.split_once(':')?;
+    let (r0, c0) = parse_a1_cell_ref(a.trim())?;
+    let (r1, c1) = parse_a1_cell_ref(b.trim())?;
+    Some([r0.min(r1), c0.min(c1), r0.max(r1), c0.max(c1)])
+}
+
+/// Streams `<sheetViews><pane>`, `<cols>`, `<row ht="...">`, and `<mergeCell ref="..."/>`
+/// directly from the ZIP entry in a single bounded pass (zero 64 MB Vec<u8> allocation).
 pub fn parse_xlsx_sheet_layout(zip_bytes: &[u8], sheet_xml_path: &str) -> XlsxSheetLayoutMeta {
     let mut out = XlsxSheetLayoutMeta::default();
     let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(zip_bytes)) else {
         return out;
     };
-    // Cap XML scan at 64 MB to remain zip-bomb safe
-    let Some(xml) = read_zip_entry_ci(&mut archive, sheet_xml_path, 64 * 1024 * 1024) else {
+    let exact = if archive.by_name(sheet_xml_path).is_ok() {
+        sheet_xml_path.to_string()
+    } else if let Some(found) = find_zip_entry_name_ci(&archive, sheet_xml_path) {
+        found
+    } else {
         return out;
     };
-
-    let mut r = Reader::from_reader(xml.as_slice());
-    let mut eb = Vec::new();
+    let Ok(zip_file) = archive.by_name(&exact) else {
+        return out;
+    };
+    // Cap streamed XML scan at 64 MB to remain zip-bomb safe without allocating 64 MB in RAM
+    let reader = BufReader::with_capacity(64 * 1024, zip_file.take(64 * 1024 * 1024));
+    let mut r = Reader::from_reader(reader);
+    let mut eb = Vec::with_capacity(1024);
 
     loop {
         match r.read_event_into(&mut eb) {
@@ -375,6 +410,16 @@ pub fn parse_xlsx_sheet_layout(zip_bytes: &[u8], sheet_xml_path: &str) -> XlsxSh
                         }
                         if row_1 >= 1 && ht > 4.0 && out.row_heights.len() < 200_000 {
                             out.row_heights.insert(row_1 - 1, (ht * 1.45).clamp(20.0, 260.0));
+                        }
+                    }
+                    "mergeCell" => {
+                        for a in e.attributes().flatten() {
+                            if a.key.local_name().as_ref() == "ref" {
+                                let val = a.normalized_value(Default::default()).unwrap_or_default();
+                                if let Some(rng) = parse_merge_ref(&val) {
+                                    out.merged_regions.push(rng);
+                                }
+                            }
                         }
                     }
                     _ => {}

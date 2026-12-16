@@ -7,6 +7,7 @@ use parking_lot::{Mutex, RwLock};
 use rayon::prelude::*;
 use skrifa::raw::FontRef;
 use skrifa::MetadataProvider;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -17,6 +18,30 @@ use vello_cpu::{
     Glyph, Image, ImageSource, PixelMetadata, Pixmap, RasterizerSettings, RenderContext,
     RenderMode, RenderSettings, Resources, TargetInit,
 };
+
+const MAX_EMBEDDED_IMAGE_DIM: u32 = 2048;
+
+thread_local! {
+    static VELLO_RESOURCES: RefCell<Resources> = RefCell::new(Resources::new());
+}
+
+/// Pre-parsed SVG tree & pre-extracted `<text>` labels so zoom/pan tiles never re-parse XML.
+#[derive(Debug)]
+pub struct ParsedSvg {
+    pub tree: usvg::Tree,
+    pub labels: Vec<SvgTextLabel>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SvgTextLabel {
+    pub xform: Affine,
+    pub x: f32,
+    pub y: f32,
+    pub text: String,
+    pub font_size_pt: f32,
+    pub bold: bool,
+    pub argb: u32,
+}
 
 pub const DEFAULT_PAGE_GAP_PT: f32 = 12.0;
 
@@ -168,6 +193,10 @@ pub struct OfficeSearchState {
 
 pub struct DisplayDocument {
     pub pages: Vec<DisplayPage>,
+    /// Pre-parsed SVGs keyed by `(page_index, op_index)` so zoom/pan tiles never re-parse SVG XML.
+    parsed_svgs: HashMap<(usize, usize), Arc<ParsedSvg>>,
+    /// Optional fast in-memory relayout callback (used by DOCX mobile-reflow toggle without re-unzipping).
+    relayout_fn: Option<Arc<dyn Fn(f32) -> DisplayDocument + Send + Sync>>,
     pub total_height_pt: f32,
     pub max_width_pt: f32,
     pub page_gap_pt: f32,
@@ -182,6 +211,7 @@ impl DisplayDocument {
         let mut y = 0.0f32;
         let mut max_w = 1.0f32;
         let n_pages = pages.len();
+        let mut parsed_svgs = HashMap::new();
         for (i, p) in pages.iter_mut().enumerate() {
             p.y_offset_pt = y;
             max_w = max_w.max(p.width_pt);
@@ -189,9 +219,18 @@ impl DisplayDocument {
             if i + 1 < n_pages {
                 y += page_gap_pt;
             }
+            for (op_idx, op) in p.ops.iter().enumerate() {
+                if let DrawOp::Svg { svg_xml, .. } = op {
+                    if let Some(parsed) = parse_svg_once(svg_xml) {
+                        parsed_svgs.insert((i, op_idx), Arc::new(parsed));
+                    }
+                }
+            }
         }
         Self {
             pages,
+            parsed_svgs,
+            relayout_fn: None,
             total_height_pt: y.max(1.0),
             max_width_pt: max_w,
             page_gap_pt,
@@ -200,6 +239,23 @@ impl DisplayDocument {
             search_cancel: Mutex::new(None),
             search_scanned: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    pub fn with_relayout_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn(f32) -> DisplayDocument + Send + Sync + 'static,
+    {
+        self.relayout_fn = Some(Arc::new(f));
+        self
+    }
+
+    /// Re-layouts an already-parsed document at a new `mobile_width_pt` (0.0 = standard paginated)
+    /// without re-reading disk, re-decrypting, or re-unzipping the OOXML archive!
+    pub fn relayout(&self, mobile_width_pt: f32) -> Option<Arc<DisplayDocument>> {
+        let f = self.relayout_fn.as_ref()?.clone();
+        let mut next = f(mobile_width_pt);
+        next.relayout_fn = Some(f);
+        Some(Arc::new(next))
     }
 
     pub fn page_count(&self) -> usize {
@@ -232,7 +288,16 @@ impl DisplayDocument {
         let scale_x = w as f64 / page.width_pt.max(1.0) as f64;
         let scale_y = h as f64 / page.height_pt.max(1.0) as f64;
         let scale = scale_x.min(scale_y);
-        Some(rasterize_page(page, scale, 0.0, 0.0, w as u16, h as u16))
+        Some(rasterize_page(
+            page_index,
+            page,
+            &self.parsed_svgs,
+            scale,
+            0.0,
+            0.0,
+            w as u16,
+            h as u16,
+        ))
     }
 
     /// Renders a crisp 1:1 viewport region of `page_index` at `scale` (px/pt) starting at `(vx, vy)` px.
@@ -249,7 +314,16 @@ impl DisplayDocument {
         let w = vw.clamp(1, 4096) as u16;
         let h = vh.clamp(1, 4096) as u16;
         let s = (scale as f64).clamp(0.1, 16.0);
-        Some(rasterize_page(page, s, vx as f64, vy as f64, w, h))
+        Some(rasterize_page(
+            page_index,
+            page,
+            &self.parsed_svgs,
+            s,
+            vx as f64,
+            vy as f64,
+            w,
+            h,
+        ))
     }
 
     /// Cancels any active search immediately and bumps generation token.
@@ -563,10 +637,17 @@ fn search_page_text_map(
         .collect();
 
     let mut hits = Vec::new();
-    let mut i = 0usize;
     let nlen = needle.len();
-    while i + nlen <= norm.len() {
-        if norm[i..i + nlen] == *needle {
+    let first_ch = needle[0];
+    let mut i = 0usize;
+    let limit = norm.len() - nlen;
+    while i <= limit {
+        // Fast scan for first character before comparing full slice
+        if norm[i] != first_ch {
+            i += 1;
+            continue;
+        }
+        if nlen == 1 || norm[i + 1..i + nlen] == needle[1..] {
             let boundary_ok = if whole_word {
                 let left_ok = i == 0 || !is_word_char(map.chars[i - 1]);
                 let right_ok = i + nlen >= map.chars.len() || !is_word_char(map.chars[i + nlen]);
@@ -723,13 +804,16 @@ pub fn measure_text_width(family: &str, bold: bool, italic: bool, font_size_pt: 
     RunFontMeasurer::new(&bytes, font_size_pt).measure_str(text)
 }
 
-/// Decodes JPEG/PNG/WebP/GIF/BMP bytes into a premultiplied `vello_cpu::Pixmap` (fast pure-Rust).
+/// Decodes JPEG/PNG/WebP/GIF/BMP bytes into a premultiplied `vello_cpu::Pixmap` (fast pure-Rust),
+/// automatically bounding dimensions to `MAX_EMBEDDED_IMAGE_DIM` (2048 px) so photo-heavy DOCX/PPTX
+/// documents never OOM on mobile devices.
 pub fn decode_raster_to_pixmap(bytes: &[u8]) -> Option<Arc<Pixmap>> {
     let make_pm = |rgba: Vec<u8>, w: u16, h: u16, has_alpha: bool| -> Arc<Pixmap> {
+        let (final_rgba, fw, fh) = downscale_rgba_if_needed(rgba, w as u32, h as u32, MAX_EMBEDDED_IMAGE_DIM);
         Arc::new(Pixmap::from_parts(
-            rgba,
-            w,
-            h,
+            final_rgba,
+            fw as u16,
+            fh as u16,
             PixelMetadata {
                 may_have_transparency: has_alpha,
                 alpha_type: ImageAlphaType::AlphaPremultiplied,
@@ -826,6 +910,32 @@ pub fn decode_raster_to_pixmap(bytes: &[u8]) -> Option<Arc<Pixmap>> {
     None
 }
 
+fn downscale_rgba_if_needed(rgba: Vec<u8>, w: u32, h: u32, max_dim: u32) -> (Vec<u8>, u32, u32) {
+    if w <= max_dim && h <= max_dim {
+        return (rgba, w, h);
+    }
+    let (dst_w, dst_h) = if w >= h {
+        (max_dim, ((h as u64 * max_dim as u64) / w as u64).max(1) as u32)
+    } else {
+        (((w as u64 * max_dim as u64) / h as u64).max(1) as u32, max_dim)
+    };
+    let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+    let src_stride = (w as usize) * 4;
+    let dst_stride = (dst_w as usize) * 4;
+    for y in 0..dst_h as usize {
+        let sy = (y * h as usize) / dst_h as usize;
+        let src_row = &rgba[sy * src_stride..(sy + 1) * src_stride];
+        let dst_row = &mut out[y * dst_stride..(y + 1) * dst_stride];
+        for x in 0..dst_w as usize {
+            let sx = (x * w as usize) / dst_w as usize;
+            let sp = sx * 4;
+            let dp = x * 4;
+            dst_row[dp..dp + 4].copy_from_slice(&src_row[sp..sp + 4]);
+        }
+    }
+    (out, dst_w, dst_h)
+}
+
 #[inline]
 fn premul_rgba(r: u8, g: u8, b: u8, a: u8) -> [u8; 4] {
     if a == 255 {
@@ -857,7 +967,37 @@ pub fn argb_to_vello(argb: u32) -> AlphaColor<Srgb> {
 // ============================================================================
 
 fn rasterize_page(
+    page_index: usize,
     page: &DisplayPage,
+    parsed_svgs: &HashMap<(usize, usize), Arc<ParsedSvg>>,
+    scale: f64,
+    vx: f64,
+    vy: f64,
+    out_w: u16,
+    out_h: u16,
+) -> Vec<u8> {
+    VELLO_RESOURCES.with(|res_cell| {
+        let mut resources = res_cell.borrow_mut();
+        rasterize_page_with_resources(
+            page_index,
+            page,
+            parsed_svgs,
+            &mut resources,
+            scale,
+            vx,
+            vy,
+            out_w,
+            out_h,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_page_with_resources(
+    page_index: usize,
+    page: &DisplayPage,
+    parsed_svgs: &HashMap<(usize, usize), Arc<ParsedSvg>>,
+    resources: &mut Resources,
     scale: f64,
     vx: f64,
     vy: f64,
@@ -872,7 +1012,6 @@ fn rasterize_page(
             ..RenderSettings::default()
         },
     );
-    let mut resources = Resources::new();
 
     // Base viewport transform: page_pt * scale - (vx, vy)
     let base_xform = Affine::translate((-vx, -vy)) * Affine::scale(scale);
@@ -888,7 +1027,7 @@ fn rasterize_page(
     let cull_max_x = ((vx + out_w as f64) / scale) + 64.0;
     let cull_max_y = ((vy + out_h as f64) / scale) + 64.0;
 
-    for op in &page.ops {
+    for (op_idx, op) in page.ops.iter().enumerate() {
         match op {
             DrawOp::FillRect { x, y, w, h, argb, rx } => {
                 if (*x as f64) > cull_max_x
@@ -1004,6 +1143,43 @@ fn rasterize_page(
                 stroke_width_pt,
                 transform,
             } => {
+                let local_xf = Affine::new(*transform);
+                // Fast 2D viewport culling over path control points before building BezPath
+                let mut p_min_x = f64::INFINITY;
+                let mut p_min_y = f64::INFINITY;
+                let mut p_max_x = f64::NEG_INFINITY;
+                let mut p_max_y = f64::NEG_INFINITY;
+                let mut acc_pt = |px: f64, py: f64| {
+                    let pt = local_xf * Point::new(px, py);
+                    if pt.x < p_min_x { p_min_x = pt.x; }
+                    if pt.x > p_max_x { p_max_x = pt.x; }
+                    if pt.y < p_min_y { p_min_y = pt.y; }
+                    if pt.y > p_max_y { p_max_y = pt.y; }
+                };
+                for cmd in commands {
+                    match *cmd {
+                        PathCmd::MoveTo(x, y) | PathCmd::LineTo(x, y) => acc_pt(x, y),
+                        PathCmd::QuadTo(cx, cy, x, y) => {
+                            acc_pt(cx, cy);
+                            acc_pt(x, y);
+                        }
+                        PathCmd::CurveTo(c1x, c1y, c2x, c2y, x, y) => {
+                            acc_pt(c1x, c1y);
+                            acc_pt(c2x, c2y);
+                            acc_pt(x, y);
+                        }
+                        PathCmd::Close => {}
+                    }
+                }
+                let pad = (*stroke_width_pt as f64).max(2.0);
+                if p_min_x.is_finite()
+                    && (p_min_x - pad > cull_max_x
+                        || p_max_x + pad < cull_min_x
+                        || p_min_y - pad > cull_max_y
+                        || p_max_y + pad < cull_min_y)
+                {
+                    continue;
+                }
                 let mut path = BezPath::new();
                 for cmd in commands {
                     match *cmd {
@@ -1016,7 +1192,7 @@ fn rasterize_page(
                         PathCmd::Close => path.close_path(),
                     }
                 }
-                let xf = base_xform * Affine::new(*transform);
+                let xf = base_xform * local_xf;
                 ctx.set_transform(xf);
                 ctx.set_fill_rule(Fill::NonZero);
                 if let Some(fill) = fill_argb {
@@ -1049,18 +1225,23 @@ fn rasterize_page(
                 if text.is_empty() || ((*argb) >> 24) == 0 {
                     continue;
                 }
-                // Quick vertical culling when transform is identity
+                // Quick 2D culling when transform is identity
                 let is_identity = *transform == [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
                 if is_identity {
                     let top = (*baseline_y - *font_size_pt * 1.2) as f64;
                     let bot = (*baseline_y + *font_size_pt * 0.4) as f64;
-                    if top > cull_max_y || bot < cull_min_y {
+                    let est_right = (*x + (text.len() as f32) * (*font_size_pt) * 1.15) as f64;
+                    if top > cull_max_y
+                        || bot < cull_min_y
+                        || (*x as f64) > cull_max_x
+                        || est_right < cull_min_x
+                    {
                         continue;
                     }
                 }
                 draw_text_run(
                     &mut ctx,
-                    &mut resources,
+                    resources,
                     base_xform * Affine::new(*transform),
                     *x,
                     *baseline_y,
@@ -1097,7 +1278,7 @@ fn rasterize_page(
                 }
                 draw_raster_image(
                     &mut ctx,
-                    &mut resources,
+                    resources,
                     base_xform,
                     *x as f64,
                     *y as f64,
@@ -1121,16 +1302,29 @@ fn rasterize_page(
                 {
                     continue;
                 }
-                draw_svg_via_usvg(
-                    &mut ctx,
-                    &mut resources,
-                    base_xform,
-                    *x as f64,
-                    *y as f64,
-                    *w as f64,
-                    *h as f64,
-                    svg_xml,
-                );
+                if let Some(parsed) = parsed_svgs.get(&(page_index, op_idx)) {
+                    draw_parsed_svg(
+                        &mut ctx,
+                        resources,
+                        base_xform,
+                        *x as f64,
+                        *y as f64,
+                        *w as f64,
+                        *h as f64,
+                        parsed,
+                    );
+                } else {
+                    draw_svg_via_usvg(
+                        &mut ctx,
+                        resources,
+                        base_xform,
+                        *x as f64,
+                        *y as f64,
+                        *w as f64,
+                        *h as f64,
+                        svg_xml,
+                    );
+                }
             }
         }
     }
@@ -1139,7 +1333,7 @@ fn rasterize_page(
     let mut target = Pixmap::new(out_w, out_h);
     ctx.render_with(
         &mut target,
-        &mut resources,
+        resources,
         RasterizerSettings {
             render_mode: RenderMode::OptimizeSpeed,
             target_init: TargetInit::Clear(argb_to_vello(page.bg_argb)),
@@ -1338,6 +1532,200 @@ fn draw_raster_image(
     ctx.set_paint_transform(Affine::translate((tx, ty)) * Affine::scale_non_uniform(sx, sy));
     ctx.fill_rect(&Rect::new(x, y, x + w, y + h));
     ctx.reset_paint_transform();
+}
+
+/// Parses an SVG string once into a reusable `usvg::Tree` + pre-extracted `<text>` labels.
+fn parse_svg_once(svg_xml: &str) -> Option<ParsedSvg> {
+    let opts = usvg::Options::default();
+    let tree = usvg::Tree::from_str(svg_xml, &opts).ok()?;
+    let mut labels = Vec::new();
+    if let Ok(doc) = usvg::roxmltree::Document::parse(svg_xml) {
+        collect_svg_text_labels(doc.root_element(), Affine::IDENTITY, &mut labels);
+    }
+    Some(ParsedSvg { tree, labels })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_parsed_svg(
+    ctx: &mut RenderContext,
+    resources: &mut Resources,
+    base_xform: Affine,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    parsed: &ParsedSvg,
+) {
+    let sz = parsed.tree.size();
+    let sw = sz.width().max(1.0) as f64;
+    let sh = sz.height().max(1.0) as f64;
+    let svg_xform =
+        base_xform * Affine::translate((x, y)) * Affine::scale_non_uniform(w / sw, h / sh);
+
+    render_usvg_group(ctx, parsed.tree.root(), svg_xform, 1.0);
+    for lbl in &parsed.labels {
+        draw_text_run(
+            ctx,
+            resources,
+            svg_xform * lbl.xform,
+            lbl.x,
+            lbl.y,
+            &lbl.text,
+            "sans-serif",
+            lbl.font_size_pt,
+            lbl.bold,
+            false,
+            false,
+            false,
+            lbl.argb,
+        );
+    }
+}
+
+fn collect_svg_text_labels(
+    node: usvg::roxmltree::Node<'_, '_>,
+    parent_xform: Affine,
+    out: &mut Vec<SvgTextLabel>,
+) {
+    let local_xf = node
+        .attribute("transform")
+        .map(parse_svg_transform)
+        .unwrap_or(Affine::IDENTITY);
+    let xf = parent_xform * local_xf;
+
+    if node.tag_name().name() == "text" {
+        let base_x: f32 = parse_svg_len(node.attribute("x"), 11.0).unwrap_or(0.0);
+        let base_y: f32 = parse_svg_len(node.attribute("y"), 11.0).unwrap_or(0.0);
+        let base_fs: f32 = parse_svg_len(node.attribute("font-size"), 11.0).unwrap_or(11.0);
+        let base_bold = node
+            .attribute("font-weight")
+            .map(|w| w == "bold" || w.parse::<u32>().unwrap_or(400) >= 600)
+            .unwrap_or(false);
+        let base_anchor = node.attribute("text-anchor").unwrap_or("start");
+        let base_argb = node
+            .attribute("fill")
+            .and_then(parse_css_hex_argb)
+            .unwrap_or(0xFF333333);
+
+        let has_tspan = node
+            .children()
+            .any(|c| c.is_element() && c.tag_name().name() == "tspan");
+
+        if has_tspan {
+            let mut cur_x = base_x;
+            let mut cur_y = base_y;
+            for child in node.children() {
+                if child.is_element() && child.tag_name().name() == "tspan" {
+                    let t_fs = parse_svg_len(child.attribute("font-size"), base_fs).unwrap_or(base_fs);
+                    let t_bold = child
+                        .attribute("font-weight")
+                        .map(|w| w == "bold" || w.parse::<u32>().unwrap_or(400) >= 600)
+                        .unwrap_or(base_bold);
+                    let t_anchor = child.attribute("text-anchor").unwrap_or(base_anchor);
+                    let t_argb = child
+                        .attribute("fill")
+                        .and_then(parse_css_hex_argb)
+                        .unwrap_or(base_argb);
+
+                    if let Some(nx) = parse_svg_len(child.attribute("x"), t_fs) {
+                        cur_x = nx;
+                    }
+                    if let Some(ny) = parse_svg_len(child.attribute("y"), t_fs) {
+                        cur_y = ny;
+                    }
+                    if let Some(dx) = parse_svg_len(child.attribute("dx"), t_fs) {
+                        cur_x += dx;
+                    }
+                    if let Some(dy) = parse_svg_len(child.attribute("dy"), t_fs) {
+                        cur_y += dy;
+                    }
+
+                    let span_text: String = child
+                        .descendants()
+                        .filter(|n| n.is_text())
+                        .filter_map(|n| n.text())
+                        .collect();
+                    let trimmed = span_text.trim();
+                    if !trimmed.is_empty() {
+                        let w = measure_text_width("sans-serif", t_bold, false, t_fs, trimmed);
+                        let adj_x = match t_anchor {
+                            "middle" => cur_x - w * 0.5,
+                            "end" => cur_x - w,
+                            _ => cur_x,
+                        };
+                        out.push(SvgTextLabel {
+                            xform: xf,
+                            x: adj_x,
+                            y: cur_y,
+                            text: trimmed.to_string(),
+                            font_size_pt: t_fs,
+                            bold: t_bold,
+                            argb: t_argb,
+                        });
+                        if child.attribute("x").is_none() && t_anchor == "start" {
+                            cur_x += w;
+                        }
+                    }
+                } else if child.is_text() {
+                    if let Some(raw) = child.text() {
+                        let trimmed = raw.trim();
+                        if !trimmed.is_empty() {
+                            let w =
+                                measure_text_width("sans-serif", base_bold, false, base_fs, trimmed);
+                            let adj_x = match base_anchor {
+                                "middle" => cur_x - w * 0.5,
+                                "end" => cur_x - w,
+                                _ => cur_x,
+                            };
+                            out.push(SvgTextLabel {
+                                xform: xf,
+                                x: adj_x,
+                                y: cur_y,
+                                text: trimmed.to_string(),
+                                font_size_pt: base_fs,
+                                bold: base_bold,
+                                argb: base_argb,
+                            });
+                            if base_anchor == "start" {
+                                cur_x += w;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let text: String = node
+                .descendants()
+                .filter(|n| n.is_text())
+                .filter_map(|n| n.text())
+                .collect();
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                let w = measure_text_width("sans-serif", base_bold, false, base_fs, trimmed);
+                let adj_x = match base_anchor {
+                    "middle" => base_x - w * 0.5,
+                    "end" => base_x - w,
+                    _ => base_x,
+                };
+                out.push(SvgTextLabel {
+                    xform: xf,
+                    x: adj_x,
+                    y: base_y,
+                    text: trimmed.to_string(),
+                    font_size_pt: base_fs,
+                    bold: base_bold,
+                    argb: base_argb,
+                });
+            }
+        }
+        return;
+    }
+
+    for child in node.children() {
+        if child.is_element() {
+            collect_svg_text_labels(child, xf, out);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

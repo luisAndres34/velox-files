@@ -45,6 +45,18 @@ pub fn detect_csv_delimiter(sample: &[u8]) -> u8 {
     best
 }
 
+#[inline]
+fn is_likely_number(s: &str) -> bool {
+    let trimmed = s.trim();
+    let Some(&first) = trimmed.as_bytes().first() else {
+        return false;
+    };
+    if !matches!(first, b'0'..=b'9' | b'-' | b'+' | b'.') {
+        return false;
+    }
+    trimmed.parse::<f64>().is_ok()
+}
+
 pub fn parse_csv_into_sheet(raw: &[u8], sheet_name: String) -> SparseSheet {
     // Strip UTF-8 BOM if present; fall back cleanly to Windows-1252 for legacy Latin CSV exports
     let slice = if raw.len() >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF {
@@ -59,6 +71,11 @@ pub fn parse_csv_into_sheet(raw: &[u8], sheet_name: String) -> SparseSheet {
     let bytes = text_cow.as_bytes();
     let delim = detect_csv_delimiter(bytes);
 
+    // Parallel fast-path for large unquoted CSVs (> 2 MB) using newline-aligned rayon chunks
+    if bytes.len() >= 2 * 1024 * 1024 && !bytes.contains(&b'"') {
+        return parse_unquoted_csv_parallel(bytes, delim, sheet_name);
+    }
+
     let mut sheet = SparseSheet::new(sheet_name);
     let mut row = 0u32;
     let mut col = 0u32;
@@ -68,7 +85,7 @@ pub fn parse_csv_into_sheet(raw: &[u8], sheet_name: String) -> SparseSheet {
     let flush_cell = |sheet: &mut SparseSheet, r: u32, c: u32, fbuf: &mut Vec<u8>| {
         if !fbuf.is_empty() {
             let s = String::from_utf8_lossy(fbuf).into_owned();
-            let is_num = s.trim().parse::<f64>().is_ok();
+            let is_num = is_likely_number(&s);
             let entry = CellEntry {
                 display: s.into_boxed_str(),
                 formula: None,
@@ -127,6 +144,99 @@ pub fn parse_csv_into_sheet(raw: &[u8], sheet_name: String) -> SparseSheet {
     }
     if sheet.max_row > 0 {
         sheet.freeze_rows = 1; // Freeze CSV header row cleanly
+    }
+    sheet
+}
+
+fn parse_unquoted_csv_parallel(bytes: &[u8], delim: u8, sheet_name: String) -> SparseSheet {
+    use rayon::prelude::*;
+
+    const TARGET_CHUNK: usize = 512 * 1024;
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let mut end = (pos + TARGET_CHUNK).min(bytes.len());
+        if end < bytes.len() {
+            while end < bytes.len() && bytes[end] != b'\n' {
+                end += 1;
+            }
+            if end < bytes.len() {
+                end += 1;
+            }
+        }
+        ranges.push((pos, end));
+        pos = end;
+    }
+
+    // Count rows per chunk in parallel so each chunk knows its exact global starting row
+    let row_counts: Vec<u32> = ranges
+        .par_iter()
+        .map(|&(s, e)| {
+            let slice = &bytes[s..e];
+            let mut n = slice.iter().filter(|&&b| b == b'\n').count() as u32;
+            if e == bytes.len() && !slice.is_empty() && *slice.last().unwrap() != b'\n' {
+                n += 1;
+            }
+            n
+        })
+        .collect();
+
+    let mut start_rows = Vec::with_capacity(ranges.len());
+    let mut acc = 0u32;
+    for &cnt in &row_counts {
+        start_rows.push(acc);
+        acc = acc.saturating_add(cnt);
+    }
+
+    let partials: Vec<SparseSheet> = ranges
+        .par_iter()
+        .zip(start_rows.par_iter())
+        .map(|(&(s, e), &base_row)| {
+            let mut local = SparseSheet::new(String::new());
+            let mut r = base_row;
+            for raw_line in bytes[s..e].split(|&b| b == b'\n') {
+                let line = if raw_line.last() == Some(&b'\r') {
+                    &raw_line[..raw_line.len() - 1]
+                } else {
+                    raw_line
+                };
+                if line.is_empty() && r >= acc {
+                    continue;
+                }
+                for (c_idx, field_bytes) in line.split(|&b| b == delim).enumerate() {
+                    if field_bytes.is_empty() {
+                        continue;
+                    }
+                    let txt = std::str::from_utf8(field_bytes)
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|_| String::from_utf8_lossy(field_bytes).into_owned());
+                    let is_num = is_likely_number(&txt);
+                    local.insert_cell(
+                        r,
+                        c_idx as u32,
+                        CellEntry {
+                            display: txt.into_boxed_str(),
+                            formula: None,
+                            kind: if is_num { CELL_NUMBER } else { CELL_TEXT },
+                            align: if is_num { ALIGN_RIGHT } else { ALIGN_LEFT },
+                            style_flags: if r == 0 { 1 } else { 0 },
+                            text_argb: 0,
+                            fill_argb: if r == 0 { 0xFF1F2630 } else { 0 },
+                        },
+                    );
+                }
+                r += 1;
+            }
+            local
+        })
+        .collect();
+
+    let mut sheet = SparseSheet::new(sheet_name);
+    for partial in partials {
+        sheet.merge_from(partial);
+    }
+    if sheet.max_row > 0 {
+        sheet.freeze_rows = 1;
     }
     sheet
 }

@@ -37,6 +37,8 @@ class ContinuousPdfView(context: Context) : View(context) {
 
     interface PageRenderer {
         fun renderBasePage(pageIndex: Int, targetWidthPx: Int): Bitmap?
+        fun renderBasePage(pageIndex: Int, targetWidthPx: Int, highPriority: Boolean): Bitmap? =
+            renderBasePage(pageIndex, targetWidthPx)
         fun renderPageRegion(
             pageIndex: Int,
             scalePxPerPt: Float,
@@ -46,6 +48,7 @@ class ContinuousPdfView(context: Context) : View(context) {
             viewportH: Int
         ): Bitmap?
         fun getPageHighlights(pageIndex: Int): FloatArray?
+        fun bumpRenderGen(): Long = 0L
     }
 
     private data class HdOverlay(
@@ -93,6 +96,8 @@ class ContinuousPdfView(context: Context) : View(context) {
     private val pendingScrubJobs = ConcurrentHashMap<Int, Future<*>>()
     private val hdOverlays = ConcurrentHashMap<Int, HdOverlay>()
     private val highlightCache = ConcurrentHashMap<Int, FloatArray>()
+    private val highlightPending = ConcurrentHashMap<Int, Boolean>()
+    private val highlightGen = AtomicLong(0L)
 
     private val renderExecutor: ExecutorService = Executors.newFixedThreadPool(2) { r ->
         Thread(r, "velox-pdf-tile").apply { priority = Thread.NORM_PRIORITY }
@@ -270,7 +275,9 @@ class ContinuousPdfView(context: Context) : View(context) {
     }
 
     fun invalidateHighlights() {
+        highlightGen.incrementAndGet()
         highlightCache.clear()
+        highlightPending.clear()
         invalidate()
     }
 
@@ -364,7 +371,9 @@ class ContinuousPdfView(context: Context) : View(context) {
         // Never call Bitmap.recycle() manually on Android 8+ (minSdk = 26): ART's NativeAllocationRegistry
         // frees Bitmaps safely once the UI thread & HWUI RenderThread finish drawing them.
         hdOverlays.clear()
+        highlightGen.incrementAndGet()
         highlightCache.clear()
+        highlightPending.clear()
     }
 
     private fun pageLeftPt(pageIndex: Int): Float = (maxPageW - pageWidths[pageIndex]) * 0.5f
@@ -546,9 +555,9 @@ class ContinuousPdfView(context: Context) : View(context) {
                 scrubIt.next().value.cancel(true)
                 scrubIt.remove()
             }
-            for (p in firstVis..lastVis) ensureBasePageRequested(p)
-            if (keepMin < firstVis) ensureBasePageRequested(keepMin)
-            for (p in (lastVis + 1)..keepMax) ensureBasePageRequested(p)
+            for (p in firstVis..lastVis) ensureBasePageRequested(p, highPriority = true)
+            if (keepMin < firstVis) ensureBasePageRequested(keepMin, highPriority = false)
+            for (p in (lastVis + 1)..keepMax) ensureBasePageRequested(p, highPriority = false)
         }
 
         val originX = docOriginX(scalePxPerPt)
@@ -579,11 +588,11 @@ class ContinuousPdfView(context: Context) : View(context) {
                 canvas.drawBitmap(hd.bitmap, srcRect, dstRectF, bitmapPaint)
             }
 
-            // Draw exact geometric search highlights over the page
-            val hl = highlightCache[p] ?: renderer?.getPageHighlights(p)?.also {
-                highlightCache[p] = it
-            }
-            if (hl != null && hl.size >= 5) {
+            // Draw exact geometric search highlights over the page (never block UI thread on JNI)
+            val hl = highlightCache[p]
+            if (hl == null) {
+                requestPageHighlightsAsync(p)
+            } else if (hl.size >= 5) {
                 var i = 0
                 while (i + 4 < hl.size) {
                     val hx0 = pxLeft + hl[i] * scalePxPerPt
@@ -605,6 +614,26 @@ class ContinuousPdfView(context: Context) : View(context) {
         }
     }
 
+    private fun requestPageHighlightsAsync(pageIndex: Int) {
+        val r = renderer ?: return
+        if (highlightPending.putIfAbsent(pageIndex, true) != null) return
+        val gen = highlightGen.get()
+        renderExecutor.submit {
+            try {
+                if (highlightGen.get() != gen) return@submit
+                val hl = r.getPageHighlights(pageIndex) ?: FloatArray(0)
+                if (highlightGen.get() == gen) {
+                    highlightCache[pageIndex] = hl
+                    if (hl.isNotEmpty()) {
+                        mainHandler.post { invalidate() }
+                    }
+                }
+            } finally {
+                highlightPending.remove(pageIndex)
+            }
+        }
+    }
+
     private fun ensureScrubPageRequested(pageIndex: Int) {
         if (baseCache.get(pageIndex) != null || scrubCache.get(pageIndex) != null ||
             pendingScrubJobs.containsKey(pageIndex)
@@ -614,7 +643,7 @@ class ContinuousPdfView(context: Context) : View(context) {
         val future = renderExecutor.submit {
             try {
                 if (Thread.currentThread().isInterrupted) return@submit
-                val bmp = r.renderBasePage(pageIndex, scrubW)
+                val bmp = r.renderBasePage(pageIndex, scrubW, highPriority = true)
                 if (bmp != null) {
                     scrubCache.put(pageIndex, bmp)
                     mainHandler.post { invalidate() }
@@ -626,14 +655,14 @@ class ContinuousPdfView(context: Context) : View(context) {
         pendingScrubJobs[pageIndex] = future
     }
 
-    private fun ensureBasePageRequested(pageIndex: Int) {
+    private fun ensureBasePageRequested(pageIndex: Int, highPriority: Boolean = true) {
         if (baseCache.get(pageIndex) != null || pendingBaseJobs.containsKey(pageIndex)) return
         val r = renderer ?: return
         val targetW = (width - 2f * sideMarginPx).toInt().coerceIn(540, 1440)
         val future = renderExecutor.submit {
             try {
                 if (Thread.currentThread().isInterrupted) return@submit
-                val bmp = r.renderBasePage(pageIndex, targetW)
+                val bmp = r.renderBasePage(pageIndex, targetW, highPriority)
                 if (bmp != null) {
                     baseCache.put(pageIndex, bmp)
                     mainHandler.post { invalidate() }
@@ -694,6 +723,10 @@ class ContinuousPdfView(context: Context) : View(context) {
         )
 
         val specs = ArrayList<RegionSpec>(lastVis - firstVis + 1)
+        val overW = width * 0.18f
+        val overH = height * 0.18f
+        val maxTileW = (width * 1.4f).toInt().coerceAtMost(4096)
+        val maxTileH = (height * 1.4f).toInt().coerceAtMost(4096)
         for (p in firstVis..lastVis) {
             val pxLeft = originX + pageLeftPt(p) * snapScale - snapScrollX
             val pxTop = topMarginPx + pageYOffsets[p] * snapScale - snapScrollY
@@ -706,18 +739,42 @@ class ContinuousPdfView(context: Context) : View(context) {
             val visBottom = minOf(height.toFloat(), pxBottom)
             if (visRight - visLeft < 16f || visBottom - visTop < 16f) continue
 
-            val ptLeft = ((visLeft - pxLeft) / snapScale).coerceIn(0f, pageWidths[p])
-            val ptTop = ((visTop - pxTop) / snapScale).coerceIn(0f, pageHeights[p])
-            val ptRight = ((visRight - pxLeft) / snapScale).coerceIn(ptLeft + 1f, pageWidths[p])
-            val ptBottom = ((visBottom - pxTop) / snapScale).coerceIn(ptTop + 1f, pageHeights[p])
+            val visPtLeft = ((visLeft - pxLeft) / snapScale).coerceIn(0f, pageWidths[p])
+            val visPtTop = ((visTop - pxTop) / snapScale).coerceIn(0f, pageHeights[p])
+            val visPtRight = ((visRight - pxLeft) / snapScale).coerceIn(visPtLeft + 1f, pageWidths[p])
+            val visPtBottom = ((visBottom - pxTop) / snapScale).coerceIn(visPtTop + 1f, pageHeights[p])
 
-            val vw = ceil(visRight - visLeft).toInt().coerceIn(16, width)
-            val vh = ceil(visBottom - visTop).toInt().coerceIn(16, height)
+            // Overscan reuse: skip re-render if existing HD overlay already covers visible rect at same scale
+            val existing = hdOverlays[p]
+            if (existing != null && !existing.bitmap.isRecycled &&
+                kotlin.math.abs(existing.scalePxPerPt - snapScale) / snapScale < 0.02f &&
+                existing.ptRect.left <= visPtLeft + 0.5f &&
+                existing.ptRect.top <= visPtTop + 0.5f &&
+                existing.ptRect.right >= visPtRight - 0.5f &&
+                existing.ptRect.bottom >= visPtBottom - 0.5f
+            ) {
+                continue
+            }
+
+            // Expand tile by 18% overscan margin in all directions, clamped to page bounds
+            val reqLeft = maxOf(-overW, pxLeft)
+            val reqTop = maxOf(-overH, pxTop)
+            val reqRight = minOf(width.toFloat() + overW, pxRight)
+            val reqBottom = minOf(height.toFloat() + overH, pxBottom)
+
+            val ptLeft = ((reqLeft - pxLeft) / snapScale).coerceIn(0f, pageWidths[p])
+            val ptTop = ((reqTop - pxTop) / snapScale).coerceIn(0f, pageHeights[p])
+            val ptRight = ((reqRight - pxLeft) / snapScale).coerceIn(ptLeft + 1f, pageWidths[p])
+            val ptBottom = ((reqBottom - pxTop) / snapScale).coerceIn(ptTop + 1f, pageHeights[p])
+
+            val vw = ceil((ptRight - ptLeft) * snapScale).toInt().coerceIn(16, maxTileW)
+            val vh = ceil((ptBottom - ptTop) * snapScale).toInt().coerceIn(16, maxTileH)
             val vx = ptLeft * snapScale
             val vy = ptTop * snapScale
 
             specs.add(RegionSpec(p, RectF(ptLeft, ptTop, ptRight, ptBottom), vx, vy, vw, vh))
         }
+        if (specs.isEmpty()) return
 
         hdFuture?.cancel(true)
         hdFuture = renderExecutor.submit {

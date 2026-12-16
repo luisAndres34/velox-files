@@ -55,10 +55,23 @@ struct CellBlock {
 }
 
 impl CellBlock {
-    fn insert(&mut self, local_idx: u16, entry: CellEntry) {
+    /// Returns `true` if a new cell was inserted, `false` if an existing cell was overwritten.
+    #[inline]
+    fn insert(&mut self, local_idx: u16, entry: CellEntry) -> bool {
+        // O(1) append fast-path during sequential row-major loading (XLSX/CSV)
+        if self.cells.last().is_none_or(|&(k, _)| local_idx > k) {
+            self.cells.push((local_idx, entry));
+            return true;
+        }
         match self.cells.binary_search_by_key(&local_idx, |&(k, _)| k) {
-            Ok(pos) => self.cells[pos].1 = entry,
-            Err(pos) => self.cells.insert(pos, (local_idx, entry)),
+            Ok(pos) => {
+                self.cells[pos].1 = entry;
+                false
+            }
+            Err(pos) => {
+                self.cells.insert(pos, (local_idx, entry));
+                true
+            }
         }
     }
 
@@ -107,9 +120,7 @@ impl SparseSheet {
             .blocks
             .entry((br, bc))
             .or_insert_with(|| Box::new(CellBlock::default()));
-        let was_present = block.get(local).is_some();
-        block.insert(local, entry);
-        if !was_present {
+        if block.insert(local, entry) {
             self.non_empty_count += 1;
         }
         if row + 1 > self.max_row {
@@ -117,6 +128,28 @@ impl SparseSheet {
         }
         if col + 1 > self.max_col {
             self.max_col = col + 1;
+        }
+    }
+
+    /// Merges another `SparseSheet` (e.g. from parallel CSV chunk parsing) into `self`.
+    pub fn merge_from(&mut self, other: SparseSheet) {
+        self.max_row = self.max_row.max(other.max_row);
+        self.max_col = self.max_col.max(other.max_col);
+        for (key, block) in other.blocks {
+            match self.blocks.entry(key) {
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    self.non_empty_count += block.cells.len();
+                    v.insert(block);
+                }
+                std::collections::hash_map::Entry::Occupied(mut o) => {
+                    let dst = o.get_mut();
+                    for (local, entry) in block.cells {
+                        if dst.insert(local, entry) {
+                            self.non_empty_count += 1;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -433,6 +466,7 @@ impl WorkbookHandle {
             sheet.freeze_cols = meta.freeze_cols;
             sheet.col_widths = meta.col_widths;
             sheet.row_heights = meta.row_heights;
+            sheet.merged_regions = meta.merged_regions;
         }
 
         // Reuse persistent parsed `calamine` workbook reader (sharedStrings + styles parsed ONCE!)
@@ -443,16 +477,9 @@ impl WorkbookHandle {
 
         let is_1904 = self.xlsx_meta.is_1904;
 
-        // Extract merged regions & styles for XLSX where supported
+        // Extract styles for XLSX where supported (merges already streamed in single pass above!)
         let mut style_map: HashMap<(u32, u32), (u8, u8, u32, u32, Option<String>)> = HashMap::new();
         if let Sheets::Xlsx(xlsx) = wb {
-            if let Ok(merges) = xlsx.merge_cells_by_sheet_name(&name) {
-                for dim in merges {
-                    sheet
-                        .merged_regions
-                        .push([dim.start.0, dim.start.1, dim.end.0, dim.end.1]);
-                }
-            }
             if let Ok(styles) = xlsx.worksheet_style(&name) {
                 for (r, c, st) in styles.cells() {
                     let mut flags = 0u8;
@@ -814,8 +841,10 @@ impl WorkbookHandle {
             collect_rect(&sheet, 0, sheet.freeze_rows, 0, sheet.freeze_cols, &mut visible_cells);
         }
 
-        visible_cells.sort_unstable_by_key(|&(r, c, _)| (r, c));
-        visible_cells.dedup_by_key(|&mut (r, c, _)| (r, c));
+        if sheet.freeze_rows > 0 || sheet.freeze_cols > 0 {
+            visible_cells.sort_unstable_by_key(|&(r, c, _)| (r, c));
+            visible_cells.dedup_by_key(|&mut (r, c, _)| (r, c));
+        }
 
         let visible_merges: Vec<[u32; 4]> = sheet
             .merged_regions
@@ -884,6 +913,25 @@ impl WorkbookHandle {
         }
 
         Some(buf)
+    }
+
+    /// Writes `VSH1` viewport directly into a caller-owned slice (e.g. ART `DirectByteBuffer`).
+    /// Returns `Ok(written_bytes)` or `Err(needed_bytes)` if `out` is too small.
+    pub fn pack_viewport_window_into(
+        &self,
+        sheet_index: usize,
+        first_row: u32,
+        row_count: u32,
+        first_col: u32,
+        col_count: u32,
+        out: &mut [u8],
+    ) -> Option<Result<usize, usize>> {
+        let packed = self.pack_viewport_window_bytes(sheet_index, first_row, row_count, first_col, col_count)?;
+        if out.len() < packed.len() {
+            return Some(Err(packed.len()));
+        }
+        out[..packed.len()].copy_from_slice(&packed);
+        Some(Ok(packed.len()))
     }
 
     pub fn get_cell_detail(&self, sheet_index: usize, row: u32, col: u32) -> (String, String) {
@@ -963,7 +1011,6 @@ impl WorkbookHandle {
         let _ = std::thread::Builder::new()
             .name("velox-sheet-search".to_string())
             .spawn(move || {
-                let mut all_hits: Vec<SheetSearchHit> = Vec::new();
                 for si in target_sheets {
                     if wb_arc.search_gen.load(Ordering::Acquire) != search_gen {
                         return;
@@ -1027,17 +1074,17 @@ impl WorkbookHandle {
                     if wb_arc.search_gen.load(Ordering::Acquire) != search_gen {
                         return;
                     }
-                    let prev_len = all_hits.len();
+                    let mut sheet_hits: Vec<SheetSearchHit> = Vec::new();
                     for part in block_hits {
-                        all_hits.extend_from_slice(&part);
+                        sheet_hits.extend_from_slice(&part);
                     }
-                    // Publish progressive hits after each sheet so UI jumps immediately!
-                    if all_hits.len() > prev_len {
+                    // Publish progressive delta hits after each sheet without O(N²) cloning!
+                    if !sheet_hits.is_empty() {
                         let mut st = wb_arc.search_state.write();
                         if st.generation != search_gen {
                             return;
                         }
-                        st.hits = all_hits.clone();
+                        st.hits.extend_from_slice(&sheet_hits);
                     }
                 }
 
@@ -1046,7 +1093,6 @@ impl WorkbookHandle {
                 }
                 let mut st = wb_arc.search_state.write();
                 if st.generation == search_gen {
-                    st.hits = all_hits;
                     st.complete = true;
                 }
             });

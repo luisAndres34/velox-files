@@ -461,8 +461,16 @@ class PptxViewerActivity : AppCompatActivity() {
             slideCount = (geom.size / 3).coerceAtLeast(1)
             val renderer = object : ContinuousPdfView.PageRenderer {
                 override fun renderBasePage(pageIndex: Int, targetWidthPx: Int): Bitmap? {
-                    val raw = VeloxNative.renderOfficeFullPage(id, pageIndex, targetWidthPx) ?: return null
-                    return decodeOfficeRgbaPacket(raw)
+                    val base = pageIndex * 3
+                    val pw = geom.getOrElse(base) { 960f }.coerceAtLeast(1f)
+                    val ph = geom.getOrElse(base + 1) { 540f }.coerceAtLeast(1f)
+                    val w = targetWidthPx.coerceIn(64, 2560)
+                    val h = kotlin.math.round(w.toFloat() * (ph / pw)).toInt().coerceIn(64, 3840)
+                    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    if (VeloxNative.renderOfficeFullPageIntoBitmap(id, pageIndex, w, h, bmp)) {
+                        return bmp
+                    }
+                    return null
                 }
 
                 override fun renderPageRegion(
@@ -473,10 +481,16 @@ class PptxViewerActivity : AppCompatActivity() {
                     viewportW: Int,
                     viewportH: Int
                 ): Bitmap? {
-                    val raw = VeloxNative.renderOfficeRegion(
-                        id, pageIndex, scalePxPerPt, viewportX, viewportY, viewportW, viewportH
-                    ) ?: return null
-                    return decodeOfficeRgbaPacket(raw)
+                    val w = viewportW.coerceIn(16, 4096)
+                    val h = viewportH.coerceIn(16, 4096)
+                    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    if (VeloxNative.renderOfficeRegionIntoBitmap(
+                            id, pageIndex, scalePxPerPt, viewportX, viewportY, w, h, bmp
+                        )
+                    ) {
+                        return bmp
+                    }
+                    return null
                 }
 
                 override fun getPageHighlights(pageIndex: Int): FloatArray? {

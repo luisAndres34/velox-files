@@ -164,8 +164,10 @@ impl ThumbnailCache {
         payload.extend_from_slice(&compressed);
 
         let key = Self::make_key(inode, mtime, size, target_px);
-        self.pending.write().insert(key, payload.clone());
-        let _ = self.tx.try_send(WriterCmd::Put { key, payload });
+        let pending_copy = payload.clone();
+        if self.tx.try_send(WriterCmd::Put { key, payload }).is_ok() {
+            self.pending.write().insert(key, pending_copy);
+        }
         Ok(())
     }
 

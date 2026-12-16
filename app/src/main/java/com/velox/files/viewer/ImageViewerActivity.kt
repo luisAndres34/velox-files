@@ -62,6 +62,8 @@ class ImageViewerActivity : AppCompatActivity() {
     private var origHeight: Int = 0
     private var lastMicros: Long = 0L
     private var detailJob: Job? = null
+    private var lastDetailRect: Rect? = null
+    private var lastDetailSample: Int = -1
 
     private val dp: Float get() = resources.displayMetrics.density
     private fun Int.dpPx(): Int = (this * dp).toInt()
@@ -271,6 +273,8 @@ class ImageViewerActivity : AppCompatActivity() {
         // Base bitmap is already sharp enough for current zoom level
         if (req.screenPixelsPerBasePixel <= 1.12f) {
             detailJob?.cancel()
+            lastDetailRect = null
+            lastDetailSample = -1
             zoomView.clearDetailOverlay()
             return
         }
@@ -278,10 +282,35 @@ class ImageViewerActivity : AppCompatActivity() {
         val scaleX = decoder.width.toFloat() / base.width.toFloat()
         val scaleY = decoder.height.toFloat() / base.height.toFloat()
 
-        val origLeft = (req.baseVisibleRect.left * scaleX).toInt().coerceIn(0, decoder.width - 1)
-        val origTop = (req.baseVisibleRect.top * scaleY).toInt().coerceIn(0, decoder.height - 1)
-        val origRight = kotlin.math.ceil(req.baseVisibleRect.right * scaleX).toInt().coerceIn(origLeft + 1, decoder.width)
-        val origBottom = kotlin.math.ceil(req.baseVisibleRect.bottom * scaleY).toInt().coerceIn(origTop + 1, decoder.height)
+        val visLeft = (req.baseVisibleRect.left * scaleX).toInt().coerceIn(0, decoder.width - 1)
+        val visTop = (req.baseVisibleRect.top * scaleY).toInt().coerceIn(0, decoder.height - 1)
+        val visRight = kotlin.math.ceil(req.baseVisibleRect.right * scaleX).toInt().coerceIn(visLeft + 1, decoder.width)
+        val visBottom = kotlin.math.ceil(req.baseVisibleRect.bottom * scaleY).toInt().coerceIn(visTop + 1, decoder.height)
+
+        // Pick largest power-of-two sample size that still delivers >= 1:1 display pixel sharpness
+        var sample = 1
+        val targetPixels = maxOf(req.screenRegionWidth, req.screenRegionHeight).coerceAtLeast(256)
+        val cropMax = maxOf(visRight - visLeft, visBottom - visTop)
+        while ((cropMax / (sample * 2)) >= targetPixels) {
+            sample *= 2
+        }
+
+        // Skip re-decode if the visible rect is still inside our overscanned detail crop at same sample!
+        val prev = lastDetailRect
+        if (prev != null && lastDetailSample == sample &&
+            visLeft >= prev.left && visTop >= prev.top &&
+            visRight <= prev.right && visBottom <= prev.bottom
+        ) {
+            return
+        }
+
+        // Add ~18% overscan margin around the visible crop so micro-pans don't re-decode
+        val padX = ((visRight - visLeft) * 0.18f).toInt()
+        val padY = ((visBottom - visTop) * 0.18f).toInt()
+        val origLeft = (visLeft - padX).coerceIn(0, decoder.width - 1)
+        val origTop = (visTop - padY).coerceIn(0, decoder.height - 1)
+        val origRight = (visRight + padX).coerceIn(origLeft + 1, decoder.width)
+        val origBottom = (visBottom + padY).coerceIn(origTop + 1, decoder.height)
 
         val srcRect = Rect(origLeft, origTop, origRight, origBottom)
         val alignedBaseRect = RectF(
@@ -290,14 +319,6 @@ class ImageViewerActivity : AppCompatActivity() {
             origRight / scaleX,
             origBottom / scaleY
         )
-
-        // Pick largest power-of-two sample size that still delivers >= 1:1 display pixel sharpness
-        var sample = 1
-        val targetPixels = maxOf(req.screenRegionWidth, req.screenRegionHeight).coerceAtLeast(256)
-        val cropMax = maxOf(srcRect.width(), srcRect.height())
-        while ((cropMax / (sample * 2)) >= targetPixels) {
-            sample *= 2
-        }
 
         detailJob?.cancel()
         detailJob = lifecycleScope.launch {
@@ -314,6 +335,8 @@ class ImageViewerActivity : AppCompatActivity() {
                 }.getOrNull()
             } ?: return@launch
 
+            lastDetailRect = srcRect
+            lastDetailSample = sample
             zoomView.setDetailOverlay(cropBmp, alignedBaseRect)
         }
     }

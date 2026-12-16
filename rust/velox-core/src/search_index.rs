@@ -139,6 +139,12 @@ impl GlobalSearchIndex {
         let mut stack: Vec<PathBuf> = vec![PathBuf::from(root_path)];
         let mut count = 0u64;
 
+        // Reuse a single 64 KB RawDir buffer across all folders instead of allocating ~400 KB
+        // DirectorySnapshot per directory!
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        let mut raw_buf: Vec<std::mem::MaybeUninit<u8>> =
+            vec![std::mem::MaybeUninit::uninit(); 64 * 1024];
+
         while let Some(dir) = stack.pop() {
             if count as usize >= max_entries {
                 break;
@@ -149,41 +155,114 @@ impl GlobalSearchIndex {
                 continue;
             }
 
-            let Ok(snap) = crate::soa::DirectorySnapshot::scan(&dir_str, false) else {
-                continue;
-            };
-
-            let n = snap.total_count();
-            for i in 0..n {
-                if count as usize >= max_entries {
-                    break;
-                }
-                let name_bytes = snap.name_bytes(i);
-                let name_str = String::from_utf8_lossy(name_bytes);
-                let is_dir = snap.file_types[i] == crate::soa::FTYPE_DIR;
-                let cat = classify_category(name_bytes, snap.file_types[i]);
-                let full_path = if dir_str.ends_with('/') {
-                    format!("{dir_str}{name_str}")
-                } else {
-                    format!("{dir_str}/{name_str}")
+            #[cfg(any(target_os = "android", target_os = "linux"))]
+            {
+                use rustix::fd::AsFd;
+                use rustix::fs::{open, FileType, Mode, OFlags, RawDir};
+                let Ok(fd) = open(
+                    dir_str.as_ref(),
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                    Mode::empty(),
+                ) else {
+                    continue;
                 };
+                let mut raw_dir = RawDir::new(fd.as_fd(), &mut raw_buf);
+                while let Some(entry_res) = raw_dir.next() {
+                    if count as usize >= max_entries {
+                        break;
+                    }
+                    let Ok(entry) = entry_res else { break };
+                    let name_bytes = entry.file_name().to_bytes();
+                    if name_bytes.is_empty()
+                        || name_bytes == b"."
+                        || name_bytes == b".."
+                        || name_bytes[0] == b'.'
+                    {
+                        continue;
+                    }
+                    let ftype = match entry.file_type() {
+                        FileType::RegularFile => crate::soa::FTYPE_FILE,
+                        FileType::Directory => crate::soa::FTYPE_DIR,
+                        FileType::Symlink => crate::soa::FTYPE_SYMLINK,
+                        FileType::Unknown => crate::soa::FTYPE_UNKNOWN,
+                        _ => crate::soa::FTYPE_OTHER,
+                    };
+                    let is_dir = ftype == crate::soa::FTYPE_DIR;
+                    let name_str = String::from_utf8_lossy(name_bytes);
+                    let cat = classify_category(name_bytes, ftype);
+                    let full_path = if dir_str.ends_with('/') {
+                        format!("{dir_str}{name_str}")
+                    } else {
+                        format!("{dir_str}/{name_str}")
+                    };
 
-                let _ = writer.add_document(doc!(
-                    self.f_path => full_path.as_str(),
-                    self.f_name => name_str.as_ref(),
-                    self.f_name_raw => name_str.as_ref(),
-                    self.f_is_dir => if is_dir { 1u64 } else { 0u64 },
-                    self.f_category => cat as u64,
-                    self.f_size => 0u64,
-                    self.f_mtime => 0i64,
-                ));
+                    let _ = writer.add_document(doc!(
+                        self.f_path => full_path.as_str(),
+                        self.f_name => name_str.as_ref(),
+                        self.f_name_raw => name_str.as_ref(),
+                        self.f_is_dir => if is_dir { 1u64 } else { 0u64 },
+                        self.f_category => cat as u64,
+                        self.f_size => 0u64,
+                        self.f_mtime => 0i64,
+                    ));
 
-                count += 1;
-                if count % 2048 == 0 {
-                    self.indexed_count.store(count, Ordering::Relaxed);
+                    count += 1;
+                    if count % 2048 == 0 {
+                        self.indexed_count.store(count, Ordering::Relaxed);
+                    }
+                    if is_dir {
+                        stack.push(PathBuf::from(full_path));
+                    }
                 }
-                if is_dir {
-                    stack.push(PathBuf::from(full_path));
+            }
+
+            #[cfg(not(any(target_os = "android", target_os = "linux")))]
+            {
+                let Ok(rd) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry_res in rd {
+                    if count as usize >= max_entries {
+                        break;
+                    }
+                    let Ok(entry) = entry_res else { continue };
+                    let name_os = entry.file_name();
+                    let name_str = name_os.to_string_lossy();
+                    let name_bytes = name_str.as_bytes();
+                    if name_bytes.is_empty() || name_bytes[0] == b'.' {
+                        continue;
+                    }
+                    let ftype = match entry.file_type() {
+                        Ok(ft) if ft.is_dir() => crate::soa::FTYPE_DIR,
+                        Ok(ft) if ft.is_file() => crate::soa::FTYPE_FILE,
+                        Ok(ft) if ft.is_symlink() => crate::soa::FTYPE_SYMLINK,
+                        _ => crate::soa::FTYPE_UNKNOWN,
+                    };
+                    let is_dir = ftype == crate::soa::FTYPE_DIR;
+                    let cat = classify_category(name_bytes, ftype);
+                    let full_path = if dir_str.ends_with('/') || dir_str.ends_with('\\') {
+                        format!("{dir_str}{name_str}")
+                    } else {
+                        format!("{dir_str}/{name_str}")
+                    };
+
+                    let _ = writer.add_document(doc!(
+                        self.f_path => full_path.as_str(),
+                        self.f_name => name_str.as_ref(),
+                        self.f_name_raw => name_str.as_ref(),
+                        self.f_is_dir => if is_dir { 1u64 } else { 0u64 },
+                        self.f_category => cat as u64,
+                        self.f_size => 0u64,
+                        self.f_mtime => 0i64,
+                    ));
+
+                    count += 1;
+                    if count % 2048 == 0 {
+                        self.indexed_count.store(count, Ordering::Relaxed);
+                    }
+                    if is_dir {
+                        stack.push(PathBuf::from(full_path));
+                    }
                 }
             }
         }

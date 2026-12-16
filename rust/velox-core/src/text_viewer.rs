@@ -28,7 +28,8 @@ const CHECKPOINT_STRIDE: usize = 64;
 const INITIAL_SYNC_BYTES: usize = 2 * 1024 * 1024;
 
 struct LineIndex {
-    checkpoints: Vec<u64>,
+    /// Sorted `(line_number, byte_offset)` checkpoints (single-pass parallel indexed).
+    checkpoints: Vec<(u64, u64)>,
     total_lines: u64,
     indexed_bytes: u64,
     complete: bool,
@@ -188,7 +189,7 @@ impl MappedDocument {
             build_checkpoints_slice(&map[..sync_len], sync_len == map.len(), t0)
         } else {
             LineIndex {
-                checkpoints: vec![0],
+                checkpoints: vec![(0, 0)],
                 total_lines: 1,
                 indexed_bytes: 0,
                 complete: true,
@@ -279,13 +280,12 @@ impl MappedDocument {
             if start_line >= idx.total_lines {
                 return Vec::new();
             }
-            let cp_idx = ((start_line as usize) / CHECKPOINT_STRIDE)
-                .min(idx.checkpoints.len().saturating_sub(1));
-            (
-                (cp_idx * CHECKPOINT_STRIDE) as u64,
-                idx.checkpoints[cp_idx] as usize,
-                idx.total_lines,
-            )
+            let cp_idx = idx
+                .checkpoints
+                .partition_point(|&(ln, _)| ln <= start_line)
+                .saturating_sub(1);
+            let (cp_ln, cp_off) = idx.checkpoints.get(cp_idx).copied().unwrap_or((0, 0));
+            (cp_ln, cp_off as usize, idx.total_lines)
         };
 
         let data: &[u8] = &map[..];
@@ -558,6 +558,7 @@ fn run_document_search(
 
     // Fast ASCII exact-literal path when case_sensitive && !is_regex && !ignore_accents
     let fast_literal = !is_regex && case_sensitive && !ignore_accents;
+    let ascii_nocase_candidate = !is_regex && !case_sensitive && query.is_ascii();
     let norm_needle = if !is_regex && !fast_literal {
         normalize_query(query, case_sensitive, ignore_accents)
     } else {
@@ -630,6 +631,15 @@ fn run_document_search(
                     search_chunk_regex(slice, s, base_line, re, &is_cancelled)
                 } else if fast_literal {
                     search_chunk_fast_literal(
+                        slice,
+                        s,
+                        base_line,
+                        query.as_bytes(),
+                        whole_word,
+                        &is_cancelled,
+                    )
+                } else if ascii_nocase_candidate && slice.is_ascii() {
+                    search_chunk_ascii_nocase(
                         slice,
                         s,
                         base_line,
@@ -711,6 +721,63 @@ fn search_chunk_fast_literal<F: Fn() -> bool>(
             col_char_start: c0,
             col_char_end: c1,
         });
+    }
+    hits
+}
+
+/// Zero-allocation SIMD `memchr2` case-insensitive search for pure-ASCII chunks & queries.
+/// Works even when `ignore_accents == true` because an ASCII chunk has no diacritics!
+fn search_chunk_ascii_nocase<F: Fn() -> bool>(
+    slice: &[u8],
+    chunk_global_offset: usize,
+    base_line: u64,
+    needle: &[u8],
+    whole_word: bool,
+    is_cancelled: &F,
+) -> Vec<TextSearchHit> {
+    if needle.is_empty() || needle.len() > slice.len() {
+        return Vec::new();
+    }
+    let first_lo = needle[0].to_ascii_lowercase();
+    let first_hi = needle[0].to_ascii_uppercase();
+    let mut hits = Vec::new();
+    let mut cur_line = base_line;
+    let mut cur_line_start = 0usize;
+    let mut pos = 0usize;
+    let mut iter_count = 0usize;
+
+    while pos + needle.len() <= slice.len() {
+        let rel = if first_lo == first_hi {
+            memchr::memchr(first_lo, &slice[pos..slice.len() - needle.len() + 1])
+        } else {
+            memchr::memchr2(first_lo, first_hi, &slice[pos..slice.len() - needle.len() + 1])
+        };
+        let Some(r) = rel else {
+            break;
+        };
+        let cand = pos + r;
+        iter_count += 1;
+        if (iter_count & 0xFF) == 0 && is_cancelled() {
+            break;
+        }
+        let end = cand + needle.len();
+        if slice[cand..end].eq_ignore_ascii_case(needle) {
+            if !whole_word || is_whole_word_bytes(slice, cand, end) {
+                advance_line_cursor(slice, cand, &mut cur_line, &mut cur_line_start);
+                let c0 = (cand - cur_line_start) as u32;
+                let c1 = (end - cur_line_start) as u32;
+                hits.push(TextSearchHit {
+                    byte_offset: (chunk_global_offset + cand) as u64,
+                    match_byte_len: needle.len() as u32,
+                    line_number: cur_line,
+                    col_char_start: c0,
+                    col_char_end: c1,
+                });
+                pos = end;
+                continue;
+            }
+        }
+        pos = cand + 1;
     }
     hits
 }
@@ -949,12 +1016,12 @@ pub(crate) fn stream_fd_to_temp_file(
 }
 
 fn build_checkpoints_slice(slice: &[u8], is_complete: bool, t0: Instant) -> LineIndex {
-    let mut checkpoints = vec![0u64];
+    let mut checkpoints = vec![(0u64, 0u64)];
     let mut nl_count = 0u64;
     for pos in memchr_iter(b'\n', slice) {
         nl_count += 1;
         if (nl_count as usize) % CHECKPOINT_STRIDE == 0 && pos + 1 <= slice.len() {
-            checkpoints.push((pos + 1) as u64);
+            checkpoints.push((nl_count, (pos + 1) as u64));
         }
     }
     let total_lines = if slice.is_empty() {
@@ -973,6 +1040,8 @@ fn build_checkpoints_slice(slice: &[u8], is_complete: bool, t0: Instant) -> Line
     }
 }
 
+/// Single-pass parallel NEON checkpoint builder: scans each 4 MB chunk ONCE, emitting
+/// `(local_nl, byte_offset)` checkpoints and shifting by chunk line prefix sums afterward.
 fn build_checkpoints_parallel(
     data: &[u8],
     cancel: &AtomicBool,
@@ -982,50 +1051,24 @@ fn build_checkpoints_parallel(
     const CHUNK: usize = 4 * 1024 * 1024;
     let num_chunks = data.len().div_ceil(CHUNK);
 
-    let chunk_counts: Vec<usize> = (0..num_chunks)
+    let per_chunk: Vec<(u64, Vec<(u64, u64)>)> = (0..num_chunks)
         .into_par_iter()
         .map(|ci| {
             if cancel.load(Ordering::Relaxed) {
-                return 0;
+                return (0u64, Vec::new());
             }
             let s = ci * CHUNK;
             let e = (s + CHUNK).min(data.len());
-            let c = count_newlines_simd(&data[s..e]);
-            progress.fetch_add((e - s) as u64 / 2, Ordering::Relaxed);
-            c
-        })
-        .collect();
-
-    if cancel.load(Ordering::Relaxed) {
-        return None;
-    }
-
-    let mut prefix = Vec::with_capacity(num_chunks + 1);
-    let mut running = 0u64;
-    for &c in &chunk_counts {
-        prefix.push(running);
-        running += c as u64;
-    }
-    let total_nl = running;
-
-    let per_chunk_cps: Vec<Vec<u64>> = (0..num_chunks)
-        .into_par_iter()
-        .map(|ci| {
-            if cancel.load(Ordering::Relaxed) {
-                return Vec::new();
-            }
-            let s = ci * CHUNK;
-            let e = (s + CHUNK).min(data.len());
-            let mut local = Vec::new();
-            let mut nl = prefix[ci];
+            let mut local_cps = Vec::new();
+            let mut local_nl = 0u64;
             for rel in memchr_iter(b'\n', &data[s..e]) {
-                nl += 1;
-                if (nl as usize) % CHECKPOINT_STRIDE == 0 {
-                    local.push((s + rel + 1) as u64);
+                local_nl += 1;
+                if (local_nl as usize) % CHECKPOINT_STRIDE == 0 {
+                    local_cps.push((local_nl, (s + rel + 1) as u64));
                 }
             }
-            progress.fetch_add((e - s) as u64 / 2, Ordering::Relaxed);
-            local
+            progress.fetch_add((e - s) as u64, Ordering::Relaxed);
+            (local_nl, local_cps)
         })
         .collect();
 
@@ -1033,10 +1076,16 @@ fn build_checkpoints_parallel(
         return None;
     }
 
-    let mut checkpoints = Vec::with_capacity((total_nl as usize / CHECKPOINT_STRIDE) + 2);
-    checkpoints.push(0);
-    for part in per_chunk_cps {
-        checkpoints.extend_from_slice(&part);
+    let total_nl: u64 = per_chunk.iter().map(|(cnt, _)| *cnt).sum();
+    let mut checkpoints = Vec::with_capacity((total_nl as usize / CHECKPOINT_STRIDE) + num_chunks + 2);
+    checkpoints.push((0, 0));
+
+    let mut running = 0u64;
+    for (cnt, local_cps) in per_chunk {
+        for (local_ln, off) in local_cps {
+            checkpoints.push((running + local_ln, off));
+        }
+        running += cnt;
     }
 
     let total_lines = if data.is_empty() {

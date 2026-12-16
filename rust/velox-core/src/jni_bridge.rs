@@ -10,7 +10,7 @@ use crate::text_viewer::MappedDocument;
 use crate::thumb_cache::ThumbnailCache;
 use crate::watcher::DirectoryWatcher;
 use jni::errors::ThrowRuntimeExAndDefault;
-use jni::objects::{JByteBuffer, JClass, JIntArray, JObjectArray, JString, JValue};
+use jni::objects::{JByteBuffer, JClass, JIntArray, JObject, JObjectArray, JString, JValue};
 use jni::refs::Reference as _;
 use jni::sys::{
     JNI_FALSE, JNI_TRUE, jboolean, jbyteArray, jfloat, jfloatArray, jint, jintArray, jlong,
@@ -46,6 +46,7 @@ struct EngineRegistry {
     thumb_cache: RwLock<Option<Arc<ThumbnailCache>>>,
     search_index: RwLock<Option<Arc<GlobalSearchIndex>>>,
     cache_dir: RwLock<Option<PathBuf>>,
+    index_dir: RwLock<Option<PathBuf>>,
 }
 
 static REGISTRY: Lazy<EngineRegistry> = Lazy::new(|| EngineRegistry {
@@ -59,7 +60,44 @@ static REGISTRY: Lazy<EngineRegistry> = Lazy::new(|| EngineRegistry {
     thumb_cache: RwLock::new(None),
     search_index: RwLock::new(None),
     cache_dir: RwLock::new(None),
+    index_dir: RwLock::new(None),
 });
+
+/// Lazily opens `redb` thumbnail cache on first thumbnail request (never on `Application.onCreate`).
+fn get_or_init_thumb_cache() -> Option<Arc<ThumbnailCache>> {
+    if let Some(tc) = REGISTRY.thumb_cache.read().clone() {
+        return Some(tc);
+    }
+    let cdir = REGISTRY.cache_dir.read().clone()?;
+    let mut guard = REGISTRY.thumb_cache.write();
+    if let Some(tc) = guard.clone() {
+        return Some(tc);
+    }
+    if let Ok(tc) = ThumbnailCache::open(&cdir) {
+        let arc = Arc::new(tc);
+        *guard = Some(Arc::clone(&arc));
+        return Some(arc);
+    }
+    None
+}
+
+/// Lazily opens `tantivy` global search index on first search/rebuild (never on `Application.onCreate`).
+fn get_or_init_search_index() -> Option<Arc<GlobalSearchIndex>> {
+    if let Some(idx) = REGISTRY.search_index.read().clone() {
+        return Some(idx);
+    }
+    let idir = REGISTRY.index_dir.read().clone()?;
+    let mut guard = REGISTRY.search_index.write();
+    if let Some(idx) = guard.clone() {
+        return Some(idx);
+    }
+    if let Ok(idx) = GlobalSearchIndex::open(&idir) {
+        let arc = Arc::new(idx);
+        *guard = Some(Arc::clone(&arc));
+        return Some(arc);
+    }
+    None
+}
 
 #[inline]
 fn next_handle() -> i64 {
@@ -193,20 +231,12 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_initEngine<'l
             );
         }
 
-        // Touch UFS worker pool eagerly so threads are warm before first directory open
-        let _ = UFS_IO_POOL.worker_count();
-
         if let Some(cdir) = get_string(env, &cache_dir) {
-            *REGISTRY.cache_dir.write() = Some(PathBuf::from(&cdir));
-            if let Ok(tc) = ThumbnailCache::open(Path::new(&cdir)) {
-                *REGISTRY.thumb_cache.write() = Some(Arc::new(tc));
-            }
+            *REGISTRY.cache_dir.write() = Some(PathBuf::from(cdir));
         }
 
         if let Some(idir) = get_string(env, &index_dir) {
-            if let Ok(idx) = GlobalSearchIndex::open(Path::new(&idir)) {
-                *REGISTRY.search_index.write() = Some(Arc::new(idx));
-            }
+            *REGISTRY.index_dir.write() = Some(PathBuf::from(idir));
         }
 
         JNI_TRUE
@@ -259,10 +289,7 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_clearThumbnai
     _env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> jboolean {
-    let ok = REGISTRY
-        .thumb_cache
-        .read()
-        .as_ref()
+    let ok = get_or_init_thumb_cache()
         .map(|c| c.clear().is_ok())
         .unwrap_or(false);
     if ok { JNI_TRUE } else { JNI_FALSE }
@@ -319,23 +346,39 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_openDirectory
                 .name("velox-dir-stream".to_string())
                 .spawn(move || {
                     let t0 = std::time::Instant::now();
+                    let mut last_sort_publish = std::time::Instant::now();
+                    let mut dirty = false;
+
                     if let Some(mut reader) = remaining_reader {
                         loop {
                             if bg_session.cancelled.load(Ordering::Relaxed) {
                                 return;
                             }
-                            match reader.read_batch(1024) {
+                            match reader.read_batch(2048) {
                                 Ok((batch, is_eof)) => {
                                     if !batch.is_empty() {
                                         let mut snap = bg_session.snap.lock();
                                         snap.append_raw_batch(batch);
-                                        snap.reapply_current_sort_and_filter_nonblocking();
-                                        snap.scan_micros = snap
-                                            .scan_micros
-                                            .saturating_add(t0.elapsed().as_micros() as u64);
-                                        bg_session.revision.fetch_add(1, Ordering::Release);
+                                        dirty = true;
+                                        if is_eof
+                                            || last_sort_publish.elapsed()
+                                                >= std::time::Duration::from_millis(180)
+                                        {
+                                            snap.reapply_current_sort_and_filter_nonblocking();
+                                            snap.scan_micros = t0.elapsed().as_micros() as u64;
+                                            bg_session.revision.fetch_add(1, Ordering::Release);
+                                            last_sort_publish = std::time::Instant::now();
+                                            dirty = false;
+                                        }
                                     }
                                     if is_eof {
+                                        if dirty {
+                                            let mut snap = bg_session.snap.lock();
+                                            snap.reapply_current_sort_and_filter_nonblocking();
+                                            snap.scan_micros = t0.elapsed().as_micros() as u64;
+                                            bg_session.revision.fetch_add(1, Ordering::Release);
+                                            dirty = false;
+                                        }
                                         break;
                                     }
                                 }
@@ -344,15 +387,17 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_openDirectory
                         }
                     }
 
-                    // If sorting by Size/Mtime, populate metadata lock-free in batches of 256
+                    // If sorting by Size/Mtime, populate metadata lock-free in batches of 512,
+                    // throttling re-sorts to every ~200 ms + final sort to avoid O(N^2 log N).
                     if needs_bg_stat {
+                        last_sort_publish = std::time::Instant::now();
                         loop {
                             if bg_session.cancelled.load(Ordering::Relaxed) {
                                 return;
                             }
                             let (dfd, dir_path, items) = {
                                 let snap = bg_session.snap.lock();
-                                snap.collect_pending_batch(256)
+                                snap.collect_pending_batch(512)
                             };
                             if items.is_empty() {
                                 break;
@@ -364,8 +409,18 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_openDirectory
                             }
                             let mut snap = bg_session.snap.lock();
                             snap.commit_stat_results(results);
+                            dirty = true;
+                            if last_sort_publish.elapsed() >= std::time::Duration::from_millis(200)
+                            {
+                                snap.reapply_current_sort_and_filter_nonblocking();
+                                bg_session.revision.fetch_add(1, Ordering::Release);
+                                last_sort_publish = std::time::Instant::now();
+                                dirty = false;
+                            }
+                        }
+                        if dirty {
+                            let mut snap = bg_session.snap.lock();
                             snap.reapply_current_sort_and_filter_nonblocking();
-                            bg_session.revision.fetch_add(1, Ordering::Release);
                         }
                     }
 
@@ -453,13 +508,15 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_sortAndFilter
                 let _ = std::thread::Builder::new()
                     .name("velox-dir-stat".to_string())
                     .spawn(move || {
+                        let mut last_sort_publish = std::time::Instant::now();
+                        let mut dirty = false;
                         loop {
                             if bg_session.cancelled.load(Ordering::Relaxed) {
                                 return;
                             }
                             let (dfd, dir_path, items) = {
                                 let snap = bg_session.snap.lock();
-                                snap.collect_pending_batch(256)
+                                snap.collect_pending_batch(512)
                             };
                             if items.is_empty() {
                                 break;
@@ -471,8 +528,18 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_sortAndFilter
                             }
                             let mut snap = bg_session.snap.lock();
                             snap.commit_stat_results(results);
+                            dirty = true;
+                            if last_sort_publish.elapsed() >= std::time::Duration::from_millis(200)
+                            {
+                                snap.reapply_current_sort_and_filter_nonblocking();
+                                bg_session.revision.fetch_add(1, Ordering::Release);
+                                last_sort_publish = std::time::Instant::now();
+                                dirty = false;
+                            }
+                        }
+                        if dirty {
+                            let mut snap = bg_session.snap.lock();
                             snap.reapply_current_sort_and_filter_nonblocking();
-                            bg_session.revision.fetch_add(1, Ordering::Release);
                         }
                         bg_session.scan_complete.store(true, Ordering::Release);
                         bg_session.revision.fetch_add(1, Ordering::Release);
@@ -512,6 +579,112 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_statVisibleWi
     }
     let mut snap = session.snap.lock();
     snap.commit_stat_results(results) as jint
+}
+
+/// Zero-alloc viewport fill into a Kotlin-owned reusable `DirectByteBuffer`.
+/// Returns positive byte length written on success, or `-required_len` if `out_buf` needs growing.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_fillVisibleWindowBuffer<
+    'local,
+>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    session_id: jlong,
+    start: jint,
+    count: jint,
+    out_buf: JByteBuffer<'local>,
+) -> jint {
+    with_env_safe(unowned_env, |env| {
+        let Some(session) = REGISTRY.dirs.read().get(&session_id).cloned() else {
+            return 0;
+        };
+        let Ok(ptr) = env.get_direct_buffer_address(&out_buf) else {
+            return 0;
+        };
+        let Ok(cap) = env.get_direct_buffer_capacity(&out_buf) else {
+            return 0;
+        };
+        if ptr.is_null() {
+            return 0;
+        }
+        let mut snap = session.snap.lock();
+        let slice = snap.pack_visible_window_slice(start.max(0) as usize, count.max(0) as usize);
+        if slice.len() > cap {
+            return -(slice.len() as jint);
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(slice.as_ptr(), ptr, slice.len());
+        }
+        slice.len() as jint
+    })
+}
+
+/// Returns all visible `entryId`s in a single JNI call (avoids packing window buffers for Select All).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getAllVisibleEntryIds<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    session_id: jlong,
+) -> jintArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(session) = REGISTRY.dirs.read().get(&session_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let snap = session.snap.lock();
+        let ids: Vec<jint> = snap.visible_order.iter().map(|&id| id as jint).collect();
+        make_int_array(env, &ids)
+    })
+}
+
+/// Decodes a thumbnail directly into a Kotlin `Bitmap` via `AndroidBitmap_lockPixels`
+/// (zero `jbyteArray` copy on the JVM heap).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_decodeThumbIntoBitmap<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    path: JString<'local>,
+    max_dim: jint,
+    use_cache: jboolean,
+    expected_scroll_gen: jlong,
+    out_bitmap: jni::objects::JObject<'local>,
+) -> jboolean {
+    #[cfg(target_os = "android")]
+    {
+        return with_env_safe(unowned_env, |env| {
+            if expected_scroll_gen > 0
+                && (expected_scroll_gen as u64) < current_scroll_generation()
+            {
+                return JNI_FALSE;
+            }
+            let Some(p) = get_string(env, &path) else {
+                return JNI_FALSE;
+            };
+            let cache = get_or_init_thumb_cache();
+            let Ok(img) = image_decoder::decode_image_or_thumb(
+                &p,
+                max_dim.max(0) as u32,
+                use_cache,
+                cache.as_deref(),
+            ) else {
+                return JNI_FALSE;
+            };
+            let ok = unsafe {
+                image_decoder::android_ndk_decode::copy_center_crop_rgba_into_android_bitmap(
+                    env.get_raw(),
+                    out_bitmap.as_raw(),
+                    &img.rgba,
+                    img.width,
+                    img.height,
+                )
+            };
+            if ok { JNI_TRUE } else { JNI_FALSE }
+        });
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (unowned_env, path, max_dim, use_cache, expected_scroll_gen, out_bitmap);
+        JNI_FALSE
+    }
 }
 
 /// Memory-safe JVM-owned `DirectByteBuffer` window: copies the packed viewport (~5–40 KB) into
@@ -998,7 +1171,7 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_decodeImageRg
         let Some(p) = get_string(env, &path) else {
             return std::ptr::null_mut();
         };
-        let cache = REGISTRY.thumb_cache.read().clone();
+        let cache = get_or_init_thumb_cache();
         let Ok(img) = image_decoder::decode_image_or_thumb(
             &p,
             max_dim.max(0) as u32,
@@ -1286,6 +1459,136 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_renderPdfRegi
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_bumpPdfRenderGen<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    pdf_id: jlong,
+) -> jlong {
+    REGISTRY
+        .pdfs
+        .read()
+        .get(&pdf_id)
+        .map(|pdf| pdf.bump_render_gen() as jlong)
+        .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_renderPdfFullPageIntoBitmap<
+    'local,
+>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    pdf_id: jlong,
+    page_index: jint,
+    target_width: jint,
+    high_priority: jboolean,
+    expected_gen: jlong,
+    out_bitmap: JObject<'local>,
+) -> jboolean {
+    with_env_safe(unowned_env, |env| {
+        #[cfg(target_os = "android")]
+        {
+            if out_bitmap.is_null() {
+                return false;
+            }
+            let Some(pdf) = REGISTRY.pdfs.read().get(&pdf_id).cloned() else {
+                return false;
+            };
+            let Ok(bmp) = pdf.render_full_page_with_priority(
+                page_index.max(0) as usize,
+                target_width.max(64) as u32,
+                high_priority,
+                expected_gen.max(0) as u64,
+            ) else {
+                return false;
+            };
+            unsafe {
+                crate::image_decoder::android_ndk_decode::copy_rgba_into_android_bitmap(
+                    env.get_raw(),
+                    out_bitmap.as_raw(),
+                    &bmp.rgba,
+                    bmp.width,
+                    bmp.height,
+                )
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = (env, pdf_id, page_index, target_width, high_priority, expected_gen, out_bitmap);
+            false
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_renderPdfRegionIntoBitmap<
+    'local,
+>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    pdf_id: jlong,
+    page_index: jint,
+    scale: jfloat,
+    viewport_x: jfloat,
+    viewport_y: jfloat,
+    viewport_w: jint,
+    viewport_h: jint,
+    high_priority: jboolean,
+    expected_gen: jlong,
+    out_bitmap: JObject<'local>,
+) -> jboolean {
+    with_env_safe(unowned_env, |env| {
+        #[cfg(target_os = "android")]
+        {
+            if out_bitmap.is_null() {
+                return false;
+            }
+            let Some(pdf) = REGISTRY.pdfs.read().get(&pdf_id).cloned() else {
+                return false;
+            };
+            let Ok(bmp) = pdf.render_region_with_priority(
+                page_index.max(0) as usize,
+                scale,
+                viewport_x,
+                viewport_y,
+                viewport_w.max(16) as u32,
+                viewport_h.max(16) as u32,
+                high_priority,
+                expected_gen.max(0) as u64,
+            ) else {
+                return false;
+            };
+            unsafe {
+                crate::image_decoder::android_ndk_decode::copy_rgba_into_android_bitmap(
+                    env.get_raw(),
+                    out_bitmap.as_raw(),
+                    &bmp.rgba,
+                    bmp.width,
+                    bmp.height,
+                )
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = (
+                env,
+                pdf_id,
+                page_index,
+                scale,
+                viewport_x,
+                viewport_y,
+                viewport_w,
+                viewport_h,
+                high_priority,
+                expected_gen,
+                out_bitmap,
+            );
+            false
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_startPdfSearch<'local>(
     unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
@@ -1440,7 +1743,7 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_rebuildGlobal
         let Some(root) = get_string(env, &root_path) else {
             return 0;
         };
-        let Some(idx) = REGISTRY.search_index.read().clone() else {
+        let Some(idx) = get_or_init_search_index() else {
             return 0;
         };
         idx.rebuild_from_root(&root, max_entries.clamp(1000, 500_000) as usize)
@@ -1459,7 +1762,7 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_searchGlobalI
         let Some(q) = get_string(env, &query) else {
             return std::ptr::null_mut();
         };
-        let Some(idx) = REGISTRY.search_index.read().clone() else {
+        let Some(idx) = get_or_init_search_index() else {
             return std::ptr::null_mut();
         };
         let hits = idx.search(&q, limit.clamp(1, 500) as usize);
@@ -2015,6 +2318,52 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getSheetViewp
     })
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_fillSheetViewportBuffer<
+    'local,
+>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    wb_id: jlong,
+    sheet_index: jint,
+    first_row: jint,
+    row_count: jint,
+    first_col: jint,
+    col_count: jint,
+    out_buf: JByteBuffer<'local>,
+) -> jint {
+    with_env_safe(unowned_env, |env| {
+        if out_buf.is_null() {
+            return 0;
+        }
+        let Some(wb) = REGISTRY.sheets.read().get(&wb_id).cloned() else {
+            return 0;
+        };
+        let Ok(ptr) = env.get_direct_buffer_address(&out_buf) else {
+            return 0;
+        };
+        let Ok(cap) = env.get_direct_buffer_capacity(&out_buf) else {
+            return 0;
+        };
+        if ptr.is_null() || cap == 0 {
+            return 0;
+        }
+        let slice = unsafe { std::slice::from_raw_parts_mut(ptr, cap) };
+        match wb.pack_viewport_window_into(
+            sheet_index.max(0) as usize,
+            first_row.max(0) as u32,
+            row_count.clamp(1, 512) as u32,
+            first_col.max(0) as u32,
+            col_count.clamp(1, 128) as u32,
+            slice,
+        ) {
+            Some(Ok(written)) => written as jint,
+            Some(Err(needed)) => -(needed.min(i32::MAX as usize) as jint),
+            None => 0,
+        }
+    })
+}
+
 fn col_to_letters(mut col: u32) -> String {
     let mut chars = Vec::new();
     loop {
@@ -2211,6 +2560,24 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_openPptxFd<'l
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_relayoutOfficeDoc<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_id: jlong,
+    mobile_width_pt: jfloat,
+) -> jlong {
+    let Some(doc) = REGISTRY.office_docs.read().get(&doc_id).cloned() else {
+        return -1;
+    };
+    let Some(relayouted) = doc.relayout(mobile_width_pt) else {
+        return -1;
+    };
+    let new_id = next_handle();
+    REGISTRY.office_docs.write().insert(new_id, relayouted);
+    new_id
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_closeOfficeDoc<'local>(
     _env: EnvUnowned<'local>,
     _class: JClass<'local>,
@@ -2342,6 +2709,105 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_renderOfficeR
         env.byte_array_from_slice(&out)
             .map(|a| a.into_raw())
             .unwrap_or(std::ptr::null_mut())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_renderOfficeFullPageIntoBitmap<
+    'local,
+>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_id: jlong,
+    page_index: jint,
+    target_width: jint,
+    target_height: jint,
+    out_bitmap: JObject<'local>,
+) -> jboolean {
+    with_env_safe(unowned_env, |env| {
+        #[cfg(target_os = "android")]
+        {
+            if out_bitmap.is_null() {
+                return false;
+            }
+            let Some(doc) = REGISTRY.office_docs.read().get(&doc_id).cloned() else {
+                return false;
+            };
+            let idx = page_index.max(0) as usize;
+            let w = target_width.clamp(64, 2560) as u32;
+            let h = target_height.clamp(64, 3840) as u32;
+            let Some(rgba) = doc.render_full_page(idx, w, h) else {
+                return false;
+            };
+            unsafe {
+                crate::image_decoder::android_ndk_decode::copy_rgba_into_android_bitmap(
+                    env.get_raw(),
+                    out_bitmap.as_raw(),
+                    &rgba,
+                    w,
+                    h,
+                )
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = (env, doc_id, page_index, target_width, target_height, out_bitmap);
+            false
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_renderOfficeRegionIntoBitmap<
+    'local,
+>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_id: jlong,
+    page_index: jint,
+    scale: jfloat,
+    vx: jfloat,
+    vy: jfloat,
+    vw: jint,
+    vh: jint,
+    out_bitmap: JObject<'local>,
+) -> jboolean {
+    with_env_safe(unowned_env, |env| {
+        #[cfg(target_os = "android")]
+        {
+            if out_bitmap.is_null() {
+                return false;
+            }
+            let Some(doc) = REGISTRY.office_docs.read().get(&doc_id).cloned() else {
+                return false;
+            };
+            let w = vw.clamp(16, 4096) as u32;
+            let h = vh.clamp(16, 4096) as u32;
+            let Some(rgba) = doc.render_region(
+                page_index.max(0) as usize,
+                scale,
+                vx.round() as i32,
+                vy.round() as i32,
+                w,
+                h,
+            ) else {
+                return false;
+            };
+            unsafe {
+                crate::image_decoder::android_ndk_decode::copy_rgba_into_android_bitmap(
+                    env.get_raw(),
+                    out_bitmap.as_raw(),
+                    &rgba,
+                    w,
+                    h,
+                )
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = (env, doc_id, page_index, scale, vx, vy, vw, vh, out_bitmap);
+            false
+        }
     })
 }
 

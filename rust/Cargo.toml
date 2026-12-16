@@ -18,6 +18,12 @@ strip = "symbols"
 [profile.release.package.velox-core]
 opt-level = 3
 
+[profile.release.package.velox-doclayout]
+opt-level = 3
+
+[profile.release.package.velox-sheet]
+opt-level = 3
+
 [profile.release.package."vello_cpu@0.3"]
 opt-level = 3
 
@@ -34,6 +40,39 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.zune-jpeg]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.release.package.aes]
+opt-level = 3
+
+[profile.release.package.sha1]
+opt-level = 3
+
+[profile.release.package."sha2@0.10"]
+opt-level = 3
+
+[profile.release.package."sha2@0.11"]
+opt-level = 3
+
+[profile.release.package.hmac]
+opt-level = 3
+
+[profile.release.package.skrifa]
+opt-level = 3
+
+[profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.lz4_flex]
+opt-level = 3
+
+[profile.release.package.memchr]
 opt-level = 3
 
 [profile.release-with-debug]

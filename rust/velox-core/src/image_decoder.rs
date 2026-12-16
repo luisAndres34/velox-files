@@ -81,7 +81,64 @@ pub fn decode_image_or_thumb(
         ));
     }
 
-    let mut file = File::open(path)?;
+    let file = File::open(path)?;
+
+    // Fast path for small thumbnails (max_dim <= 256):
+    // 1. Pread only the first 64 KB to extract an embedded EXIF IFD1 JPEG thumbnail (< 0.3 ms, ~80 KB RAM).
+    // 2. On Android API 30+, use AImageDecoder_setTargetSize (1/8 DCT scaling without decoding 50 MP).
+    if max_dim > 0 && max_dim <= 256 {
+        let mut head = [0u8; 64 * 1024];
+        if let Ok(n) = crate::pool::pread_exact_or_eof(&file, 0, &mut head) {
+            if n >= 12 && head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF {
+                if let Some(exif_jpeg) = extract_exif_jpeg_thumb(&head[..n]) {
+                    if let Ok(mut decoded) = decode_jpeg_zune(exif_jpeg, max_dim) {
+                        decoded.decoder_name = "exif-thumb+zune";
+                        decoded.decode_micros = t0.elapsed().as_micros() as u64;
+                        if use_cache {
+                            if let Some(c) = cache {
+                                let _ = c.put(
+                                    inode,
+                                    mtime,
+                                    size,
+                                    max_dim,
+                                    decoded.width,
+                                    decoded.height,
+                                    &decoded.rgba,
+                                );
+                            }
+                        }
+                        return Ok(decoded);
+                    }
+                }
+            }
+        }
+
+        #[cfg(target_os = "android")]
+        {
+            use std::os::unix::io::AsRawFd;
+            if let Ok(mut decoded) =
+                android_ndk_decode::decode_fd_via_aimagedecoder_rgba(file.as_raw_fd(), max_dim)
+            {
+                decoded.decode_micros = t0.elapsed().as_micros() as u64;
+                if use_cache {
+                    if let Some(c) = cache {
+                        let _ = c.put(
+                            inode,
+                            mtime,
+                            size,
+                            max_dim,
+                            decoded.width,
+                            decoded.height,
+                            &decoded.rgba,
+                        );
+                    }
+                }
+                return Ok(decoded);
+            }
+        }
+    }
+
+    let mut file = file;
     let mut raw = Vec::with_capacity(size as usize);
     file.read_to_end(&mut raw)?;
 
@@ -204,6 +261,82 @@ fn decode_bytes_fast(
         io::ErrorKind::InvalidData,
         "Unsupported image format",
     ))
+}
+
+/// Extracts an embedded EXIF IFD1 JPEG thumbnail slice from the first ~64 KB of a JPEG file.
+/// Zero heap allocations, strictly bounds-checked.
+pub fn extract_exif_jpeg_thumb(data: &[u8]) -> Option<&[u8]> {
+    if data.len() < 16 || data[0] != 0xFF || data[1] != 0xD8 {
+        return None;
+    }
+    let mut pos = 2usize;
+    while pos + 4 <= data.len() {
+        if data[pos] != 0xFF {
+            return None;
+        }
+        let marker = data[pos + 1];
+        if marker == 0xDA || marker == 0xD9 {
+            return None;
+        }
+        if marker == 0xFF {
+            pos += 1;
+            continue;
+        }
+        let seg_len = u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as usize;
+        if seg_len < 2 || pos + 2 + seg_len > data.len() {
+            return None;
+        }
+        let seg = &data[pos + 4..pos + 2 + seg_len];
+        if marker == 0xE1 && seg.len() >= 14 && &seg[0..6] == b"Exif\0\0" {
+            let tiff = &seg[6..];
+            let le = match &tiff[0..2] {
+                b"II" => true,
+                b"MM" => false,
+                _ => return None,
+            };
+            let rd_u16 = |off: usize| -> Option<u16> {
+                let b: [u8; 2] = tiff.get(off..off + 2)?.try_into().ok()?;
+                Some(if le { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) })
+            };
+            let rd_u32 = |off: usize| -> Option<u32> {
+                let b: [u8; 4] = tiff.get(off..off + 4)?.try_into().ok()?;
+                Some(if le { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) })
+            };
+            if rd_u16(2)? != 42 {
+                return None;
+            }
+            let ifd0 = rd_u32(4)? as usize;
+            let n0 = rd_u16(ifd0)? as usize;
+            let ifd1_ptr_off = ifd0.checked_add(2)?.checked_add(n0.checked_mul(12)?)?;
+            let ifd1 = rd_u32(ifd1_ptr_off)? as usize;
+            if ifd1 == 0 || ifd1 >= tiff.len() {
+                return None;
+            }
+            let n1 = rd_u16(ifd1)? as usize;
+            let mut thumb_off: Option<usize> = None;
+            let mut thumb_len: Option<usize> = None;
+            for i in 0..n1.min(64) {
+                let e = ifd1.checked_add(2)?.checked_add(i * 12)?;
+                let tag = rd_u16(e)?;
+                let val = rd_u32(e + 8)? as usize;
+                match tag {
+                    0x0201 => thumb_off = Some(val),
+                    0x0202 => thumb_len = Some(val),
+                    _ => {}
+                }
+            }
+            let (off, len) = (thumb_off?, thumb_len?);
+            if len >= 128 && off.checked_add(len)? <= tiff.len() {
+                let slice = &tiff[off..off + len];
+                if slice.len() >= 3 && slice[0] == 0xFF && slice[1] == 0xD8 && slice[2] == 0xFF {
+                    return Some(slice);
+                }
+            }
+            return None;
+        }
+        pos += 2 + seg_len;
+    }
+    None
 }
 
 fn decode_jpeg_zune(raw: &[u8], max_dim: u32) -> io::Result<DecodedImage> {
@@ -457,7 +590,50 @@ pub mod android_ndk_decode {
     type FnAhbRelease = unsafe extern "C" fn(*mut AHardwareBuffer);
     type FnAhbToJava = unsafe extern "C" fn(*mut RawJNIEnv, *mut AHardwareBuffer) -> jobject;
 
+    #[repr(C)]
+    pub struct AndroidBitmapInfo {
+        pub width: u32,
+        pub height: u32,
+        pub stride: u32,
+        pub format: i32,
+        pub flags: u32,
+    }
+
+    type FnBitmapGetInfo =
+        unsafe extern "C" fn(*mut RawJNIEnv, jobject, *mut AndroidBitmapInfo) -> c_int;
+    type FnBitmapLockPixels =
+        unsafe extern "C" fn(*mut RawJNIEnv, jobject, *mut *mut c_void) -> c_int;
+    type FnBitmapUnlockPixels = unsafe extern "C" fn(*mut RawJNIEnv, jobject) -> c_int;
+
+    struct NdkImageApi {
+        ahb_alloc: Option<FnAhbAllocate>,
+        ahb_desc: Option<FnAhbDescribe>,
+        ahb_lock: Option<FnAhbLock>,
+        ahb_unlock: Option<FnAhbUnlock>,
+        ahb_release: Option<FnAhbRelease>,
+        ahb_to_java: Option<FnAhbToJava>,
+        aid_create_fd: Option<FnCreateFromFd>,
+        aid_get_header: Option<FnGetHeaderInfo>,
+        aid_get_w: Option<FnGetWidth>,
+        aid_get_h: Option<FnGetHeight>,
+        aid_set_size: Option<FnSetTargetSize>,
+        aid_set_fmt: Option<FnSetBitmapFormat>,
+        aid_decode: Option<FnDecodeImage>,
+        aid_delete: Option<FnDelete>,
+        bmp_get_info: Option<FnBitmapGetInfo>,
+        bmp_lock: Option<FnBitmapLockPixels>,
+        bmp_unlock: Option<FnBitmapUnlockPixels>,
+    }
+
+    unsafe impl Send for NdkImageApi {}
+    unsafe impl Sync for NdkImageApi {}
+
+    static NDK_API: std::sync::OnceLock<NdkImageApi> = std::sync::OnceLock::new();
+
     unsafe fn sym<T>(handle: *mut c_void, name: &[u8]) -> Option<T> {
+        if handle.is_null() {
+            return None;
+        }
         unsafe {
             let ptr = libc::dlsym(handle, name.as_ptr() as *const c_char);
             if ptr.is_null() {
@@ -465,6 +641,169 @@ pub mod android_ndk_decode {
             } else {
                 Some(std::mem::transmute_copy(&ptr))
             }
+        }
+    }
+
+    fn ndk_api() -> &'static NdkImageApi {
+        NDK_API.get_or_init(|| unsafe {
+            let lib_android = libc::dlopen(
+                CStr::from_bytes_with_nul(b"libandroid.so\0")
+                    .unwrap()
+                    .as_ptr(),
+                libc::RTLD_NOW,
+            );
+            let lib_gfx = libc::dlopen(
+                CStr::from_bytes_with_nul(b"libjnigraphics.so\0")
+                    .unwrap()
+                    .as_ptr(),
+                libc::RTLD_NOW,
+            );
+            NdkImageApi {
+                ahb_alloc: sym(lib_android, b"AHardwareBuffer_allocate\0"),
+                ahb_desc: sym(lib_android, b"AHardwareBuffer_describe\0"),
+                ahb_lock: sym(lib_android, b"AHardwareBuffer_lock\0"),
+                ahb_unlock: sym(lib_android, b"AHardwareBuffer_unlock\0"),
+                ahb_release: sym(lib_android, b"AHardwareBuffer_release\0"),
+                ahb_to_java: sym(lib_android, b"AHardwareBuffer_toHardwareBuffer\0"),
+                aid_create_fd: sym(lib_gfx, b"AImageDecoder_createFromFd\0"),
+                aid_get_header: sym(lib_gfx, b"AImageDecoder_getHeaderInfo\0"),
+                aid_get_w: sym(lib_gfx, b"AImageDecoderHeaderInfo_getWidth\0"),
+                aid_get_h: sym(lib_gfx, b"AImageDecoderHeaderInfo_getHeight\0"),
+                aid_set_size: sym(lib_gfx, b"AImageDecoder_setTargetSize\0"),
+                aid_set_fmt: sym(lib_gfx, b"AImageDecoder_setAndroidBitmapFormat\0"),
+                aid_decode: sym(lib_gfx, b"AImageDecoder_decodeImage\0"),
+                aid_delete: sym(lib_gfx, b"AImageDecoder_delete\0"),
+                bmp_get_info: sym(lib_gfx, b"AndroidBitmap_getInfo\0"),
+                bmp_lock: sym(lib_gfx, b"AndroidBitmap_lockPixels\0"),
+                bmp_unlock: sym(lib_gfx, b"AndroidBitmap_unlockPixels\0"),
+            }
+        })
+    }
+
+    /// Copies RGBA8888 pixels directly into an Android `Bitmap` via `AndroidBitmap_lockPixels`,
+    /// eliminating `Vec -> jbyteArray -> copyPixelsFromBuffer` copies and GC spikes.
+    pub unsafe fn copy_rgba_into_android_bitmap(
+        env_raw: *mut RawJNIEnv,
+        bitmap: jobject,
+        src_rgba: &[u8],
+        src_w: u32,
+        src_h: u32,
+    ) -> bool {
+        if bitmap.is_null() || src_w == 0 || src_h == 0 {
+            return false;
+        }
+        let api = ndk_api();
+        let (Some(get_info), Some(lock), Some(unlock)) =
+            (api.bmp_get_info, api.bmp_lock, api.bmp_unlock)
+        else {
+            return false;
+        };
+        unsafe {
+            let mut info: AndroidBitmapInfo = std::mem::zeroed();
+            if get_info(env_raw, bitmap, &mut info) != 0 {
+                return false;
+            }
+            if info.format != ANDROID_BITMAP_FORMAT_RGBA_8888
+                || info.width < src_w
+                || info.height < src_h
+            {
+                return false;
+            }
+            let src_stride = (src_w as usize) * 4;
+            if src_rgba.len() < src_stride * (src_h as usize) {
+                return false;
+            }
+            let mut dst_ptr: *mut c_void = ptr::null_mut();
+            if lock(env_raw, bitmap, &mut dst_ptr) != 0 || dst_ptr.is_null() {
+                return false;
+            }
+            let dst_base = dst_ptr as *mut u8;
+            let dst_stride = info.stride as usize;
+            if dst_stride == src_stride {
+                ptr::copy_nonoverlapping(src_rgba.as_ptr(), dst_base, src_stride * (src_h as usize));
+            } else {
+                for y in 0..src_h as usize {
+                    ptr::copy_nonoverlapping(
+                        src_rgba.as_ptr().add(y * src_stride),
+                        dst_base.add(y * dst_stride),
+                        src_stride,
+                    );
+                }
+            }
+            let _ = unlock(env_raw, bitmap);
+            true
+        }
+    }
+
+    /// Center-crops & scales `src_rgba` (`src_w x src_h`) directly into `bitmap` via
+    /// `AndroidBitmap_lockPixels` (zero `jbyteArray` allocation on the JVM heap).
+    pub unsafe fn copy_center_crop_rgba_into_android_bitmap(
+        env_raw: *mut RawJNIEnv,
+        bitmap: jobject,
+        src_rgba: &[u8],
+        src_w: u32,
+        src_h: u32,
+    ) -> bool {
+        if bitmap.is_null() || src_w == 0 || src_h == 0 {
+            return false;
+        }
+        let api = ndk_api();
+        let (Some(get_info), Some(lock), Some(unlock)) =
+            (api.bmp_get_info, api.bmp_lock, api.bmp_unlock)
+        else {
+            return false;
+        };
+        unsafe {
+            let mut info: AndroidBitmapInfo = std::mem::zeroed();
+            if get_info(env_raw, bitmap, &mut info) != 0
+                || info.format != ANDROID_BITMAP_FORMAT_RGBA_8888
+                || info.width == 0
+                || info.height == 0
+            {
+                return false;
+            }
+            let src_stride = (src_w as usize) * 4;
+            if src_rgba.len() < src_stride * (src_h as usize) {
+                return false;
+            }
+            let mut dst_ptr: *mut c_void = ptr::null_mut();
+            if lock(env_raw, bitmap, &mut dst_ptr) != 0 || dst_ptr.is_null() {
+                return false;
+            }
+            let dst_w = info.width as usize;
+            let dst_h = info.height as usize;
+            let dst_stride = info.stride as usize;
+            let dst_base = dst_ptr as *mut u8;
+
+            if src_w as usize == dst_w && src_h as usize == dst_h {
+                if dst_stride == src_stride {
+                    ptr::copy_nonoverlapping(src_rgba.as_ptr(), dst_base, src_stride * dst_h);
+                } else {
+                    for y in 0..dst_h {
+                        ptr::copy_nonoverlapping(
+                            src_rgba.as_ptr().add(y * src_stride),
+                            dst_base.add(y * dst_stride),
+                            src_stride,
+                        );
+                    }
+                }
+            } else {
+                // Center-crop square region from source and map into dst_w x dst_h
+                let side = src_w.min(src_h) as usize;
+                let ox = (src_w as usize - side) / 2;
+                let oy = (src_h as usize - side) / 2;
+                for y in 0..dst_h {
+                    let sy = oy + (y * side) / dst_h;
+                    let src_row = src_rgba.as_ptr().add(sy * src_stride);
+                    let dst_row = dst_base.add(y * dst_stride);
+                    for x in 0..dst_w {
+                        let sx = ox + (x * side) / dst_w;
+                        ptr::copy_nonoverlapping(src_row.add(sx * 4), dst_row.add(x * 4), 4);
+                    }
+                }
+            }
+            let _ = unlock(env_raw, bitmap);
+            true
         }
     }
 
@@ -486,44 +825,29 @@ pub mod android_ndk_decode {
         if raw_fd < 0 {
             return None;
         }
+        let api = ndk_api();
+        let ahb_alloc = api.ahb_alloc?;
+        let ahb_desc = api.ahb_desc?;
+        let ahb_lock = api.ahb_lock?;
+        let ahb_unlock = api.ahb_unlock?;
+        let ahb_release = api.ahb_release?;
+        let ahb_to_java = api.ahb_to_java?;
+
         unsafe {
-            let lib_android = libc::dlopen(
-                CStr::from_bytes_with_nul(b"libandroid.so\0").ok()?.as_ptr(),
-                libc::RTLD_NOW,
-            );
-            if lib_android.is_null() {
-                return None;
-            }
-            let ahb_alloc: FnAhbAllocate = sym(lib_android, b"AHardwareBuffer_allocate\0")?;
-            let ahb_desc: FnAhbDescribe = sym(lib_android, b"AHardwareBuffer_describe\0")?;
-            let ahb_lock: FnAhbLock = sym(lib_android, b"AHardwareBuffer_lock\0")?;
-            let ahb_unlock: FnAhbUnlock = sym(lib_android, b"AHardwareBuffer_unlock\0")?;
-            let ahb_release: FnAhbRelease = sym(lib_android, b"AHardwareBuffer_release\0")?;
-            let ahb_to_java: FnAhbToJava = sym(lib_android, b"AHardwareBuffer_toHardwareBuffer\0")?;
-
-            let lib_jni_gfx = libc::dlopen(
-                CStr::from_bytes_with_nul(b"libjnigraphics.so\0").ok()?.as_ptr(),
-                libc::RTLD_NOW,
-            );
-
-            let decoded_via_aid = if !lib_jni_gfx.is_null() {
-                let dup_fd = libc::dup(raw_fd);
-                if dup_fd >= 0 {
-                    let _ = libc::lseek(dup_fd, 0, libc::SEEK_SET);
-                    let owned = File::from_raw_fd(dup_fd);
-                    decode_direct_aid_fd_into_ahb(
-                        lib_jni_gfx,
-                        owned.as_raw_fd(),
-                        max_dim,
-                        ahb_alloc,
-                        ahb_desc,
-                        ahb_lock,
-                        ahb_unlock,
-                        ahb_release,
-                    )
-                } else {
-                    None
-                }
+            let dup_fd = libc::dup(raw_fd);
+            let decoded_via_aid = if dup_fd >= 0 {
+                let _ = libc::lseek(dup_fd, 0, libc::SEEK_SET);
+                let owned = File::from_raw_fd(dup_fd);
+                decode_direct_aid_fd_into_ahb(
+                    api,
+                    owned.as_raw_fd(),
+                    max_dim,
+                    ahb_alloc,
+                    ahb_desc,
+                    ahb_lock,
+                    ahb_unlock,
+                    ahb_release,
+                )
             } else {
                 None
             };
@@ -555,7 +879,7 @@ pub mod android_ndk_decode {
     }
 
     unsafe fn decode_direct_aid_fd_into_ahb(
-        lib_gfx: *mut c_void,
+        api: &NdkImageApi,
         fd: c_int,
         max_dim: u32,
         ahb_alloc: FnAhbAllocate,
@@ -564,16 +888,15 @@ pub mod android_ndk_decode {
         ahb_unlock: FnAhbUnlock,
         ahb_release: FnAhbRelease,
     ) -> Option<(*mut AHardwareBuffer, u32, u32, u32, u32)> {
+        let create_fd = api.aid_create_fd?;
+        let get_header = api.aid_get_header?;
+        let get_w = api.aid_get_w?;
+        let get_h = api.aid_get_h?;
+        let set_size = api.aid_set_size?;
+        let set_fmt = api.aid_set_fmt?;
+        let decode = api.aid_decode?;
+        let delete = api.aid_delete?;
         unsafe {
-            let create_fd: FnCreateFromFd = sym(lib_gfx, b"AImageDecoder_createFromFd\0")?;
-            let get_header: FnGetHeaderInfo = sym(lib_gfx, b"AImageDecoder_getHeaderInfo\0")?;
-            let get_w: FnGetWidth = sym(lib_gfx, b"AImageDecoderHeaderInfo_getWidth\0")?;
-            let get_h: FnGetHeight = sym(lib_gfx, b"AImageDecoderHeaderInfo_getHeight\0")?;
-            let set_size: FnSetTargetSize = sym(lib_gfx, b"AImageDecoder_setTargetSize\0")?;
-            let set_fmt: FnSetBitmapFormat =
-                sym(lib_gfx, b"AImageDecoder_setAndroidBitmapFormat\0")?;
-            let decode: FnDecodeImage = sym(lib_gfx, b"AImageDecoder_decodeImage\0")?;
-            let delete: FnDelete = sym(lib_gfx, b"AImageDecoder_delete\0")?;
 
             let mut decoder: *mut AImageDecoder = ptr::null_mut();
             if create_fd(fd, &mut decoder) != 0 || decoder.is_null() {
@@ -717,33 +1040,32 @@ pub mod android_ndk_decode {
     }
 
     pub fn decode_fd_via_aimagedecoder_rgba(raw_fd: i32, max_dim: u32) -> io::Result<DecodedImage> {
+        let api = ndk_api();
+        let create_fd = api
+            .aid_create_fd
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "API < 30"))?;
+        let get_header = api
+            .aid_get_header
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "API < 30"))?;
+        let get_w = api
+            .aid_get_w
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "API < 30"))?;
+        let get_h = api
+            .aid_get_h
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "API < 30"))?;
+        let set_size = api
+            .aid_set_size
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "API < 30"))?;
+        let set_fmt = api
+            .aid_set_fmt
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "API < 30"))?;
+        let decode = api
+            .aid_decode
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "API < 30"))?;
+        let delete = api
+            .aid_delete
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "API < 30"))?;
         unsafe {
-            let lib_gfx = libc::dlopen(
-                CStr::from_bytes_with_nul(b"libjnigraphics.so\0")
-                    .unwrap()
-                    .as_ptr(),
-                libc::RTLD_NOW,
-            );
-            if lib_gfx.is_null() {
-                return Err(io::Error::new(io::ErrorKind::Unsupported, "No libjnigraphics"));
-            }
-            let create_fd: FnCreateFromFd = sym(lib_gfx, b"AImageDecoder_createFromFd\0")
-                .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "API < 30"))?;
-            let get_header: FnGetHeaderInfo = sym(lib_gfx, b"AImageDecoder_getHeaderInfo\0")
-                .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "API < 30"))?;
-            let get_w: FnGetWidth = sym(lib_gfx, b"AImageDecoderHeaderInfo_getWidth\0")
-                .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "API < 30"))?;
-            let get_h: FnGetHeight = sym(lib_gfx, b"AImageDecoderHeaderInfo_getHeight\0")
-                .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "API < 30"))?;
-            let set_size: FnSetTargetSize = sym(lib_gfx, b"AImageDecoder_setTargetSize\0")
-                .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "API < 30"))?;
-            let set_fmt: FnSetBitmapFormat =
-                sym(lib_gfx, b"AImageDecoder_setAndroidBitmapFormat\0")
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "API < 30"))?;
-            let decode: FnDecodeImage = sym(lib_gfx, b"AImageDecoder_decodeImage\0")
-                .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "API < 30"))?;
-            let delete: FnDelete = sym(lib_gfx, b"AImageDecoder_delete\0")
-                .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "API < 30"))?;
 
             let dup_fd = libc::dup(raw_fd);
             if dup_fd < 0 {

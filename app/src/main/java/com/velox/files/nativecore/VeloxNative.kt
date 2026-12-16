@@ -94,6 +94,8 @@ object VeloxNative {
 
     external fun statVisibleWindow(sessionId: Long, start: Int, count: Int, margin: Int): Int
     external fun getVisibleWindowBuffer(sessionId: Long, start: Int, count: Int): ByteBuffer?
+    external fun fillVisibleWindowBuffer(sessionId: Long, start: Int, count: Int, outBuf: ByteBuffer): Int
+    external fun getAllVisibleEntryIds(sessionId: Long): IntArray?
     external fun getEntryFullPath(sessionId: Long, entryId: Int): String?
 
     // Real-time rustix::fs::inotify watcher
@@ -138,6 +140,14 @@ object VeloxNative {
     ): LongArray?
 
     // SIMD Image decoder (`zune-jpeg`, `image-png`, `AImageDecoder` + `AHardwareBuffer`, `redb`+`lz4_flex`)
+    external fun decodeThumbIntoBitmap(
+        path: String,
+        maxDim: Int,
+        useCache: Boolean,
+        expectedScrollGen: Long,
+        outBitmap: android.graphics.Bitmap
+    ): Boolean
+
     external fun decodeImageRgba(
         path: String,
         maxDim: Int,
@@ -168,7 +178,16 @@ object VeloxNative {
     external fun getPdfPageCount(pdfId: Long): Int
     external fun getPdfGeometry(pdfId: Long): FloatArray?
     external fun getPdfPageSize(pdfId: Long, pageIndex: Int): FloatArray?
+    external fun bumpPdfRenderGen(pdfId: Long): Long
     external fun renderPdfFullPage(pdfId: Long, pageIndex: Int, targetWidth: Int): ByteArray?
+    external fun renderPdfFullPageIntoBitmap(
+        pdfId: Long,
+        pageIndex: Int,
+        targetWidth: Int,
+        highPriority: Boolean,
+        expectedGen: Long,
+        outBitmap: android.graphics.Bitmap
+    ): Boolean
     external fun renderPdfRegion(
         pdfId: Long,
         pageIndex: Int,
@@ -178,6 +197,18 @@ object VeloxNative {
         viewportW: Int,
         viewportH: Int
     ): ByteArray?
+    external fun renderPdfRegionIntoBitmap(
+        pdfId: Long,
+        pageIndex: Int,
+        scale: Float,
+        viewportX: Float,
+        viewportY: Float,
+        viewportW: Int,
+        viewportH: Int,
+        highPriority: Boolean,
+        expectedGen: Long,
+        outBitmap: android.graphics.Bitmap
+    ): Boolean
     external fun startPdfSearch(
         pdfId: Long,
         query: String,
@@ -239,6 +270,15 @@ object VeloxNative {
         firstCol: Int,
         colCount: Int
     ): ByteBuffer?
+    external fun fillSheetViewportBuffer(
+        wbId: Long,
+        sheetIndex: Int,
+        firstRow: Int,
+        rowCount: Int,
+        firstCol: Int,
+        colCount: Int,
+        outBuf: ByteBuffer
+    ): Int
     external fun getSheetCellDetail(wbId: Long, sheetIndex: Int, row: Int, col: Int): Array<String>?
     external fun startSheetSearch(
         wbId: Long,
@@ -254,6 +294,7 @@ object VeloxNative {
     // Fases 3-5: Unified `vello_cpu` + `usvg` Office Engine (DOCX & PPTX)
     external fun openDocx(path: String, password: String, mobileWidthPt: Float): Long
     external fun openDocxFd(fd: Int, password: String, mobileWidthPt: Float): Long
+    external fun relayoutOfficeDoc(docId: Long, mobileWidthPt: Float): Long
     external fun openPptx(path: String, password: String): Long
     external fun openPptxFd(fd: Int, password: String): Long
     external fun closeOfficeDoc(docId: Long)
@@ -261,6 +302,13 @@ object VeloxNative {
     external fun getOfficeGeometry(docId: Long): FloatArray?
     external fun getOfficeSlideNotes(docId: Long, pageIndex: Int): String?
     external fun renderOfficeFullPage(docId: Long, pageIndex: Int, targetWidth: Int): ByteArray?
+    external fun renderOfficeFullPageIntoBitmap(
+        docId: Long,
+        pageIndex: Int,
+        targetWidth: Int,
+        targetHeight: Int,
+        outBitmap: android.graphics.Bitmap
+    ): Boolean
     external fun renderOfficeRegion(
         docId: Long,
         pageIndex: Int,
@@ -270,6 +318,16 @@ object VeloxNative {
         vw: Int,
         vh: Int
     ): ByteArray?
+    external fun renderOfficeRegionIntoBitmap(
+        docId: Long,
+        pageIndex: Int,
+        scale: Float,
+        vx: Float,
+        vy: Float,
+        vw: Int,
+        vh: Int,
+        outBitmap: android.graphics.Bitmap
+    ): Boolean
     external fun startOfficeSearch(docId: Long, query: String, caseSensitive: Boolean, wholeWord: Boolean): Long
     external fun cancelOfficeSearch(docId: Long)
     external fun getOfficeSearchStatus(docId: Long, searchGen: Long): IntArray?

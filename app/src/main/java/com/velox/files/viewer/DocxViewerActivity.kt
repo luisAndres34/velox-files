@@ -364,7 +364,7 @@ class DocxViewerActivity : AppCompatActivity() {
                 VeloxNative.getOfficeGeometry(newId) ?: FloatArray(0)
             }
             pageCount = (geom.size / 3).coerceAtLeast(1)
-            val renderer = createOfficeRenderer(newId)
+            val renderer = createOfficeRenderer(newId, geom)
             docView.bindDocument(pageCount, geom, renderer)
             scrubberView.setScrubEnabled(pageCount > 1)
             floatingTopBar.setSubtitle(
@@ -388,7 +388,49 @@ class DocxViewerActivity : AppCompatActivity() {
         mobileReflow = !mobileReflow
         reflowDockBtn.setLabel(if (mobileReflow) "Página" else "Móvil")
         reflowDockBtn.setActive(mobileReflow)
-        openDocxAsync(activePassword, restoreFraction = frac)
+
+        val oldId = docId
+        if (oldId > 0L) {
+            val mobileWidthPt = if (mobileReflow) {
+                (resources.displayMetrics.widthPixels / resources.displayMetrics.density)
+                    .coerceIn(300f, 440f)
+            } else {
+                0f
+            }
+            lifecycleScope.launch {
+                val newId = withContext(Dispatchers.IO) {
+                    VeloxNative.relayoutOfficeDoc(oldId, mobileWidthPt)
+                }
+                if (isFinishing || isDestroyed) {
+                    if (newId > 0L) VeloxNative.closeOfficeDoc(newId)
+                    return@launch
+                }
+                if (newId > 0L) {
+                    VeloxNative.closeOfficeDoc(oldId)
+                    docId = newId
+                    val geom = withContext(Dispatchers.IO) {
+                        VeloxNative.getOfficeGeometry(newId) ?: FloatArray(0)
+                    }
+                    pageCount = (geom.size / 3).coerceAtLeast(1)
+                    docView.bindDocument(pageCount, geom, createOfficeRenderer(newId, geom))
+                    scrubberView.setScrubEnabled(pageCount > 1)
+                    floatingTopBar.setSubtitle(
+                        if (mobileReflow) "Modo lectura · Página 1 / $pageCount"
+                        else "Página 1 / $pageCount"
+                    )
+                    if (frac > 0.01f) {
+                        docView.scrollToFraction(frac, deferRender = false)
+                    }
+                    if (searchCapsule.visibility == View.VISIBLE && !searchInput.text.isNullOrBlank()) {
+                        scheduleLiveSearch(immediate = true)
+                    }
+                    return@launch
+                }
+                openDocxAsync(activePassword, restoreFraction = frac)
+            }
+        } else {
+            openDocxAsync(activePassword, restoreFraction = frac)
+        }
     }
 
     private fun promptPasswordDialog(isRetry: Boolean) {
@@ -414,11 +456,19 @@ class DocxViewerActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun createOfficeRenderer(id: Long): ContinuousPdfView.PageRenderer =
+    private fun createOfficeRenderer(id: Long, geom: FloatArray): ContinuousPdfView.PageRenderer =
         object : ContinuousPdfView.PageRenderer {
             override fun renderBasePage(pageIndex: Int, targetWidthPx: Int): Bitmap? {
-                val raw = VeloxNative.renderOfficeFullPage(id, pageIndex, targetWidthPx) ?: return null
-                return decodeOfficeRgbaPacket(raw)
+                val base = pageIndex * 3
+                val pw = geom.getOrElse(base) { 612f }.coerceAtLeast(1f)
+                val ph = geom.getOrElse(base + 1) { 792f }.coerceAtLeast(1f)
+                val w = targetWidthPx.coerceIn(64, 2560)
+                val h = kotlin.math.round(w.toFloat() * (ph / pw)).toInt().coerceIn(64, 3840)
+                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                if (VeloxNative.renderOfficeFullPageIntoBitmap(id, pageIndex, w, h, bmp)) {
+                    return bmp
+                }
+                return null
             }
 
             override fun renderPageRegion(
@@ -429,10 +479,16 @@ class DocxViewerActivity : AppCompatActivity() {
                 viewportW: Int,
                 viewportH: Int
             ): Bitmap? {
-                val raw = VeloxNative.renderOfficeRegion(
-                    id, pageIndex, scalePxPerPt, viewportX, viewportY, viewportW, viewportH
-                ) ?: return null
-                return decodeOfficeRgbaPacket(raw)
+                val w = viewportW.coerceIn(16, 4096)
+                val h = viewportH.coerceIn(16, 4096)
+                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                if (VeloxNative.renderOfficeRegionIntoBitmap(
+                        id, pageIndex, scalePxPerPt, viewportX, viewportY, w, h, bmp
+                    )
+                ) {
+                    return bmp
+                }
+                return null
             }
 
             override fun getPageHighlights(pageIndex: Int): FloatArray? {

@@ -503,6 +503,16 @@ class SheetViewerActivity : AppCompatActivity() {
                     id, targetSheetIdx, firstRow, rowCount, firstCol, colCount
                 )
 
+                override fun fillViewportBuffer(
+                    firstRow: Int,
+                    rowCount: Int,
+                    firstCol: Int,
+                    colCount: Int,
+                    outBuf: ByteBuffer
+                ): Int = VeloxNative.fillSheetViewportBuffer(
+                    id, targetSheetIdx, firstRow, rowCount, firstCol, colCount, outBuf
+                )
+
                 override fun fetchColWidths(startCol: Int, count: Int): FloatArray? =
                     VeloxNative.getSheetColWidths(id, targetSheetIdx, startCol, count)
 

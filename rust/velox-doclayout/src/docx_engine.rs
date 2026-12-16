@@ -93,8 +93,16 @@ pub fn open_docx_bytes(
     )
     .map_err(|e| DocOpenError::InvalidFormat(format!("DOCX parse error: {e}")))?;
 
-    let pkg = &envelope.document.package;
-    let doc = layout_docx_package(pkg, &parts, mobile_width_pt);
+    let parsed = Arc::new((envelope, parts));
+    let doc = layout_docx_package(&parsed.0.document.package, &parsed.1, mobile_width_pt);
+    let parsed_for_relayout = Arc::clone(&parsed);
+    let doc = doc.with_relayout_fn(move |new_mobile_width_pt| {
+        layout_docx_package(
+            &parsed_for_relayout.0.document.package,
+            &parsed_for_relayout.1,
+            new_mobile_width_pt,
+        )
+    });
     Ok(Arc::new(doc))
 }
 

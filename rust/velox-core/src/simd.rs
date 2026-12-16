@@ -90,36 +90,41 @@ pub fn is_likely_binary(sample: &[u8]) -> bool {
     non_text * 10 > check_len
 }
 
-/// Case-insensitive ASCII substring search with zero allocations.
+/// Case-insensitive ASCII substring search with zero allocations using SIMD `memchr2`.
 /// Expects `needle_lower` to already be ASCII-lowercased.
 #[inline]
 pub fn ascii_contains_ignore_case(haystack: &[u8], needle_lower: &[u8]) -> bool {
-    if needle_lower.is_empty() {
+    let nlen = needle_lower.len();
+    if nlen == 0 {
         return true;
     }
-    if needle_lower.len() > haystack.len() {
+    if nlen > haystack.len() {
         return false;
     }
     let first_lo = needle_lower[0];
     let first_hi = first_lo.to_ascii_uppercase();
-    let max_start = haystack.len() - needle_lower.len();
+    let max_start = haystack.len() - nlen;
 
-    let mut i = 0;
-    while i <= max_start {
-        let b = haystack[i];
-        if b == first_lo || b == first_hi {
-            let mut matched = true;
-            for j in 1..needle_lower.len() {
-                if haystack[i + j].to_ascii_lowercase() != needle_lower[j] {
-                    matched = false;
-                    break;
-                }
-            }
-            if matched {
-                return true;
+    let mut pos = 0usize;
+    while pos <= max_start {
+        let Some(rel) = memchr::memchr2(first_lo, first_hi, &haystack[pos..=max_start]) else {
+            return false;
+        };
+        let i = pos + rel;
+        if nlen == 1 {
+            return true;
+        }
+        let mut matched = true;
+        for j in 1..nlen {
+            if haystack[i + j].to_ascii_lowercase() != needle_lower[j] {
+                matched = false;
+                break;
             }
         }
-        i += 1;
+        if matched {
+            return true;
+        }
+        pos = i + 1;
     }
     false
 }

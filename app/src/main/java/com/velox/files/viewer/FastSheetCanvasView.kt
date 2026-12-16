@@ -38,6 +38,13 @@ class FastSheetCanvasView(context: Context) : View(context) {
             firstCol: Int,
             colCount: Int
         ): ByteBuffer?
+        fun fillViewportBuffer(
+            firstRow: Int,
+            rowCount: Int,
+            firstCol: Int,
+            colCount: Int,
+            outBuf: ByteBuffer
+        ): Int = 0
         fun fetchColWidths(startCol: Int, count: Int): FloatArray?
         fun fetchRowHeights(startRow: Int, count: Int): FloatArray?
     }
@@ -115,6 +122,13 @@ class FastSheetCanvasView(context: Context) : View(context) {
     private var cellStyles = ByteArray(256)
     private var cellTextColors = IntArray(256)
     private var cellFillColors = IntArray(256)
+    // Precomputed merge spans & ellipsized text cache (eliminates O(cells*merges) & TextUtils.ellipsize per frame)
+    private var cellSpanR1 = IntArray(256)
+    private var cellSpanC1 = IntArray(256)
+    private var cellHiddenByMerge = BooleanArray(256)
+    private var cellEllipTexts = arrayOfNulls<CharSequence>(256)
+    private var cellEllipWidths = FloatArray(256)
+    private var ellipCacheZoom = -1f
 
     private var mergeCount = 0
     private var mergeR0 = IntArray(32)
@@ -123,6 +137,8 @@ class FastSheetCanvasView(context: Context) : View(context) {
     private var mergeC1 = IntArray(32)
 
     private var utf8Scratch = ByteArray(4096)
+    private var reusableViewportBuf: ByteBuffer =
+        ByteBuffer.allocateDirect(128 * 1024).order(ByteOrder.LITTLE_ENDIAN)
 
     // Reusable Paints & Rects
     private val bgPaint = Paint().apply { color = 0xFF0D1117.toInt() }
@@ -489,17 +505,28 @@ class FastSheetCanvasView(context: Context) : View(context) {
         val fetchR = if (reqRows + 16 > 512) firstRow else (firstRow - 8).coerceAtLeast(0)
         val fetchC = if (reqCols + 6 > 128) firstCol else (firstCol - 3).coerceAtLeast(0)
 
-        val buf = provider?.fetchViewportBuffer(fetchR, padRows, fetchC, padCols) ?: return
-        unpackDirectBuffer(buf)
+        val p = provider ?: return
+        var written = p.fillViewportBuffer(fetchR, padRows, fetchC, padCols, reusableViewportBuf)
+        if (written < 0) {
+            val needed = (-written).coerceAtLeast(128 * 1024)
+            reusableViewportBuf = ByteBuffer.allocateDirect(needed + 32 * 1024).order(ByteOrder.LITTLE_ENDIAN)
+            written = p.fillViewportBuffer(fetchR, padRows, fetchC, padCols, reusableViewportBuf)
+        }
+        if (written > 0) {
+            unpackDirectBuffer(reusableViewportBuf, written)
+        } else {
+            val buf = p.fetchViewportBuffer(fetchR, padRows, fetchC, padCols) ?: return
+            unpackDirectBuffer(buf, buf.capacity())
+        }
         winFirstRow = fetchR
         winRowCount = padRows
         winFirstCol = fetchC
         winColCount = padCols
     }
 
-    private fun unpackDirectBuffer(raw: ByteBuffer) {
+    private fun unpackDirectBuffer(raw: ByteBuffer, validBytes: Int) {
         val buf = raw.duplicate().order(ByteOrder.LITTLE_ENDIAN)
-        if (buf.capacity() < HEADER_BYTES) {
+        if (validBytes < HEADER_BYTES) {
             cellCount = 0
             mergeCount = 0
             return
@@ -522,6 +549,11 @@ class FastSheetCanvasView(context: Context) : View(context) {
             cellStyles = ByteArray(cap)
             cellTextColors = IntArray(cap)
             cellFillColors = IntArray(cap)
+            cellSpanR1 = IntArray(cap)
+            cellSpanC1 = IntArray(cap)
+            cellHiddenByMerge = BooleanArray(cap)
+            cellEllipTexts = arrayOfNulls(cap)
+            cellEllipWidths = FloatArray(cap)
         }
         if (mergeR0.size < nMerges) {
             val cap = max(nMerges, mergeR0.size * 2)
@@ -543,7 +575,7 @@ class FastSheetCanvasView(context: Context) : View(context) {
             cellTextColors[i] = buf.getInt(off + 20)
             cellFillColors[i] = buf.getInt(off + 24)
 
-            if (strLen > 0 && strOff + strLen <= buf.capacity()) {
+            if (strLen > 0 && strOff + strLen <= validBytes) {
                 if (utf8Scratch.size < strLen) {
                     utf8Scratch = ByteArray(max(strLen, utf8Scratch.size * 2))
                 }
@@ -553,6 +585,7 @@ class FastSheetCanvasView(context: Context) : View(context) {
             } else {
                 cellTexts[i] = ""
             }
+            cellEllipTexts[i] = null
             off += CELL_STRIDE
         }
         cellCount = nCells
@@ -565,6 +598,30 @@ class FastSheetCanvasView(context: Context) : View(context) {
             off += MERGE_STRIDE
         }
         mergeCount = nMerges
+        ellipCacheZoom = -1f
+
+        // Precompute merge spans once per window unpack (O(1) lookup in onDraw!)
+        for (i in 0 until nCells) {
+            val r = cellRows[i]
+            val c = cellCols[i]
+            var sR1 = r
+            var sC1 = c
+            var hidden = false
+            for (m in 0 until nMerges) {
+                if (r >= mergeR0[m] && r <= mergeR1[m] && c >= mergeC0[m] && c <= mergeC1[m]) {
+                    if (r == mergeR0[m] && c == mergeC0[m]) {
+                        sR1 = mergeR1[m]
+                        sC1 = mergeC1[m]
+                    } else {
+                        hidden = true
+                    }
+                    break
+                }
+            }
+            cellSpanR1[i] = sR1
+            cellSpanC1[i] = sC1
+            cellHiddenByMerge[i] = hidden
+        }
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -589,6 +646,10 @@ class FastSheetCanvasView(context: Context) : View(context) {
 
         cellTextPaint.textSize = 13f * density * zoom
         headerTextPaint.textSize = 11f * density * zoom.coerceIn(0.8f, 1.25f)
+        if (ellipCacheZoom != zoom) {
+            for (i in 0 until cellCount) cellEllipTexts[i] = null
+            ellipCacheZoom = zoom
+        }
 
         // 1. Main scrollable quadrant
         canvas.save()
@@ -707,26 +768,13 @@ class FastSheetCanvasView(context: Context) : View(context) {
 
         // Paint non-empty cells from Zero-Copy Rust buffer
         for (i in 0 until cellCount) {
+            if (cellHiddenByMerge[i]) continue
             val r = cellRows[i]
             val c = cellCols[i]
             if (r < rowStart || r > rowEnd || c < colStart || c > colEnd) continue
 
-            // Check if cell is top-left of a merged region
-            var spanR1 = r
-            var spanC1 = c
-            var hiddenByMerge = false
-            for (m in 0 until mergeCount) {
-                if (r >= mergeR0[m] && r <= mergeR1[m] && c >= mergeC0[m] && c <= mergeC1[m]) {
-                    if (r == mergeR0[m] && c == mergeC0[m]) {
-                        spanR1 = mergeR1[m]
-                        spanC1 = mergeC1[m]
-                    } else {
-                        hiddenByMerge = true
-                    }
-                    break
-                }
-            }
-            if (hiddenByMerge) continue
+            val spanR1 = cellSpanR1[i]
+            val spanC1 = cellSpanC1[i]
 
             val cx0 = originX + colLeftUnscaled(c) * zoom
             val cy0 = originY + rowTopUnscaled(r) * zoom
@@ -760,8 +808,22 @@ class FastSheetCanvasView(context: Context) : View(context) {
                 }
 
                 val maxW = (cx1 - cx0 - padX * 2f).coerceAtLeast(4f)
-                val ellipsized = TextUtils.ellipsize(text, cellTextPaint, maxW, TextUtils.TruncateAt.END)
-                val drawW = cellTextPaint.measureText(ellipsized, 0, ellipsized.length)
+                var ellipsized = cellEllipTexts[i]
+                val drawW: Float
+                if (ellipsized == null) {
+                    val rawW = cellTextPaint.measureText(text)
+                    if (rawW <= maxW) {
+                        ellipsized = text
+                        drawW = rawW
+                    } else {
+                        ellipsized = TextUtils.ellipsize(text, cellTextPaint, maxW, TextUtils.TruncateAt.END)
+                        drawW = cellTextPaint.measureText(ellipsized, 0, ellipsized.length)
+                    }
+                    cellEllipTexts[i] = ellipsized
+                    cellEllipWidths[i] = drawW
+                } else {
+                    drawW = cellEllipWidths[i]
+                }
                 val tx = when (cellAligns[i].toInt()) {
                     ALIGN_RIGHT -> (cx1 - padX - drawW).coerceAtLeast(cx0 + padX)
                     ALIGN_CENTER -> cx0 + ((cx1 - cx0 - drawW) * 0.5f).coerceAtLeast(padX)
