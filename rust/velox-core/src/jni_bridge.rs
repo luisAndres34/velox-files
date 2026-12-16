@@ -22,14 +22,21 @@ use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use velox_doclayout::{DisplayDocument, DocOpenError};
 use velox_sheet::WorkbookHandle;
 
 static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
 
+struct DirectorySession {
+    snap: Mutex<DirectorySnapshot>,
+    cancelled: AtomicBool,
+    scan_complete: AtomicBool,
+    revision: AtomicU64,
+}
+
 struct EngineRegistry {
-    dirs: RwLock<HashMap<i64, Arc<Mutex<DirectorySnapshot>>>>,
+    dirs: RwLock<HashMap<i64, Arc<DirectorySession>>>,
     docs: RwLock<HashMap<i64, Arc<MappedDocument>>>,
     pdfs: RwLock<HashMap<i64, Arc<PdfDocumentHandle>>>,
     sheets: RwLock<HashMap<i64, Arc<WorkbookHandle>>>,
@@ -287,20 +294,86 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_openDirectory
         let Some(path_str) = get_string(env, &path) else {
             return 0;
         };
-        let Ok(mut snap) = DirectorySnapshot::scan(&path_str, show_hidden) else {
+        let mode = SortMode::from_i32(sort_mode);
+        let Ok((mut snap, remaining_reader)) = DirectorySnapshot::scan_initial(&path_str, show_hidden, 256) else {
             return 0;
         };
-        snap.apply_sort_and_filter(
-            SortMode::from_i32(sort_mode),
-            descending,
-            folders_first,
-            "",
-        );
-        // Eagerly stat only the first visible screen (~36 entries) in parallel
-        snap.stat_visible_window(0, 36, 12);
+        snap.apply_sort_and_filter_nonblocking(mode, descending, folders_first, "");
+
+        let needs_bg_stat = matches!(mode, SortMode::Size | SortMode::Mtime);
+        let needs_bg = remaining_reader.is_some() || needs_bg_stat;
+
+        let session = Arc::new(DirectorySession {
+            snap: Mutex::new(snap),
+            cancelled: AtomicBool::new(false),
+            scan_complete: AtomicBool::new(!needs_bg),
+            revision: AtomicU64::new(1),
+        });
 
         let id = next_handle();
-        REGISTRY.dirs.write().insert(id, Arc::new(Mutex::new(snap)));
+        REGISTRY.dirs.write().insert(id, Arc::clone(&session));
+
+        if needs_bg {
+            let bg_session = Arc::clone(&session);
+            let _ = std::thread::Builder::new()
+                .name("velox-dir-stream".to_string())
+                .spawn(move || {
+                    let t0 = std::time::Instant::now();
+                    if let Some(mut reader) = remaining_reader {
+                        loop {
+                            if bg_session.cancelled.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            match reader.read_batch(1024) {
+                                Ok((batch, is_eof)) => {
+                                    if !batch.is_empty() {
+                                        let mut snap = bg_session.snap.lock();
+                                        snap.append_raw_batch(batch);
+                                        snap.reapply_current_sort_and_filter_nonblocking();
+                                        snap.scan_micros = snap
+                                            .scan_micros
+                                            .saturating_add(t0.elapsed().as_micros() as u64);
+                                        bg_session.revision.fetch_add(1, Ordering::Release);
+                                    }
+                                    if is_eof {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+
+                    // If sorting by Size/Mtime, populate metadata lock-free in batches of 256
+                    if needs_bg_stat {
+                        loop {
+                            if bg_session.cancelled.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            let (dfd, dir_path, items) = {
+                                let snap = bg_session.snap.lock();
+                                snap.collect_pending_batch(256)
+                            };
+                            if items.is_empty() {
+                                break;
+                            }
+                            let results =
+                                DirectorySnapshot::run_stat_batch_lockfree(dfd, &dir_path, &items);
+                            if bg_session.cancelled.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            let mut snap = bg_session.snap.lock();
+                            snap.commit_stat_results(results);
+                            snap.reapply_current_sort_and_filter_nonblocking();
+                            bg_session.revision.fetch_add(1, Ordering::Release);
+                        }
+                    }
+
+                    bg_session.scan_complete.store(true, Ordering::Release);
+                    bg_session.revision.fetch_add(1, Ordering::Release);
+                });
+        }
+
         id
     })
 }
@@ -311,7 +384,9 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_closeDirector
     _class: JClass<'local>,
     session_id: jlong,
 ) {
-    REGISTRY.dirs.write().remove(&session_id);
+    if let Some(session) = REGISTRY.dirs.write().remove(&session_id) {
+        session.cancelled.store(true, Ordering::Relaxed);
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -321,15 +396,23 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getDirectoryS
     session_id: jlong,
 ) -> jlongArray {
     with_env_safe(unowned_env, |env| {
-        let Some(entry) = REGISTRY.dirs.read().get(&session_id).cloned() else {
+        let Some(session) = REGISTRY.dirs.read().get(&session_id).cloned() else {
             return std::ptr::null_mut();
         };
-        let snap = entry.lock();
-        let vals: [jlong; 4] = [
+        let snap = session.snap.lock();
+        let rev = session.revision.load(Ordering::Acquire) as jlong;
+        let complete = if session.scan_complete.load(Ordering::Acquire) {
+            1
+        } else {
+            0
+        };
+        let vals: [jlong; 6] = [
             snap.total_count() as jlong,
             snap.visible_count() as jlong,
             snap.scan_micros as jlong,
             snap.sort_micros as jlong,
+            rev,
+            complete,
         ];
         make_long_array(env, &vals)
     })
@@ -347,17 +430,56 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_sortAndFilter
 ) -> jint {
     with_env_safe(unowned_env, |env| {
         let filter_str = get_string(env, &filter).unwrap_or_default();
-        let Some(entry) = REGISTRY.dirs.read().get(&session_id).cloned() else {
+        let Some(session) = REGISTRY.dirs.read().get(&session_id).cloned() else {
             return 0;
         };
-        let mut snap = entry.lock();
-        snap.apply_sort_and_filter(
-            SortMode::from_i32(sort_mode),
-            descending,
-            folders_first,
-            &filter_str,
-        );
-        snap.visible_count() as jint
+        let mode = SortMode::from_i32(sort_mode);
+        let vis = {
+            let mut snap = session.snap.lock();
+            snap.apply_sort_and_filter_nonblocking(mode, descending, folders_first, &filter_str);
+            snap.visible_count() as jint
+        };
+        session.revision.fetch_add(1, Ordering::Release);
+
+        // If user switched to Size/Mtime sort and pending entries exist, stat lock-free in background
+        if matches!(mode, SortMode::Size | SortMode::Mtime) {
+            let has_pending = {
+                let snap = session.snap.lock();
+                !snap.collect_pending_batch(1).2.is_empty()
+            };
+            if has_pending {
+                session.scan_complete.store(false, Ordering::Release);
+                let bg_session = Arc::clone(&session);
+                let _ = std::thread::Builder::new()
+                    .name("velox-dir-stat".to_string())
+                    .spawn(move || {
+                        loop {
+                            if bg_session.cancelled.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            let (dfd, dir_path, items) = {
+                                let snap = bg_session.snap.lock();
+                                snap.collect_pending_batch(256)
+                            };
+                            if items.is_empty() {
+                                break;
+                            }
+                            let results =
+                                DirectorySnapshot::run_stat_batch_lockfree(dfd, &dir_path, &items);
+                            if bg_session.cancelled.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            let mut snap = bg_session.snap.lock();
+                            snap.commit_stat_results(results);
+                            snap.reapply_current_sort_and_filter_nonblocking();
+                            bg_session.revision.fetch_add(1, Ordering::Release);
+                        }
+                        bg_session.scan_complete.store(true, Ordering::Release);
+                        bg_session.revision.fetch_add(1, Ordering::Release);
+                    });
+            }
+        }
+        vis
     })
 }
 
@@ -370,15 +492,26 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_statVisibleWi
     count: jint,
     margin: jint,
 ) -> jint {
-    let Some(entry) = REGISTRY.dirs.read().get(&session_id).cloned() else {
+    let Some(session) = REGISTRY.dirs.read().get(&session_id).cloned() else {
         return 0;
     };
-    let mut snap = entry.lock();
-    snap.stat_visible_window(
-        start.max(0) as usize,
-        count.max(0) as usize,
-        margin.max(0) as usize,
-    ) as jint
+    let (dfd, dir_path, items) = {
+        let snap = session.snap.lock();
+        snap.collect_pending_window(
+            start.max(0) as usize,
+            count.max(0) as usize,
+            margin.max(0) as usize,
+        )
+    };
+    if items.is_empty() {
+        return 0;
+    }
+    let results = DirectorySnapshot::run_stat_batch_lockfree(dfd, &dir_path, &items);
+    if session.cancelled.load(Ordering::Relaxed) {
+        return 0;
+    }
+    let mut snap = session.snap.lock();
+    snap.commit_stat_results(results) as jint
 }
 
 /// Memory-safe JVM-owned `DirectByteBuffer` window: copies the packed viewport (~5–40 KB) into
@@ -392,10 +525,10 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getVisibleWin
     count: jint,
 ) -> jobject {
     with_env_safe(unowned_env, |env| {
-        let Some(entry) = REGISTRY.dirs.read().get(&session_id).cloned() else {
+        let Some(session) = REGISTRY.dirs.read().get(&session_id).cloned() else {
             return std::ptr::null_mut();
         };
-        let mut snap = entry.lock();
+        let mut snap = session.snap.lock();
         let slice = snap.pack_visible_window_slice(start.max(0) as usize, count.max(0) as usize);
         alloc_jvm_direct_buffer(env, slice)
     })
@@ -409,10 +542,10 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getEntryFullP
     entry_id: jint,
 ) -> jstring {
     with_env_safe(unowned_env, |env| {
-        let Some(entry) = REGISTRY.dirs.read().get(&session_id).cloned() else {
+        let Some(session) = REGISTRY.dirs.read().get(&session_id).cloned() else {
             return std::ptr::null_mut();
         };
-        let snap = entry.lock();
+        let snap = session.snap.lock();
         match snap.full_path_for_entry(entry_id.max(0) as usize) {
             Some(p) => new_jstring(env, &p),
             None => std::ptr::null_mut(),

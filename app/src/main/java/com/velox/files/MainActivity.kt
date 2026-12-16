@@ -101,6 +101,10 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
     private var watchJob: Job? = null
     private var statJob: Job? = null
     private var searchJob: Job? = null
+    private var openDirJob: Job? = null
+    private var progressivePollJob: Job? = null
+    private var spaceJob: Job? = null
+    private var lastKnownFreeBytes: Long = -1L
 
     private var sortMode: Int = VeloxNative.SORT_NAME
     private var sortDescending: Boolean = false
@@ -157,7 +161,11 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
     }
 
     override fun onDestroy() {
+        openDirJob?.cancel()
+        progressivePollJob?.cancel()
+        spaceJob?.cancel()
         watchJob?.cancel()
+        statJob?.cancel()
         if (watchId != 0L) {
             VeloxNative.stopWatch(watchId)
             watchId = 0L
@@ -738,9 +746,18 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
 
     fun openDirectory(path: String, preserveScroll: Boolean = false) {
         val prevScrollPos = if (preserveScroll) layoutManager.findFirstVisibleItemPosition() else 0
+        openDirJob?.cancel()
+        progressivePollJob?.cancel()
+        spaceJob?.cancel()
+        statJob?.cancel()
+        watchJob?.cancel()
+
+        // Update UI chrome immediately so folder navigation feels instantaneous
+        titleText.text = friendlyFolderTitle(path)
+        rebuildBreadcrumbs(path)
         progressBar.visibility = View.VISIBLE
 
-        lifecycleScope.launch {
+        openDirJob = lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) {
                 val newSession = VeloxNative.openDirectory(
                     path,
@@ -750,13 +767,12 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
                     showHidden
                 )
                 val stats = if (newSession != 0L) VeloxNative.getDirectoryStats(newSession) else null
-                val space = VeloxNative.getStorageSpace(path)
-                Triple(newSession, stats, space)
+                newSession to stats
             }
 
-            progressBar.visibility = View.GONE
-            val (newSession, stats, space) = result
+            val (newSession, stats) = result
             if (newSession == 0L || stats == null) {
+                progressBar.visibility = View.GONE
                 Toast.makeText(this@MainActivity, "No se puede abrir esta carpeta", Toast.LENGTH_SHORT).show()
                 return@launch
             }
@@ -766,17 +782,19 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
             }
             if (watchId != 0L) {
                 VeloxNative.stopWatch(watchId)
+                watchId = 0L
             }
 
             currentPath = path
             sessionId = newSession
-            watchId = VeloxNative.watchDirectory(path)
-            lastWatchEpoch = VeloxNative.getWatchEpoch(watchId)
+            lastKnownFreeBytes = -1L
 
             val totalCount = stats[0].toInt()
             val visibleCount = stats[1].toInt()
             val scanMicros = stats[2]
             val sortMicros = stats[3]
+            val rev = stats.getOrElse(4) { 1L }
+            val isComplete = stats.getOrElse(5) { 1L } == 1L
 
             val q = searchInput.text?.toString()?.trim().orEmpty()
             val finalVisible = if (!globalSearchMode && q.isNotEmpty()) {
@@ -792,23 +810,87 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
                 layoutManager.scrollToPosition(0)
             }
 
-            emptyText.visibility = if (finalVisible == 0) View.VISIBLE else View.GONE
-            titleText.text = friendlyFolderTitle(path)
-
-            if (space != null && space.size >= 2 && space[0] > 0L) {
-                storageSpaceText.text =
-                    "$totalCount elementos • ${Formatters.formatBytes(space[1])} libres"
-            } else {
-                storageSpaceText.text = "$totalCount elementos"
-            }
-
-            telemetryText.text =
-                "$totalCount items • getdents64 ${Formatters.formatMicros(scanMicros)} • sort ${Formatters.formatMicros(sortMicros)}"
-
-            rebuildBreadcrumbs(path)
+            emptyText.visibility = if (finalVisible == 0 && isComplete) View.VISIBLE else View.GONE
+            progressBar.visibility = if (isComplete) View.GONE else View.VISIBLE
+            updateHeaderCounts(totalCount, isComplete, scanMicros, sortMicros)
             updateSelectionBar()
             scrollHideController.show()
-            startWatchLoop()
+
+            // Trigger lazy lock-free statx for the first visible screen immediately
+            triggerLazyStatForVisible()
+
+            // Load storage space and start inotify watcher asynchronously off the critical path
+            spaceJob = lifecycleScope.launch {
+                val (space, newWatchId) = withContext(Dispatchers.IO) {
+                    val sp = VeloxNative.getStorageSpace(path)
+                    val wId = VeloxNative.watchDirectory(path)
+                    sp to wId
+                }
+                if (sessionId != newSession) {
+                    if (newWatchId != 0L) VeloxNative.stopWatch(newWatchId)
+                    return@launch
+                }
+                watchId = newWatchId
+                lastWatchEpoch = if (newWatchId != 0L) VeloxNative.getWatchEpoch(newWatchId) else 0L
+                if (space != null && space.size >= 2 && space[0] > 0L) {
+                    lastKnownFreeBytes = space[1]
+                    val latestStats = VeloxNative.getDirectoryStats(newSession)
+                    val curTotal = latestStats?.getOrElse(0) { totalCount.toLong() }?.toInt() ?: totalCount
+                    val curDone = latestStats?.getOrElse(5) { if (isComplete) 1L else 0L } == 1L
+                    updateHeaderCounts(curTotal, curDone, scanMicros, sortMicros)
+                }
+                startWatchLoop()
+            }
+
+            if (!isComplete) {
+                startProgressivePoll(newSession, rev)
+            }
+        }
+    }
+
+    private fun updateHeaderCounts(totalCount: Int, isComplete: Boolean, scanMicros: Long, sortMicros: Long) {
+        val suffix = if (isComplete) "" else "+"
+        storageSpaceText.text = if (lastKnownFreeBytes >= 0L) {
+            "$totalCount$suffix elementos • ${Formatters.formatBytes(lastKnownFreeBytes)} libres"
+        } else {
+            "$totalCount$suffix elementos"
+        }
+        telemetryText.text =
+            "$totalCount$suffix items • getdents64 ${Formatters.formatMicros(scanMicros)} • sort ${Formatters.formatMicros(sortMicros)}"
+    }
+
+    private fun startProgressivePoll(targetSession: Long, initialRev: Long) {
+        progressivePollJob?.cancel()
+        progressivePollJob = lifecycleScope.launch {
+            var lastRev = initialRev
+            while (isActive && sessionId == targetSession) {
+                delay(55L)
+                val st = withContext(Dispatchers.IO) {
+                    VeloxNative.getDirectoryStats(targetSession)
+                } ?: break
+                if (sessionId != targetSession) break
+                val total = st[0].toInt()
+                val vis = st[1].toInt()
+                val scanMicros = st[2]
+                val sortMicros = st[3]
+                val rev = st.getOrElse(4) { lastRev }
+                val complete = st.getOrElse(5) { 1L } == 1L
+
+                if (rev != lastRev || complete) {
+                    lastRev = rev
+                    if (!adapter.isGlobalMode()) {
+                        val anchor = layoutManager.findFirstVisibleItemPosition().coerceAtLeast(0)
+                        adapter.updateVisibleCount(vis, anchor)
+                        emptyText.visibility = if (vis == 0 && complete) View.VISIBLE else View.GONE
+                        triggerLazyStatForVisible()
+                    }
+                    updateHeaderCounts(total, complete, scanMicros, sortMicros)
+                }
+                if (complete) {
+                    progressBar.visibility = View.GONE
+                    break
+                }
+            }
         }
     }
 
@@ -1331,11 +1413,14 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
                             )
                             v to VeloxNative.getDirectoryStats(sessionId)
                         }
-                        progressBar.visibility = View.GONE
+                        val isComplete = stats?.getOrElse(5) { 1L } == 1L
+                        progressBar.visibility = if (isComplete) View.GONE else View.VISIBLE
                         adapter.updateVisibleCount(vis)
                         if (stats != null) {
-                            telemetryText.text =
-                                "${stats[0]} items • getdents64 ${Formatters.formatMicros(stats[2])} • sort ${Formatters.formatMicros(stats[3])}"
+                            updateHeaderCounts(stats[0].toInt(), isComplete, stats[2], stats[3])
+                            if (!isComplete) {
+                                startProgressivePoll(sessionId, stats.getOrElse(4) { 0L })
+                            }
                         }
                         triggerLazyStatForVisible()
                     }

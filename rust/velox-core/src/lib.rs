@@ -63,6 +63,39 @@ mod tests {
     }
 
     #[test]
+    fn test_soa_streaming_initial_and_lockfree_stat() {
+        let dir = tempdir().unwrap();
+        for i in 0..320 {
+            fs::write(dir.path().join(format!("item_{i:04}.txt")), vec![b'a'; (i % 17) + 1])
+                .unwrap();
+        }
+
+        let (mut snap, reader_opt) =
+            DirectorySnapshot::scan_initial(dir.path().to_str().unwrap(), false, 64).unwrap();
+        assert_eq!(snap.total_count(), 64);
+        assert!(reader_opt.is_some());
+
+        let mut reader = reader_opt.unwrap();
+        loop {
+            let (batch, is_eof) = reader.read_batch(100).unwrap();
+            if !batch.is_empty() {
+                snap.append_raw_batch(batch);
+            }
+            if is_eof {
+                break;
+            }
+        }
+        assert_eq!(snap.total_count(), 320);
+
+        snap.apply_sort_and_filter_nonblocking(SortMode::Name, false, true, "");
+        let (dfd, dir_path, items) = snap.collect_pending_window(0, 32, 8);
+        assert_eq!(items.len(), 40);
+        let results = DirectorySnapshot::run_stat_batch_lockfree(dfd, &dir_path, &items);
+        let updated = snap.commit_stat_results(results);
+        assert_eq!(updated, 40);
+    }
+
+    #[test]
     fn test_mmap_text_viewer_neon_unicode_regex_and_whole_word_search() {
         let dir = tempdir().unwrap();
         let file_path = dir.path().join("unicode_sample.log");

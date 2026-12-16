@@ -52,10 +52,10 @@ class FileListAdapter(
         notifyDataSetChanged()
     }
 
-    fun updateVisibleCount(visibleCount: Int) {
+    fun updateVisibleCount(visibleCount: Int, anchorPosition: Int = 0) {
         globalMode = false
         itemCountCached = visibleCount
-        loadWindowFor(0)
+        loadWindowFor(anchorPosition.coerceIn(0, (visibleCount - 1).coerceAtLeast(0)))
         notifyDataSetChanged()
     }
 

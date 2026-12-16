@@ -109,6 +109,7 @@ class SheetViewerActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         FloatingMenuKit.enableVeloxEdgeToEdge(this)
         super.onCreate(savedInstanceState)
+        FloatingMenuKit.installViewerBackHandler(this)
 
         forceCsv = intent.getBooleanExtra(EXTRA_FORCE_CSV, false)
 
@@ -144,7 +145,7 @@ class SheetViewerActivity : AppCompatActivity() {
             setPadding(12.dpPx(), 10.dpPx(), 12.dpPx(), 6.dpPx())
         }
 
-        floatingTopBar = FloatingTopBar(this, onBack = { finish() }).apply {
+        floatingTopBar = FloatingTopBar(this, onBack = { FloatingMenuKit.finishViewer(this) }).apply {
             addTrailingIcon(FloatingIcon.SHARE) {
                 source?.let {
                     UriOpener.share(

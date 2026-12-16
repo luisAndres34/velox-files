@@ -82,11 +82,15 @@ class ContinuousPdfView(context: Context) : View(context) {
 
     private var renderer: PageRenderer? = null
 
-    // Multi-page LRU base layer cache (~40 MB max)
+    // Multi-page LRU base layer cache (~40 MB max) + fast live-scrub cache (~16 MB max)
     private val baseCache = object : LruCache<Int, Bitmap>(40 * 1024) {
         override fun sizeOf(key: Int, value: Bitmap): Int = value.allocationByteCount / 1024
     }
+    private val scrubCache = object : LruCache<Int, Bitmap>(16 * 1024) {
+        override fun sizeOf(key: Int, value: Bitmap): Int = value.allocationByteCount / 1024
+    }
     private val pendingBaseJobs = ConcurrentHashMap<Int, Future<*>>()
+    private val pendingScrubJobs = ConcurrentHashMap<Int, Future<*>>()
     private val hdOverlays = ConcurrentHashMap<Int, HdOverlay>()
     private val highlightCache = ConcurrentHashMap<Int, FloatArray>()
 
@@ -353,7 +357,10 @@ class ContinuousPdfView(context: Context) : View(context) {
     private fun clearAllCaches() {
         for (f in pendingBaseJobs.values) f.cancel(true)
         pendingBaseJobs.clear()
+        for (f in pendingScrubJobs.values) f.cancel(true)
+        pendingScrubJobs.clear()
         baseCache.evictAll()
+        scrubCache.evictAll()
         // Never call Bitmap.recycle() manually on Android 8+ (minSdk = 26): ART's NativeAllocationRegistry
         // frees Bitmaps safely once the UI thread & HWUI RenderThread finish drawing them.
         hdOverlays.clear()
@@ -500,8 +507,30 @@ class ContinuousPdfView(context: Context) : View(context) {
         val (firstVis, lastVis) = visiblePageRange()
         if (firstVis > lastVis) return
 
-        // Cancel off-screen base jobs and prefetch visible window [firstVis - 1 .. lastVis + 2]
-        if (!isScrubbingFast) {
+        // Cancel off-screen jobs and request either live fast-scrub renders or full-res base renders
+        if (isScrubbingFast) {
+            val baseIt = pendingBaseJobs.entries.iterator()
+            while (baseIt.hasNext()) {
+                val entry = baseIt.next()
+                if (entry.key < firstVis || entry.key > lastVis) {
+                    entry.value.cancel(true)
+                    baseIt.remove()
+                }
+            }
+            val scrubIt = pendingScrubJobs.entries.iterator()
+            while (scrubIt.hasNext()) {
+                val entry = scrubIt.next()
+                if (entry.key < firstVis || entry.key > lastVis) {
+                    entry.value.cancel(true)
+                    scrubIt.remove()
+                }
+            }
+            for (p in firstVis..lastVis) {
+                if (baseCache.get(p) == null && scrubCache.get(p) == null) {
+                    ensureScrubPageRequested(p)
+                }
+            }
+        } else {
             val keepMin = (firstVis - 1).coerceAtLeast(0)
             val keepMax = (lastVis + 2).coerceAtMost(pageCount - 1)
             val it = pendingBaseJobs.entries.iterator()
@@ -511,6 +540,11 @@ class ContinuousPdfView(context: Context) : View(context) {
                     entry.value.cancel(true)
                     it.remove()
                 }
+            }
+            val scrubIt = pendingScrubJobs.entries.iterator()
+            while (scrubIt.hasNext()) {
+                scrubIt.next().value.cancel(true)
+                scrubIt.remove()
             }
             for (p in firstVis..lastVis) ensureBasePageRequested(p)
             if (keepMin < firstVis) ensureBasePageRequested(keepMin)
@@ -527,7 +561,7 @@ class ContinuousPdfView(context: Context) : View(context) {
             dstRectF.set(pxLeft, pxTop, pxRight, pxBottom)
             canvas.drawRect(dstRectF, paperPaint)
 
-            val baseBmp = baseCache.get(p)
+            val baseBmp = baseCache.get(p) ?: scrubCache.get(p)
             if (baseBmp != null && !baseBmp.isRecycled) {
                 srcRect.set(0, 0, baseBmp.width, baseBmp.height)
                 canvas.drawBitmap(baseBmp, srcRect, dstRectF, bitmapPaint)
@@ -569,6 +603,27 @@ class ContinuousPdfView(context: Context) : View(context) {
             dstRectF.set(pxLeft, pxTop, pxRight, pxBottom)
             canvas.drawRect(dstRectF, paperBorderPaint)
         }
+    }
+
+    private fun ensureScrubPageRequested(pageIndex: Int) {
+        if (baseCache.get(pageIndex) != null || scrubCache.get(pageIndex) != null ||
+            pendingScrubJobs.containsKey(pageIndex)
+        ) return
+        val r = renderer ?: return
+        val scrubW = ((width - 2f * sideMarginPx) * 0.42f).toInt().coerceIn(280, 480)
+        val future = renderExecutor.submit {
+            try {
+                if (Thread.currentThread().isInterrupted) return@submit
+                val bmp = r.renderBasePage(pageIndex, scrubW)
+                if (bmp != null) {
+                    scrubCache.put(pageIndex, bmp)
+                    mainHandler.post { invalidate() }
+                }
+            } finally {
+                pendingScrubJobs.remove(pageIndex)
+            }
+        }
+        pendingScrubJobs[pageIndex] = future
     }
 
     private fun ensureBasePageRequested(pageIndex: Int) {

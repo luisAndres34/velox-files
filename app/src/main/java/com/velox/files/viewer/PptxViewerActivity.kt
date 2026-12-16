@@ -97,7 +97,6 @@ class PptxViewerActivity : AppCompatActivity() {
     private var optWholeWord: Boolean = false
     private var searchDebounceJob: Job? = null
     private var searchPollJob: Job? = null
-    private var previewJob: Job? = null
 
     private val dp: Float get() = resources.displayMetrics.density
     private fun Int.dpPx(): Int = (this * dp).toInt()
@@ -105,6 +104,7 @@ class PptxViewerActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         FloatingMenuKit.enableVeloxEdgeToEdge(this)
         super.onCreate(savedInstanceState)
+        FloatingMenuKit.installViewerBackHandler(this)
 
         buildUi()
 
@@ -161,24 +161,17 @@ class PptxViewerActivity : AppCompatActivity() {
                 val s = slideView.scrollToFraction(frac, deferRender = true)
                 DocumentScrubberView.ScrubFeedback("Diapositiva ${s + 1} / $slideCount", s)
             }
-            onScrubSettled = { frac, isReleased ->
-                val s = slideView.scrollToFraction(frac, deferRender = !isReleased)
+            onScrubSettled = { frac, _ ->
+                val s = slideView.scrollToFraction(frac, deferRender = false)
                 currentSlide = s
                 refreshCurrentSlideNotes()
-                if (isReleased) {
-                    slideView.setFastScrubbing(false)
-                    setPreviewBitmap(null)
-                }
-            }
-            onRequestPreview = { frac ->
-                val idx = ((frac * (slideCount - 1).coerceAtLeast(0)).toInt()).coerceIn(0, (slideCount - 1).coerceAtLeast(0))
-                requestScrubPreview(idx)
+                slideView.setFastScrubbing(false)
             }
         }
         root.addView(scrubberView)
 
         // 2. Floating Top Capsule Bar
-        floatingTopBar = FloatingTopBar(this, onBack = { finish() }).apply {
+        floatingTopBar = FloatingTopBar(this, onBack = { FloatingMenuKit.finishViewer(this) }).apply {
             addTrailingIcon(FloatingIcon.SHARE) {
                 source?.let {
                     UriOpener.share(
@@ -556,21 +549,6 @@ class PptxViewerActivity : AppCompatActivity() {
         notesBodyText.text = notes.ifEmpty { "Esta diapositiva no contiene notas del orador." }
     }
 
-    private fun requestScrubPreview(slideIndex: Int) {
-        val id = docId
-        if (id <= 0L) return
-        previewJob?.cancel()
-        previewJob = lifecycleScope.launch {
-            val bmp = withContext(Dispatchers.IO) {
-                val raw = VeloxNative.renderOfficeFullPage(id, slideIndex, 180) ?: return@withContext null
-                decodeOfficeRgbaPacket(raw)
-            }
-            if (isActive && scrubberView.isScrubbing()) {
-                scrubberView.setPreviewBitmap(bmp)
-            }
-        }
-    }
-
     // ========================================================================
     // Live Cancelable Search (Slides + Tables + Charts + Diagrams + Notes)
     // ========================================================================
@@ -730,7 +708,6 @@ class PptxViewerActivity : AppCompatActivity() {
         super.onDestroy()
         searchDebounceJob?.cancel()
         searchPollJob?.cancel()
-        previewJob?.cancel()
         slideView.release()
         if (docId > 0L) {
             VeloxNative.closeOfficeDoc(docId)

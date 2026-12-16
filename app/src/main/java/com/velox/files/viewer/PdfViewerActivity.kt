@@ -92,8 +92,6 @@ class PdfViewerActivity : AppCompatActivity() {
     private var optWholeWord: Boolean = false
     private var searchDebounceJob: Job? = null
     private var searchPollJob: Job? = null
-    private var previewJob: Job? = null
-    private var lastPreviewBmp: Bitmap? = null
 
     private val dp: Float get() = resources.displayMetrics.density
     private fun Int.dpPx(): Int = (this * dp).toInt()
@@ -101,6 +99,7 @@ class PdfViewerActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         FloatingMenuKit.enableVeloxEdgeToEdge(this)
         super.onCreate(savedInstanceState)
+        FloatingMenuKit.installViewerBackHandler(this)
         source = UriOpener.openFromIntent(this, intent, EXTRA_PATH)
         if (source == null) {
             Toast.makeText(this, "No se pudo abrir el documento PDF", Toast.LENGTH_SHORT).show()
@@ -114,8 +113,6 @@ class PdfViewerActivity : AppCompatActivity() {
     override fun onDestroy() {
         searchDebounceJob?.cancel()
         searchPollJob?.cancel()
-        previewJob?.cancel()
-        lastPreviewBmp = null
         pdfView.release()
         if (rustPdfId != 0L) {
             VeloxNative.closePdfDocument(rustPdfId)
@@ -163,16 +160,9 @@ class PdfViewerActivity : AppCompatActivity() {
                 floatingTopBar.setSubtitle("Página ${p + 1} de $pageCount")
                 DocumentScrubberView.ScrubFeedback("Página ${p + 1} / $pageCount", p)
             }
-            onScrubSettled = { frac, isReleased ->
-                val p = pdfView.scrollToFraction(frac, deferRender = !isReleased)
+            onScrubSettled = { frac, _ ->
+                val p = pdfView.scrollToFraction(frac, deferRender = false)
                 currentPage = p
-                if (isReleased) {
-                    previewJob?.cancel()
-                    scrubberView.setPreviewBitmap(null)
-                }
-            }
-            onRequestPreview = { frac ->
-                requestScrubPreview(frac)
             }
         }
         root.addView(scrubberView)
@@ -182,7 +172,7 @@ class PdfViewerActivity : AppCompatActivity() {
             this,
             title = source?.displayName ?: "PDF",
             subtitle = "Abriendo documento…",
-            onBack = { finish() }
+            onBack = { FloatingMenuKit.finishViewer(this) }
         ).apply {
             setOnClickListener { if (pageCount > 1) showJumpPageDialog() }
         }
@@ -513,23 +503,6 @@ class PdfViewerActivity : AppCompatActivity() {
             override fun getPageHighlights(pageIndex: Int): FloatArray? {
                 if (!useRustHayro || rustPdfId == 0L || activeSearchGen == 0L) return null
                 return VeloxNative.getPdfPageHighlights(rustPdfId, activeSearchGen, pageIndex, currentHitIdx)
-            }
-        }
-    }
-
-    private fun requestScrubPreview(fraction: Float) {
-        if (pageCount <= 1) return
-        val targetPage = (fraction * (pageCount - 1)).toInt().coerceIn(0, pageCount - 1)
-        previewJob?.cancel()
-        previewJob = lifecycleScope.launch {
-            val bmp = withContext(Dispatchers.IO) {
-                if (useRustHayro && rustPdfId != 0L) {
-                    VeloxNative.renderPdfFullPage(rustPdfId, targetPage, 160)?.let { decodePdfRgbaPayload(it) }
-                } else null
-            } ?: return@launch
-            if (scrubberView.isScrubbing()) {
-                lastPreviewBmp = bmp
-                scrubberView.setPreviewBitmap(bmp)
             }
         }
     }

@@ -69,6 +69,7 @@ class ImageViewerActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         FloatingMenuKit.enableVeloxEdgeToEdge(this)
         super.onCreate(savedInstanceState)
+        FloatingMenuKit.installViewerBackHandler(this)
         source = UriOpener.openFromIntent(this, intent, EXTRA_PATH)
         if (source == null) {
             Toast.makeText(this, "No se pudo abrir la imagen", Toast.LENGTH_SHORT).show()
@@ -95,7 +96,7 @@ class ImageViewerActivity : AppCompatActivity() {
             this,
             title = source?.displayName ?: "Imagen",
             subtitle = "Cargando…",
-            onBack = { finish() }
+            onBack = { FloatingMenuKit.finishViewer(this) }
         )
         val topLp = FloatingMenuKit.topFloatingBarLayoutParams(this)
         root.addView(floatingTopBar, topLp)

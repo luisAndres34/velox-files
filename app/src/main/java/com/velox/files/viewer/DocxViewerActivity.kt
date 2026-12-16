@@ -88,7 +88,6 @@ class DocxViewerActivity : AppCompatActivity() {
     private var optWholeWord: Boolean = false
     private var searchDebounceJob: Job? = null
     private var searchPollJob: Job? = null
-    private var previewJob: Job? = null
 
     private val dp: Float get() = resources.displayMetrics.density
     private fun Int.dpPx(): Int = (this * dp).toInt()
@@ -96,6 +95,7 @@ class DocxViewerActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         FloatingMenuKit.enableVeloxEdgeToEdge(this)
         super.onCreate(savedInstanceState)
+        FloatingMenuKit.installViewerBackHandler(this)
 
         activePassword = ""
         buildUi()
@@ -155,22 +155,15 @@ class DocxViewerActivity : AppCompatActivity() {
                 val p = docView.scrollToFraction(frac, deferRender = true)
                 DocumentScrubberView.ScrubFeedback("Página ${p + 1} / $pageCount", p)
             }
-            onScrubSettled = { frac, isReleased ->
-                docView.scrollToFraction(frac, deferRender = !isReleased)
-                if (isReleased) {
-                    docView.setFastScrubbing(false)
-                    setPreviewBitmap(null)
-                }
-            }
-            onRequestPreview = { frac ->
-                val targetPage = ((frac * (pageCount - 1).coerceAtLeast(0)).toInt()).coerceIn(0, (pageCount - 1).coerceAtLeast(0))
-                requestScrubPreview(targetPage)
+            onScrubSettled = { frac, _ ->
+                docView.scrollToFraction(frac, deferRender = false)
+                docView.setFastScrubbing(false)
             }
         }
         root.addView(scrubberView)
 
         // 2. Floating Top Capsule Bar
-        floatingTopBar = FloatingTopBar(this, onBack = { finish() }).apply {
+        floatingTopBar = FloatingTopBar(this, onBack = { FloatingMenuKit.finishViewer(this) }).apply {
             addTrailingIcon(FloatingIcon.SHARE) {
                 source?.let {
                     UriOpener.share(
@@ -448,21 +441,6 @@ class DocxViewerActivity : AppCompatActivity() {
             }
         }
 
-    private fun requestScrubPreview(pageIndex: Int) {
-        val id = docId
-        if (id <= 0L) return
-        previewJob?.cancel()
-        previewJob = lifecycleScope.launch {
-            val bmp = withContext(Dispatchers.IO) {
-                val raw = VeloxNative.renderOfficeFullPage(id, pageIndex, 160) ?: return@withContext null
-                decodeOfficeRgbaPacket(raw)
-            }
-            if (isActive && scrubberView.isScrubbing()) {
-                scrubberView.setPreviewBitmap(bmp)
-            }
-        }
-    }
-
     // ========================================================================
     // Live Cancelable Search
     // ========================================================================
@@ -593,7 +571,6 @@ class DocxViewerActivity : AppCompatActivity() {
         super.onDestroy()
         searchDebounceJob?.cancel()
         searchPollJob?.cancel()
-        previewJob?.cancel()
         docView.release()
         if (docId > 0L) {
             VeloxNative.closeOfficeDoc(docId)

@@ -89,6 +89,7 @@ class TextViewerActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         FloatingMenuKit.enableVeloxEdgeToEdge(this)
         super.onCreate(savedInstanceState)
+        FloatingMenuKit.installViewerBackHandler(this)
         source = UriOpener.openFromIntent(this, intent, EXTRA_PATH)
         if (source == null) {
             Toast.makeText(this, "No se pudo abrir el archivo", Toast.LENGTH_SHORT).show()
@@ -165,7 +166,7 @@ class TextViewerActivity : AppCompatActivity() {
             this,
             title = source?.displayName ?: "Archivo",
             subtitle = "Abriendo…",
-            onBack = { finish() }
+            onBack = { FloatingMenuKit.finishViewer(this) }
         ).apply {
             addTrailingIcon(FloatingIcon.SHARE) {
                 source?.let { UriOpener.share(this@TextViewerActivity, it, "text/plain") }

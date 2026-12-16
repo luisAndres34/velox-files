@@ -9,7 +9,9 @@ use std::path::Path;
 use std::time::Instant;
 
 #[cfg(any(target_os = "android", target_os = "linux"))]
-use rustix::fd::{AsFd, OwnedFd};
+use rustix::fd::{AsFd, AsRawFd, OwnedFd};
+#[cfg(any(target_os = "android", target_os = "linux"))]
+use std::sync::Arc;
 
 /// File type codes packed into `file_types` and the DirectByteBuffer window.
 pub const FTYPE_UNKNOWN: u8 = 0;
@@ -65,11 +67,191 @@ impl SortMode {
     }
 }
 
+/// Raw directory entry produced by `StreamingDirReader` without holding `DirectorySnapshot`'s lock.
+pub struct RawDirEntry {
+    pub name: Vec<u8>,
+    pub ino: u64,
+    pub ftype: u8,
+    pub is_hidden: bool,
+}
+
+/// Snapshot of pending metadata items for lock-free `statx` execution.
+pub struct PendingStatItem {
+    pub id: u32,
+    pub name_cstr: Vec<u8>,
+    pub orig_type: u8,
+}
+
+/// Incremental directory stream reader that yields entries in bounded chunks without losing
+/// buffered kernel `getdents64` records.
+pub struct StreamingDirReader {
+    show_hidden: bool,
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    scan_fd: OwnedFd,
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    buf: Vec<u8>,
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    pos: usize,
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    len: usize,
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+    rd: std::fs::ReadDir,
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+    fake_ino: u64,
+}
+
+impl StreamingDirReader {
+    pub fn open(dir_path: &str, show_hidden: bool) -> io::Result<Self> {
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        {
+            use rustix::fs::{open, Mode, OFlags};
+            let scan_fd = open(
+                dir_path,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))?;
+            Ok(Self {
+                show_hidden,
+                scan_fd,
+                // Start with 16 KB so the very first getdents64 syscall returns instantly (< 1 ms).
+                buf: vec![0u8; 16 * 1024],
+                pos: 0,
+                len: 0,
+            })
+        }
+        #[cfg(not(any(target_os = "android", target_os = "linux")))]
+        {
+            let rd = std::fs::read_dir(dir_path)?;
+            Ok(Self {
+                show_hidden,
+                rd,
+                fake_ino: 1,
+            })
+        }
+    }
+
+    /// Reads up to `max_entries` entries. Returns `(entries, is_eof)`.
+    pub fn read_batch(&mut self, max_entries: usize) -> io::Result<(Vec<RawDirEntry>, bool)> {
+        let mut out = Vec::with_capacity(max_entries.min(1024));
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        {
+            // Grow buffer to 128 KB after the initial fast batch for high-throughput background drain.
+            if self.pos >= self.len && max_entries > 256 && self.buf.len() < 128 * 1024 {
+                self.buf.resize(128 * 1024, 0u8);
+            }
+            while out.len() < max_entries {
+                if self.pos >= self.len {
+                    let n = loop {
+                        let rc = unsafe {
+                            libc::syscall(
+                                libc::SYS_getdents64,
+                                self.scan_fd.as_raw_fd(),
+                                self.buf.as_mut_ptr(),
+                                self.buf.len(),
+                            )
+                        };
+                        if rc < 0 {
+                            let err = io::Error::last_os_error();
+                            if err.kind() == io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            return Err(err);
+                        }
+                        break rc as usize;
+                    };
+                    if n == 0 {
+                        return Ok((out, true));
+                    }
+                    self.pos = 0;
+                    self.len = n;
+                }
+
+                // Parse linux_dirent64: d_ino(8) + d_off(8) + d_reclen(2) + d_type(1) + d_name(...)
+                if self.pos + 19 > self.len {
+                    self.pos = self.len;
+                    continue;
+                }
+                let base = self.pos;
+                let d_ino = u64::from_ne_bytes(self.buf[base..base + 8].try_into().unwrap());
+                let d_reclen =
+                    u16::from_ne_bytes(self.buf[base + 16..base + 18].try_into().unwrap()) as usize;
+                let d_type = self.buf[base + 18];
+                if d_reclen < 19 || base + d_reclen > self.len {
+                    self.pos = self.len;
+                    continue;
+                }
+                self.pos = base + d_reclen;
+
+                let name_slice = &self.buf[base + 19..base + d_reclen];
+                let name_end = memchr::memchr(0, name_slice).unwrap_or(name_slice.len());
+                let name_bytes = &name_slice[..name_end];
+                if name_bytes.is_empty() || name_bytes == b"." || name_bytes == b".." {
+                    continue;
+                }
+                let is_hidden = name_bytes[0] == b'.';
+                if is_hidden && !self.show_hidden {
+                    continue;
+                }
+                let ftype = match d_type {
+                    libc::DT_REG => FTYPE_FILE,
+                    libc::DT_DIR => FTYPE_DIR,
+                    libc::DT_LNK => FTYPE_SYMLINK,
+                    libc::DT_UNKNOWN => FTYPE_UNKNOWN,
+                    _ => FTYPE_OTHER,
+                };
+                out.push(RawDirEntry {
+                    name: name_bytes.to_vec(),
+                    ino: d_ino,
+                    ftype,
+                    is_hidden,
+                });
+            }
+            Ok((out, false))
+        }
+        #[cfg(not(any(target_os = "android", target_os = "linux")))]
+        {
+            while out.len() < max_entries {
+                match self.rd.next() {
+                    Some(Ok(entry)) => {
+                        let name_os = entry.file_name();
+                        let name_str = name_os.to_string_lossy();
+                        let name_bytes = name_str.as_bytes();
+                        if name_bytes.is_empty() {
+                            continue;
+                        }
+                        let is_hidden = name_bytes[0] == b'.';
+                        if is_hidden && !self.show_hidden {
+                            continue;
+                        }
+                        let ftype = match entry.file_type() {
+                            Ok(ft) if ft.is_dir() => FTYPE_DIR,
+                            Ok(ft) if ft.is_file() => FTYPE_FILE,
+                            Ok(ft) if ft.is_symlink() => FTYPE_SYMLINK,
+                            _ => FTYPE_UNKNOWN,
+                        };
+                        out.push(RawDirEntry {
+                            name: name_bytes.to_vec(),
+                            ino: self.fake_ino,
+                            ftype,
+                            is_hidden,
+                        });
+                        self.fake_ino += 1;
+                    }
+                    Some(Err(_)) => continue,
+                    None => return Ok((out, true)),
+                }
+            }
+            Ok((out, false))
+        }
+    }
+}
+
 /// Cache-friendly Struct of Arrays directory snapshot kept entirely in Rust memory.
 pub struct DirectorySnapshot {
     pub dir_path: String,
     #[cfg(any(target_os = "android", target_os = "linux"))]
-    dir_fd: Option<OwnedFd>,
+    dir_fd: Option<Arc<OwnedFd>>,
 
     // Contiguous NUL-terminated UTF-8 name arena (zero per-entry String allocation + zero-alloc CStr for statx)
     pub name_arena: Vec<u8>,
@@ -155,6 +337,73 @@ impl DirectorySnapshot {
         Ok(snap)
     }
 
+    /// Instant-open streaming scan: reads at most `max_initial` entries synchronously (< 2 ms)
+    /// and returns `(snapshot, Some(reader))` if additional entries remain to be drained in background.
+    pub fn scan_initial(
+        dir_path: &str,
+        show_hidden: bool,
+        max_initial: usize,
+    ) -> io::Result<(Self, Option<StreamingDirReader>)> {
+        let t0 = Instant::now();
+        let mut reader = StreamingDirReader::open(dir_path, show_hidden)?;
+
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        let stat_fd = {
+            use rustix::fs::{open, Mode, OFlags};
+            open(
+                dir_path,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .ok()
+            .map(Arc::new)
+        };
+
+        let mut snap = Self {
+            dir_path: dir_path.to_string(),
+            #[cfg(any(target_os = "android", target_os = "linux"))]
+            dir_fd: stat_fd,
+            name_arena: Vec::with_capacity(16 * 1024),
+            name_offsets: Vec::with_capacity(max_initial.min(512)),
+            name_lengths: Vec::with_capacity(max_initial.min(512)),
+            inodes: Vec::with_capacity(max_initial.min(512)),
+            file_types: Vec::with_capacity(max_initial.min(512)),
+            categories: Vec::with_capacity(max_initial.min(512)),
+            sizes: Vec::with_capacity(max_initial.min(512)),
+            mtimes: Vec::with_capacity(max_initial.min(512)),
+            stat_states: Vec::with_capacity(max_initial.min(512)),
+            flags: Vec::with_capacity(max_initial.min(512)),
+            visible_order: Vec::with_capacity(max_initial.min(512)),
+            window_bufs: [Vec::with_capacity(64 * 1024), Vec::with_capacity(64 * 1024)],
+            active_window_slot: 0,
+            scan_micros: 0,
+            sort_micros: 0,
+            show_hidden,
+            sort_mode: SortMode::Name,
+            descending: false,
+            folders_first: true,
+            filter_lower: Vec::new(),
+        };
+
+        let (batch, is_eof) = reader.read_batch(max_initial)?;
+        snap.append_raw_batch(batch);
+        snap.scan_micros = t0.elapsed().as_micros() as u64;
+        Ok((snap, if is_eof { None } else { Some(reader) }))
+    }
+
+    /// Appends a batch of entries produced by `StreamingDirReader` into the SoA columns.
+    pub fn append_raw_batch(&mut self, batch: Vec<RawDirEntry>) {
+        let start = self.inodes.len();
+        for e in batch {
+            self.push_entry(&e.name, e.ino, e.ftype, e.is_hidden);
+        }
+        let end = self.inodes.len();
+        self.visible_order.reserve(end - start);
+        for i in start..end {
+            self.visible_order.push(i as u32);
+        }
+    }
+
     #[cfg(any(target_os = "android", target_os = "linux"))]
     fn scan_linux_rawdir(&mut self, dir_path: &str, show_hidden: bool) -> io::Result<()> {
         use rustix::fs::{open, FileType, Mode, OFlags, RawDir};
@@ -195,7 +444,7 @@ impl DirectorySnapshot {
             }
         }
 
-        self.dir_fd = Some(fd);
+        self.dir_fd = Some(Arc::new(fd));
         Ok(())
     }
 
@@ -287,113 +536,153 @@ impl DirectorySnapshot {
         }
     }
 
-    /// Executes lazy `statx` (with automatic `fstatat` fallback) ONLY on entries in
-    /// `[start.saturating_sub(margin) .. (start + count + margin)]` that are still `STAT_PENDING`.
-    /// Returns the number of newly stat'd entries.
-    pub fn stat_visible_window(&mut self, start: usize, count: usize, margin: usize) -> usize {
+    /// Collects pending entries in the visible window `[start - margin .. start + count + margin]`
+    /// so `statx` can execute completely lock-free without blocking UI viewport reads.
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    pub fn collect_pending_window(
+        &self,
+        start: usize,
+        count: usize,
+        margin: usize,
+    ) -> (Option<Arc<OwnedFd>>, String, Vec<PendingStatItem>) {
         let vis_len = self.visible_order.len();
         if vis_len == 0 || start >= vis_len {
-            return 0;
+            return (None, String::new(), Vec::new());
         }
         let from = start.saturating_sub(margin);
         let to = (start.saturating_add(count).saturating_add(margin)).min(vis_len);
-
-        let pending_ids: Vec<u32> = self.visible_order[from..to]
-            .iter()
-            .copied()
-            .filter(|&id| self.stat_states[id as usize] == STAT_PENDING)
-            .collect();
-
-        self.stat_entry_ids(&pending_ids)
-    }
-
-    /// Stats all remaining pending entries (used only if user explicitly sorts by Size or Date).
-    pub fn stat_all_pending(&mut self) -> usize {
-        let pending_ids: Vec<u32> = (0..self.stat_states.len())
-            .filter(|&i| self.stat_states[i] == STAT_PENDING)
-            .map(|i| i as u32)
-            .collect();
-        self.stat_entry_ids(&pending_ids)
-    }
-
-    fn stat_entry_ids(&mut self, ids: &[u32]) -> usize {
-        if ids.is_empty() {
-            return 0;
-        }
-
-        let name_arena = &self.name_arena;
-        let name_offsets = &self.name_offsets;
-        let name_lengths = &self.name_lengths;
-        let orig_types = &self.file_types;
-        let dir_path = &self.dir_path;
-        #[cfg(any(target_os = "android", target_os = "linux"))]
-        let dir_fd = self.dir_fd.as_ref().map(|f| f.as_fd());
-
-        let results: Vec<StatResult> = UFS_IO_POOL.scope_batch(ids.len(), |i| {
-            let id = ids[i];
+        let mut items = Vec::new();
+        for &id in &self.visible_order[from..to] {
             let idx = id as usize;
-            let off = name_offsets[idx] as usize;
-            let len = name_lengths[idx] as usize;
-            let orig_type = orig_types[idx];
-
-            #[cfg(any(target_os = "android", target_os = "linux"))]
-            {
-                if let Some(dfd) = dir_fd {
-                    let cstr_bytes = &name_arena[off..off + len + 1];
-                    if let Ok(cstr) = std::ffi::CStr::from_bytes_with_nul(cstr_bytes) {
-                        return stat_one_linux(dfd, cstr, id, orig_type);
-                    }
-                }
-            }
-
-            // Portable fallback (host tests or if dir_fd missing)
-            let name = String::from_utf8_lossy(&name_arena[off..off + len]);
-            let full = Path::new(dir_path).join(name.as_ref());
-            match std::fs::symlink_metadata(&full) {
-                Ok(meta) => {
-                    let mtime = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs() as i64)
-                        .unwrap_or(0);
-                    let mut ftype = orig_type;
-                    let mut symlink_dir = false;
-                    if meta.file_type().is_symlink() {
-                        ftype = FTYPE_SYMLINK;
-                        if let Ok(target_meta) = std::fs::metadata(&full) {
-                            symlink_dir = target_meta.is_dir();
-                        }
-                    } else if meta.is_dir() {
-                        ftype = FTYPE_DIR;
-                    } else if meta.is_file() {
-                        ftype = FTYPE_FILE;
-                    }
-                    StatResult {
-                        id,
-                        size: if ftype == FTYPE_DIR { 0 } else { meta.len() },
-                        mtime,
-                        ino: 0,
-                        ftype,
-                        symlink_dir,
-                        ok: true,
-                    }
-                }
-                Err(_) => StatResult {
+            if self.stat_states[idx] == STAT_PENDING {
+                items.push(PendingStatItem {
                     id,
-                    size: 0,
-                    mtime: 0,
-                    ino: 0,
-                    ftype: orig_type,
-                    symlink_dir: false,
-                    ok: false,
-                },
+                    name_cstr: self.name_cstr_bytes(idx).to_vec(),
+                    orig_type: self.file_types[idx],
+                });
             }
-        });
+        }
+        (self.dir_fd.clone(), self.dir_path.clone(), items)
+    }
 
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+    pub fn collect_pending_window(
+        &self,
+        start: usize,
+        count: usize,
+        margin: usize,
+    ) -> (Option<()>, String, Vec<PendingStatItem>) {
+        let vis_len = self.visible_order.len();
+        if vis_len == 0 || start >= vis_len {
+            return (None, String::new(), Vec::new());
+        }
+        let from = start.saturating_sub(margin);
+        let to = (start.saturating_add(count).saturating_add(margin)).min(vis_len);
+        let mut items = Vec::new();
+        for &id in &self.visible_order[from..to] {
+            let idx = id as usize;
+            if self.stat_states[idx] == STAT_PENDING {
+                items.push(PendingStatItem {
+                    id,
+                    name_cstr: self.name_cstr_bytes(idx).to_vec(),
+                    orig_type: self.file_types[idx],
+                });
+            }
+        }
+        (None, self.dir_path.clone(), items)
+    }
+
+    /// Collects up to `max_count` remaining `STAT_PENDING` entries anywhere in the snapshot
+    /// (used for lock-free progressive background statting when sorted by Size/Mtime).
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    pub fn collect_pending_batch(
+        &self,
+        max_count: usize,
+    ) -> (Option<Arc<OwnedFd>>, String, Vec<PendingStatItem>) {
+        let mut items = Vec::with_capacity(max_count.min(256));
+        for idx in 0..self.stat_states.len() {
+            if self.stat_states[idx] == STAT_PENDING {
+                items.push(PendingStatItem {
+                    id: idx as u32,
+                    name_cstr: self.name_cstr_bytes(idx).to_vec(),
+                    orig_type: self.file_types[idx],
+                });
+                if items.len() >= max_count {
+                    break;
+                }
+            }
+        }
+        (self.dir_fd.clone(), self.dir_path.clone(), items)
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+    pub fn collect_pending_batch(
+        &self,
+        max_count: usize,
+    ) -> (Option<()>, String, Vec<PendingStatItem>) {
+        let mut items = Vec::with_capacity(max_count.min(256));
+        for idx in 0..self.stat_states.len() {
+            if self.stat_states[idx] == STAT_PENDING {
+                items.push(PendingStatItem {
+                    id: idx as u32,
+                    name_cstr: self.name_cstr_bytes(idx).to_vec(),
+                    orig_type: self.file_types[idx],
+                });
+                if items.len() >= max_count {
+                    break;
+                }
+            }
+        }
+        (None, self.dir_path.clone(), items)
+    }
+
+    /// Executes `statx` / metadata lookup for a collected batch WITHOUT holding any lock on `DirectorySnapshot`.
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    pub fn run_stat_batch_lockfree(
+        dir_fd: Option<Arc<OwnedFd>>,
+        dir_path: &str,
+        items: &[PendingStatItem],
+    ) -> Vec<StatResult> {
+        if items.is_empty() {
+            return Vec::new();
+        }
+        let dfd_ref = dir_fd.as_deref().map(|f| f.as_fd());
+        UFS_IO_POOL.scope_batch(items.len(), |i| {
+            let item = &items[i];
+            if let Some(dfd) = dfd_ref {
+                if let Ok(cstr) = std::ffi::CStr::from_bytes_with_nul(&item.name_cstr) {
+                    return stat_one_linux(dfd, cstr, item.id, item.orig_type);
+                }
+            }
+            let name_bytes = &item.name_cstr[..item.name_cstr.len().saturating_sub(1)];
+            stat_one_portable(dir_path, name_bytes, item.id, item.orig_type)
+        })
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+    pub fn run_stat_batch_lockfree(
+        _dir_fd: Option<()>,
+        dir_path: &str,
+        items: &[PendingStatItem],
+    ) -> Vec<StatResult> {
+        if items.is_empty() {
+            return Vec::new();
+        }
+        UFS_IO_POOL.scope_batch(items.len(), |i| {
+            let item = &items[i];
+            let name_bytes = &item.name_cstr[..item.name_cstr.len().saturating_sub(1)];
+            stat_one_portable(dir_path, name_bytes, item.id, item.orig_type)
+        })
+    }
+
+    /// Commits a lock-free `StatResult` batch back into the SoA columns under a brief lock.
+    pub fn commit_stat_results(&mut self, results: Vec<StatResult>) -> usize {
         let mut updated = 0usize;
         for r in results {
             let idx = r.id as usize;
+            if idx >= self.stat_states.len() {
+                continue;
+            }
             if r.ok {
                 self.sizes[idx] = r.size;
                 self.mtimes[idx] = r.mtime;
@@ -405,8 +694,7 @@ impl DirectorySnapshot {
                     if r.ftype == FTYPE_DIR || r.symlink_dir {
                         self.categories[idx] = CAT_DIR;
                     } else if self.categories[idx] == CAT_DIR {
-                        self.categories[idx] =
-                            classify_category(self.name_bytes(idx), r.ftype);
+                        self.categories[idx] = classify_category(self.name_bytes(idx), r.ftype);
                     }
                 }
                 if r.symlink_dir {
@@ -421,6 +709,28 @@ impl DirectorySnapshot {
         updated
     }
 
+    /// Executes lazy `statx` (with automatic `fstatat` fallback) ONLY on entries in
+    /// `[start.saturating_sub(margin) .. (start + count + margin)]` that are still `STAT_PENDING`.
+    /// Returns the number of newly stat'd entries.
+    pub fn stat_visible_window(&mut self, start: usize, count: usize, margin: usize) -> usize {
+        let (dfd, dir_path, items) = self.collect_pending_window(start, count, margin);
+        if items.is_empty() {
+            return 0;
+        }
+        let results = Self::run_stat_batch_lockfree(dfd, &dir_path, &items);
+        self.commit_stat_results(results)
+    }
+
+    /// Stats all remaining pending entries (used only if user explicitly sorts by Size or Date synchronously).
+    pub fn stat_all_pending(&mut self) -> usize {
+        let (dfd, dir_path, items) = self.collect_pending_batch(self.stat_states.len());
+        if items.is_empty() {
+            return 0;
+        }
+        let results = Self::run_stat_batch_lockfree(dfd, &dir_path, &items);
+        self.commit_stat_results(results)
+    }
+
     /// Filters and sorts `visible_order` in parallel using `rayon` (`ipnsort` via `par_sort_unstable`)
     /// and `radsort` for huge numeric sort keys (Size / Mtime).
     pub fn apply_sort_and_filter(
@@ -430,14 +740,49 @@ impl DirectorySnapshot {
         folders_first: bool,
         filter: &str,
     ) {
+        self.apply_sort_and_filter_impl(sort_mode, descending, folders_first, filter, true);
+    }
+
+    /// Same as `apply_sort_and_filter`, but NEVER blocks to `statx` all entries synchronously.
+    /// Used for instant folder open and incremental streaming updates.
+    pub fn apply_sort_and_filter_nonblocking(
+        &mut self,
+        sort_mode: SortMode,
+        descending: bool,
+        folders_first: bool,
+        filter: &str,
+    ) {
+        self.apply_sort_and_filter_impl(sort_mode, descending, folders_first, filter, false);
+    }
+
+    /// Re-applies the current sort and filter settings without blocking.
+    pub fn reapply_current_sort_and_filter_nonblocking(&mut self) {
+        let filter_copy = String::from_utf8_lossy(&self.filter_lower).into_owned();
+        self.apply_sort_and_filter_impl(
+            self.sort_mode,
+            self.descending,
+            self.folders_first,
+            &filter_copy,
+            false,
+        );
+    }
+
+    fn apply_sort_and_filter_impl(
+        &mut self,
+        sort_mode: SortMode,
+        descending: bool,
+        folders_first: bool,
+        filter: &str,
+        allow_sync_stat_all: bool,
+    ) {
         let t0 = Instant::now();
         self.sort_mode = sort_mode;
         self.descending = descending;
         self.folders_first = folders_first;
         self.filter_lower = filter.trim().to_ascii_lowercase().into_bytes();
 
-        // If sorting by size or mtime, ensure pending entries have statx metadata populated.
-        if matches!(sort_mode, SortMode::Size | SortMode::Mtime) {
+        // Only stat all entries synchronously when explicitly allowed.
+        if allow_sync_stat_all && matches!(sort_mode, SortMode::Size | SortMode::Mtime) {
             self.stat_all_pending();
         }
 
@@ -653,7 +998,7 @@ impl DirectorySnapshot {
 }
 
 #[derive(Clone, Copy)]
-struct StatResult {
+pub struct StatResult {
     id: u32,
     size: u64,
     mtime: i64,
@@ -661,6 +1006,51 @@ struct StatResult {
     ftype: u8,
     symlink_dir: bool,
     ok: bool,
+}
+
+fn stat_one_portable(dir_path: &str, name_bytes: &[u8], id: u32, orig_type: u8) -> StatResult {
+    let name = String::from_utf8_lossy(name_bytes);
+    let full = Path::new(dir_path).join(name.as_ref());
+    match std::fs::symlink_metadata(&full) {
+        Ok(meta) => {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let mut ftype = orig_type;
+            let mut symlink_dir = false;
+            if meta.file_type().is_symlink() {
+                ftype = FTYPE_SYMLINK;
+                if let Ok(target_meta) = std::fs::metadata(&full) {
+                    symlink_dir = target_meta.is_dir();
+                }
+            } else if meta.is_dir() {
+                ftype = FTYPE_DIR;
+            } else if meta.is_file() {
+                ftype = FTYPE_FILE;
+            }
+            StatResult {
+                id,
+                size: if ftype == FTYPE_DIR { 0 } else { meta.len() },
+                mtime,
+                ino: 0,
+                ftype,
+                symlink_dir,
+                ok: true,
+            }
+        }
+        Err(_) => StatResult {
+            id,
+            size: 0,
+            mtime: 0,
+            ino: 0,
+            ftype: orig_type,
+            symlink_dir: false,
+            ok: false,
+        },
+    }
 }
 
 #[cfg(any(target_os = "android", target_os = "linux"))]

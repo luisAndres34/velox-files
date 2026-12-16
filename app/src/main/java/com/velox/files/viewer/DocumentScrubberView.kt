@@ -2,10 +2,8 @@ package com.velox.files.viewer
 
 import android.animation.ValueAnimator
 import android.content.Context
-import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
-import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.os.Handler
@@ -15,13 +13,12 @@ import android.view.MotionEvent
 import android.view.View
 
 /**
- * Ergonomic floating document scrubber (shared by PDF and Text/Hex viewers).
+ * Ergonomic floating document scrubber (shared by PDF, Office, Sheet and Text/Hex viewers).
  *
  * - Wide 48 dp invisible touch target on the right edge with a sleek thin visual thumb that
  *   auto-fades after 1.8 s of inactivity.
- * - Real-time floating bubble next to the user's finger (plus optional quick thumbnail preview
- *   for PDF pages when briefly paused).
- * - Decouples logical drag position from heavy rasterization via a short 75 ms settle debounce.
+ * - Real-time floating text pill next to the user's finger.
+ * - Decouples logical drag position from crisp full-res/HD rasterization via a short 75 ms settle debounce.
  * - Provides subtle haptic ticks on page transitions and start/end boundaries.
  */
 class DocumentScrubberView(context: Context) : View(context) {
@@ -53,20 +50,16 @@ class DocumentScrubberView(context: Context) : View(context) {
         textSize = 12.5f * density
         typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
     }
-    private val previewPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
 
     private val thumbRect = RectF()
     private val trackRect = RectF()
     private val bubbleRect = RectF()
-    private val previewDst = RectF()
-    private val previewSrc = Rect()
 
     private var fraction: Float = 0f
     private var enabledScrub: Boolean = false
     private var isDragging: Boolean = false
     private var thumbAlpha: Float = 0f
     private var bubbleLabel: String = ""
-    private var previewBitmap: Bitmap? = null
     private var lastHapticStep: Int = -1
     private var hitBoundaryHaptic: Boolean = false
 
@@ -78,11 +71,8 @@ class DocumentScrubberView(context: Context) : View(context) {
     /** Called on every touch move to update logical scroll/bubble label instantly at 120/144 FPS. */
     var onScrubMove: ((fraction: Float) -> ScrubFeedback)? = null
 
-    /** Called after brief deceleration pause (75 ms) or finger release for heavy PDF/JNI renders. */
+    /** Called after brief deceleration pause (75 ms) or finger release for full-res/HD renders. */
     var onScrubSettled: ((fraction: Float, isReleased: Boolean) -> Unit)? = null
-
-    /** Optional hook to request a tiny thumbnail preview when user pauses briefly during scrub. */
-    var onRequestPreview: ((fraction: Float) -> Unit)? = null
 
     data class ScrubFeedback(
         val label: String,
@@ -103,11 +93,6 @@ class DocumentScrubberView(context: Context) : View(context) {
         fraction = newFraction.coerceIn(0f, 1f)
         wakeIndicator()
         invalidate()
-    }
-
-    fun setPreviewBitmap(bmp: Bitmap?) {
-        previewBitmap = bmp
-        if (isDragging) invalidate()
     }
 
     fun isScrubbing(): Boolean = isDragging
@@ -143,7 +128,6 @@ class DocumentScrubberView(context: Context) : View(context) {
                     isDragging = true
                     lastHapticStep = -1
                     hitBoundaryHaptic = false
-                    previewBitmap = null
                     mainHandler.removeCallbacks(hideRunnable)
                     animateAlphaTo(1f)
                     handleDragY(event.y)
@@ -162,7 +146,6 @@ class DocumentScrubberView(context: Context) : View(context) {
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 if (!isDragging) return false
                 isDragging = false
-                previewBitmap = null
                 settleRunnable?.let { mainHandler.removeCallbacks(it) }
                 settleRunnable = null
                 onScrubSettled?.invoke(fraction, true)
@@ -196,12 +179,11 @@ class DocumentScrubberView(context: Context) : View(context) {
             hitBoundaryHaptic = false
         }
 
-        // Decoupled settle callback (75 ms) so rapid scrubbing doesn't flood PDF render queue
+        // Decoupled settle callback (75 ms) to upgrade live scrub renders to full crisp resolution
         settleRunnable?.let { mainHandler.removeCallbacks(it) }
         val r = Runnable {
             if (isDragging) {
                 onScrubSettled?.invoke(fraction, false)
-                onRequestPreview?.invoke(fraction)
             }
         }
         settleRunnable = r
@@ -228,7 +210,7 @@ class DocumentScrubberView(context: Context) : View(context) {
         thumbRect.set(left, thumbTop, right, thumbTop + thumbHeight)
         canvas.drawRoundRect(thumbRect, tw * 0.5f, tw * 0.5f, thumbPaint)
 
-        // Floating live bubble next to the user's finger
+        // Floating live text pill next to the user's finger
         if (isDragging && bubbleLabel.isNotEmpty()) {
             val padH = 12f * density
             val padV = 8f * density
@@ -236,12 +218,8 @@ class DocumentScrubberView(context: Context) : View(context) {
             val fm = bubbleTextPaint.fontMetrics
             val textH = fm.descent - fm.ascent
 
-            val prev = previewBitmap?.takeIf { !it.isRecycled }
-            val prevW = if (prev != null) 78f * density else 0f
-            val prevH = if (prev != null) (prevW * (prev.height.toFloat() / prev.width.coerceAtLeast(1))).coerceIn(48f * density, 118f * density) else 0f
-
-            val boxW = maxOf(textW + 2f * padH, prevW + 2f * padH)
-            val boxH = textH + 2f * padV + if (prev != null) prevH + 8f * density else 0f
+            val boxW = textW + 2f * padH
+            val boxH = textH + 2f * padV
 
             val boxRight = left - 14f * density
             val boxLeft = (boxRight - boxW).coerceAtLeast(12f * density)
@@ -252,17 +230,8 @@ class DocumentScrubberView(context: Context) : View(context) {
             canvas.drawRoundRect(bubbleRect, 12f * density, 12f * density, bubbleBgPaint)
             canvas.drawRoundRect(bubbleRect, 12f * density, 12f * density, bubbleBorderPaint)
 
-            var curY = boxTop + padV
-            if (prev != null) {
-                val pLeft = boxLeft + (boxW - prevW) * 0.5f
-                previewSrc.set(0, 0, prev.width, prev.height)
-                previewDst.set(pLeft, curY, pLeft + prevW, curY + prevH)
-                canvas.drawBitmap(prev, previewSrc, previewDst, previewPaint)
-                curY += prevH + 8f * density
-            }
-
             val textX = boxLeft + (boxW - textW) * 0.5f
-            val textY = curY - fm.ascent
+            val textY = boxTop + padV - fm.ascent
             canvas.drawText(bubbleLabel, textX, textY, bubbleTextPaint)
         }
     }

@@ -889,6 +889,30 @@ object FloatingMenuKit {
         )
     }
 
+    /**
+     * Closes a viewer cleanly: if launched externally into its own isolated task (`ACTION_VIEW` +
+     * `isTaskRoot`), removes the temporary task so Android returns straight to the external caller app
+     * instead of revealing an already-open `MainActivity` or leaving a ghost entry in Recents.
+     */
+    fun finishViewer(activity: ComponentActivity) {
+        if (activity.isTaskRoot && activity.intent?.action == android.content.Intent.ACTION_VIEW) {
+            activity.finishAndRemoveTask()
+        } else {
+            activity.finish()
+        }
+    }
+
+    fun installViewerBackHandler(activity: ComponentActivity) {
+        activity.onBackPressedDispatcher.addCallback(
+            activity,
+            object : androidx.activity.OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    finishViewer(activity)
+                }
+            }
+        )
+    }
+
     fun applySystemAndImeInsets(
         root: View,
         onInsets: (top: Int, bottom: Int, imeBottom: Int) -> Unit
