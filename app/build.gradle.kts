@@ -193,4 +193,6 @@ dependencies {
     // Fase C: Pure-JVM SMB2/SMB3 (Windows/NAS) & modern SFTP/SSH clients
     implementation("com.hierynomus:smbj:0.15.0")
     implementation("com.github.mwiede:jsch:2.28.9")
+    // Velox Vault biometric unlock
+    implementation("androidx.biometric:biometric:1.1.0")
 }

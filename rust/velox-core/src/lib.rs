@@ -13,6 +13,7 @@ pub mod soa;
 pub mod text_viewer;
 pub mod thumb_cache;
 pub mod unicode_search;
+pub mod vault_ops;
 pub mod watcher;
 pub mod wifi_server;
 
@@ -490,5 +491,69 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.path().join("from_pc.txt")).unwrap(), up_body);
 
         srv.stop();
+    }
+
+    #[test]
+    fn test_remaining_features_grep_diff_zip_edit_and_vault() {
+        use std::sync::atomic::AtomicBool;
+
+        let dir = tempdir().unwrap();
+        let dir_a = dir.path().join("A");
+        let dir_b = dir.path().join("B");
+        fs::create_dir(&dir_a).unwrap();
+        fs::create_dir(&dir_b).unwrap();
+        let fa = dir_a.join("code.rs");
+        let fb = dir_b.join("code.rs");
+        fs::write(&fa, "fn main() {\n    println!(\"hello velox\");\n}\n").unwrap();
+        fs::write(&fb, "fn main() {\n    println!(\"hello world\");\n    // extra\n}\n").unwrap();
+        fs::write(dir_a.join("only_a.txt"), b"aaa").unwrap();
+
+        // 1. Parallel folder grep
+        let hits = crate::fs_ops::grep_folder_content(dir_a.to_str().unwrap(), "velox", false, 50).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, 2);
+
+        // 2. Text diff & directory diff
+        let tdiff = crate::fs_ops::diff_text_files(fa.to_str().unwrap(), fb.to_str().unwrap(), 100).unwrap();
+        assert!(tdiff.iter().any(|d| d.0 == '-' && d.3.contains("hello velox")));
+        assert!(tdiff.iter().any(|d| d.0 == '+' && d.3.contains("hello world")));
+
+        let ddiff = crate::fs_ops::diff_directories(dir_a.to_str().unwrap(), dir_b.to_str().unwrap(), true).unwrap();
+        assert!(ddiff.iter().any(|r| r.starts_with("ONLY_A|") && r.ends_with("only_a.txt")));
+        assert!(ddiff.iter().any(|r| r.starts_with("MOD|") && r.ends_with("code.rs")));
+
+        // 3. Add to existing ZIP + Rename inside ZIP
+        let cancel = AtomicBool::new(false);
+        let zpath = dir.path().join("edit.zip");
+        crate::archive_ops::compress_paths_to_zip(&[fa.to_string_lossy().into_owned()], zpath.to_str().unwrap(), &cancel).unwrap();
+        let extra = dir_a.join("only_a.txt");
+        let (added, _) = crate::archive_ops::add_paths_to_zip(
+            zpath.to_str().unwrap(),
+            &[extra.to_string_lossy().into_owned()],
+            "sub/",
+            crate::archive_ops::LEVEL_NORMAL,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(added, 1);
+        let renamed = crate::archive_ops::rename_zip_entry(
+            zpath.to_str().unwrap(),
+            "sub/only_a.txt",
+            "sub/renamed_a.txt",
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(renamed, 1);
+        let entries = crate::archive_ops::list_zip_entries(zpath.to_str().unwrap()).unwrap();
+        assert!(entries.iter().any(|e| e.name == "sub/renamed_a.txt"));
+
+        // 4. Velox Vault AES-256-CBC + HMAC-SHA256 streaming round-trip + tamper/wrong-pw rejection
+        let v_enc = dir.path().join("secret.vlxv");
+        let v_dec = dir.path().join("secret_dec.rs");
+        crate::vault_ops::vault_encrypt_file(fa.to_str().unwrap(), v_enc.to_str().unwrap(), "vault-master-99").unwrap();
+        let bad = crate::vault_ops::vault_decrypt_file(v_enc.to_str().unwrap(), v_dec.to_str().unwrap(), "wrong-pass").unwrap_err();
+        assert_eq!(bad.kind(), std::io::ErrorKind::PermissionDenied);
+        crate::vault_ops::vault_decrypt_file(v_enc.to_str().unwrap(), v_dec.to_str().unwrap(), "vault-master-99").unwrap();
+        assert_eq!(fs::read(&fa).unwrap(), fs::read(&v_dec).unwrap());
     }
 }

@@ -59,6 +59,7 @@ class ZoomImageView(context: Context) : View(context) {
     var canSwipeGallery: Boolean = false
 
     fun isZoomedIn(): Boolean = currentScale > minScale * 1.05f
+    fun currentRotationDegrees(): Int = ((rotationDegrees % 360) + 360) % 360
 
     private val scaleDetector = ScaleGestureDetector(
         context,

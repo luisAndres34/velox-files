@@ -35,8 +35,11 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.EnumSet
 import java.util.UUID
+import java.util.concurrent.CancellationException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
@@ -154,6 +157,21 @@ interface RemoteClient : Closeable {
     fun list(remoteDir: String): List<RemoteEntry>
     fun download(remotePath: String, destFile: File)
     fun upload(localFile: File, remoteDir: String)
+    fun downloadWithProgress(
+        remotePath: String,
+        destFile: File,
+        cancel: AtomicBoolean,
+        bytesDone: AtomicLong
+    ) = download(remotePath, destFile)
+
+    fun uploadWithProgress(
+        localFile: File,
+        remoteDir: String,
+        remoteName: String = localFile.name,
+        cancel: AtomicBoolean,
+        bytesDone: AtomicLong
+    ) = upload(localFile, remoteDir)
+
     fun mkdir(remoteDir: String, name: String)
     fun delete(remotePath: String, isDir: Boolean)
 
@@ -163,6 +181,25 @@ interface RemoteClient : Closeable {
             NetworkProtocol.SFTP -> SftpRemoteClient(profile, password)
             NetworkProtocol.FTP -> FtpRemoteClient(profile, password)
             NetworkProtocol.WEBDAV -> WebDavRemoteClient(profile, password)
+        }
+
+        internal fun copyTracked(
+            inp: java.io.InputStream,
+            out: java.io.OutputStream,
+            cancel: AtomicBoolean,
+            bytesDone: AtomicLong
+        ) {
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                if (cancel.get()) throw CancellationException("Transferencia cancelada")
+                val n = inp.read(buf)
+                if (n < 0) break
+                if (n > 0) {
+                    out.write(buf, 0, n)
+                    bytesDone.addAndGet(n.toLong())
+                }
+            }
+            out.flush()
         }
     }
 }
@@ -214,6 +251,15 @@ class SmbRemoteClient(profile: NetworkServerProfile, password: String) : RemoteC
     }
 
     override fun download(remotePath: String, destFile: File) {
+        downloadWithProgress(remotePath, destFile, AtomicBoolean(false), AtomicLong(0L))
+    }
+
+    override fun downloadWithProgress(
+        remotePath: String,
+        destFile: File,
+        cancel: AtomicBoolean,
+        bytesDone: AtomicLong
+    ) {
         destFile.parentFile?.mkdirs()
         share.openFile(
             toSmbPath(remotePath),
@@ -225,14 +271,24 @@ class SmbRemoteClient(profile: NetworkServerProfile, password: String) : RemoteC
         ).use { rf ->
             rf.inputStream.use { inp ->
                 BufferedOutputStream(FileOutputStream(destFile), 64 * 1024).use { out ->
-                    inp.copyTo(out, 64 * 1024)
+                    RemoteClient.copyTracked(inp, out, cancel, bytesDone)
                 }
             }
         }
     }
 
     override fun upload(localFile: File, remoteDir: String) {
-        val target = if (remoteDir.trim('/').isEmpty()) localFile.name else "${remoteDir.trim('/')}/${localFile.name}"
+        uploadWithProgress(localFile, remoteDir, localFile.name, AtomicBoolean(false), AtomicLong(0L))
+    }
+
+    override fun uploadWithProgress(
+        localFile: File,
+        remoteDir: String,
+        remoteName: String,
+        cancel: AtomicBoolean,
+        bytesDone: AtomicLong
+    ) {
+        val target = if (remoteDir.trim('/').isEmpty()) remoteName else "${remoteDir.trim('/')}/$remoteName"
         share.openFile(
             toSmbPath(target),
             EnumSet.of(AccessMask.GENERIC_WRITE),
@@ -243,7 +299,7 @@ class SmbRemoteClient(profile: NetworkServerProfile, password: String) : RemoteC
         ).use { rf ->
             BufferedInputStream(FileInputStream(localFile), 64 * 1024).use { inp ->
                 rf.outputStream.use { out ->
-                    inp.copyTo(out, 64 * 1024)
+                    RemoteClient.copyTracked(inp, out, cancel, bytesDone)
                 }
             }
         }
@@ -309,16 +365,39 @@ class SftpRemoteClient(profile: NetworkServerProfile, password: String) : Remote
     }
 
     override fun download(remotePath: String, destFile: File) {
+        downloadWithProgress(remotePath, destFile, AtomicBoolean(false), AtomicLong(0L))
+    }
+
+    override fun downloadWithProgress(
+        remotePath: String,
+        destFile: File,
+        cancel: AtomicBoolean,
+        bytesDone: AtomicLong
+    ) {
         destFile.parentFile?.mkdirs()
-        BufferedOutputStream(FileOutputStream(destFile), 64 * 1024).use { out ->
-            sftp.get(resolvePath(remotePath), out)
+        sftp.get(resolvePath(remotePath)).use { inp ->
+            BufferedOutputStream(FileOutputStream(destFile), 64 * 1024).use { out ->
+                RemoteClient.copyTracked(inp, out, cancel, bytesDone)
+            }
         }
     }
 
     override fun upload(localFile: File, remoteDir: String) {
-        val childRel = if (remoteDir.trim('/').isEmpty()) localFile.name else "${remoteDir.trim('/')}/${localFile.name}"
+        uploadWithProgress(localFile, remoteDir, localFile.name, AtomicBoolean(false), AtomicLong(0L))
+    }
+
+    override fun uploadWithProgress(
+        localFile: File,
+        remoteDir: String,
+        remoteName: String,
+        cancel: AtomicBoolean,
+        bytesDone: AtomicLong
+    ) {
+        val childRel = if (remoteDir.trim('/').isEmpty()) remoteName else "${remoteDir.trim('/')}/$remoteName"
         BufferedInputStream(FileInputStream(localFile), 64 * 1024).use { inp ->
-            sftp.put(inp, resolvePath(childRel))
+            sftp.put(resolvePath(childRel)).use { out ->
+                RemoteClient.copyTracked(inp, out, cancel, bytesDone)
+            }
         }
     }
 
@@ -464,6 +543,15 @@ class FtpRemoteClient(private val profile: NetworkServerProfile, password: Strin
     }
 
     override fun download(remotePath: String, destFile: File) {
+        downloadWithProgress(remotePath, destFile, AtomicBoolean(false), AtomicLong(0L))
+    }
+
+    override fun downloadWithProgress(
+        remotePath: String,
+        destFile: File,
+        cancel: AtomicBoolean,
+        bytesDone: AtomicLong
+    ) {
         destFile.parentFile?.mkdirs()
         val dataSock = openPasvDataSocket()
         val resp = sendCmd("RETR ${resolvePath(remotePath)}")
@@ -473,14 +561,24 @@ class FtpRemoteClient(private val profile: NetworkServerProfile, password: Strin
         }
         dataSock.use { s ->
             BufferedOutputStream(FileOutputStream(destFile), 64 * 1024).use { out ->
-                s.getInputStream().copyTo(out, 64 * 1024)
+                RemoteClient.copyTracked(s.getInputStream(), out, cancel, bytesDone)
             }
         }
         readReply()
     }
 
     override fun upload(localFile: File, remoteDir: String) {
-        val childRel = if (remoteDir.trim('/').isEmpty()) localFile.name else "${remoteDir.trim('/')}/${localFile.name}"
+        uploadWithProgress(localFile, remoteDir, localFile.name, AtomicBoolean(false), AtomicLong(0L))
+    }
+
+    override fun uploadWithProgress(
+        localFile: File,
+        remoteDir: String,
+        remoteName: String,
+        cancel: AtomicBoolean,
+        bytesDone: AtomicLong
+    ) {
+        val childRel = if (remoteDir.trim('/').isEmpty()) remoteName else "${remoteDir.trim('/')}/$remoteName"
         val dataSock = openPasvDataSocket()
         val resp = sendCmd("STOR ${resolvePath(childRel)}")
         if (!resp.startsWith("150") && !resp.startsWith("125")) {
@@ -490,8 +588,7 @@ class FtpRemoteClient(private val profile: NetworkServerProfile, password: Strin
         dataSock.use { s ->
             BufferedInputStream(FileInputStream(localFile), 64 * 1024).use { inp ->
                 s.getOutputStream().use { out ->
-                    inp.copyTo(out, 64 * 1024)
-                    out.flush()
+                    RemoteClient.copyTracked(inp, out, cancel, bytesDone)
                 }
             }
         }
@@ -623,6 +720,15 @@ class WebDavRemoteClient(private val profile: NetworkServerProfile, password: St
     }
 
     override fun download(remotePath: String, destFile: File) {
+        downloadWithProgress(remotePath, destFile, AtomicBoolean(false), AtomicLong(0L))
+    }
+
+    override fun downloadWithProgress(
+        remotePath: String,
+        destFile: File,
+        cancel: AtomicBoolean,
+        bytesDone: AtomicLong
+    ) {
         destFile.parentFile?.mkdirs()
         val conn = openConn(buildTargetUrl(remotePath), "GET")
         try {
@@ -631,7 +737,7 @@ class WebDavRemoteClient(private val profile: NetworkServerProfile, password: St
             }
             conn.inputStream.use { inp ->
                 BufferedOutputStream(FileOutputStream(destFile), 64 * 1024).use { out ->
-                    inp.copyTo(out, 64 * 1024)
+                    RemoteClient.copyTracked(inp, out, cancel, bytesDone)
                 }
             }
         } finally {
@@ -640,13 +746,23 @@ class WebDavRemoteClient(private val profile: NetworkServerProfile, password: St
     }
 
     override fun upload(localFile: File, remoteDir: String) {
-        val childRel = if (remoteDir.trim('/').isEmpty()) localFile.name else "${remoteDir.trim('/')}/${localFile.name}"
+        uploadWithProgress(localFile, remoteDir, localFile.name, AtomicBoolean(false), AtomicLong(0L))
+    }
+
+    override fun uploadWithProgress(
+        localFile: File,
+        remoteDir: String,
+        remoteName: String,
+        cancel: AtomicBoolean,
+        bytesDone: AtomicLong
+    ) {
+        val childRel = if (remoteDir.trim('/').isEmpty()) remoteName else "${remoteDir.trim('/')}/$remoteName"
         val conn = openConn(buildTargetUrl(childRel), "PUT")
         conn.doOutput = true
         conn.setFixedLengthStreamingMode(localFile.length())
         try {
             BufferedInputStream(FileInputStream(localFile), 64 * 1024).use { inp ->
-                conn.outputStream.use { out -> inp.copyTo(out, 64 * 1024) }
+                conn.outputStream.use { out -> RemoteClient.copyTracked(inp, out, cancel, bytesDone) }
             }
             if (conn.responseCode !in 200..299) {
                 throw IllegalStateException("WebDAV PUT error HTTP ${conn.responseCode}")

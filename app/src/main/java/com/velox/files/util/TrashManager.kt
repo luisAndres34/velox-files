@@ -40,15 +40,17 @@ object TrashManager {
 
     private fun metaFile(): File = File(trashDir(), META_FILE)
 
-    fun moveToTrash(paths: List<String>): Int = synchronized(lock) {
-        if (paths.isEmpty()) return 0
+    fun moveToTrash(paths: List<String>): Int = moveToTrashReturningEntries(paths).size
+
+    fun moveToTrashReturningEntries(paths: List<String>): List<TrashEntry> = synchronized(lock) {
+        if (paths.isEmpty()) return emptyList()
         val dir = trashDir()
         if (!dir.exists()) {
             VeloxNative.createDirectory(dir.absolutePath)
         }
         val entries = loadMetaLocked().toMutableList()
         val removedFromIndex = ArrayList<String>(paths.size)
-        var movedCount = 0
+        val addedEntries = ArrayList<TrashEntry>(paths.size)
         val now = System.currentTimeMillis()
 
         for ((idx, srcPath) in paths.withIndex()) {
@@ -65,26 +67,25 @@ object TrashManager {
             val dstPath = File(dir, trashName).absolutePath
 
             if (VeloxNative.moveEntry(srcPath, dstPath)) {
-                movedCount++
                 removedFromIndex.add(srcPath)
-                entries.add(
-                    TrashEntry(
-                        id = UUID.randomUUID().toString(),
-                        trashName = trashName,
-                        originalPath = srcPath,
-                        displayName = srcFile.name,
-                        isDir = isDir,
-                        sizeBytes = sizeBytes,
-                        deletedAtMs = now
-                    )
+                val entry = TrashEntry(
+                    id = UUID.randomUUID().toString(),
+                    trashName = trashName,
+                    originalPath = srcPath,
+                    displayName = srcFile.name,
+                    isDir = isDir,
+                    sizeBytes = sizeBytes,
+                    deletedAtMs = now
                 )
+                entries.add(entry)
+                addedEntries.add(entry)
             }
         }
         saveMetaLocked(entries)
         if (removedFromIndex.isNotEmpty()) {
             VeloxNative.indexBatchUpdate(removedFromIndex.toTypedArray(), emptyArray())
         }
-        movedCount
+        addedEntries
     }
 
     fun listEntries(): List<TrashEntry> = synchronized(lock) {

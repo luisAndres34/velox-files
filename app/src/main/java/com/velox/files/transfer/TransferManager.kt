@@ -2,6 +2,9 @@ package com.velox.files.transfer
 
 import android.content.Context
 import com.velox.files.nativecore.VeloxNative
+import com.velox.files.network.NetworkServerProfile
+import com.velox.files.network.NetworkSessionVault
+import com.velox.files.network.RemoteClient
 import com.velox.files.util.Formatters
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -62,6 +65,27 @@ sealed class TransferOp {
         override val destDir: String get() = File(destPath).parent ?: ""
         override val label: String get() = "Comprimiendo ${File(destPath).name}"
     }
+
+    data class NetworkDownload(
+        val profile: NetworkServerProfile,
+        val remotePath: String,
+        val fileName: String,
+        val totalBytes: Long,
+        override val destDir: String
+    ) : TransferOp() {
+        override val label: String get() = "Descargando $fileName (${profile.protocol.name})"
+    }
+
+    data class NetworkUpload(
+        val profile: NetworkServerProfile,
+        val localFilePath: String,
+        val remoteName: String,
+        val remoteDir: String,
+        val deleteLocalAfter: Boolean = false
+    ) : TransferOp() {
+        override val destDir: String get() = remoteDir
+        override val label: String get() = "Subiendo $remoteName (${profile.protocol.name})"
+    }
 }
 
 data class TransferSnapshot(
@@ -101,6 +125,9 @@ object TransferManager {
     private val workerRunning = AtomicBoolean(false)
     private val activeTaskId = AtomicLong(0L)
     private val activeCancelling = AtomicBoolean(false)
+    private val activeNetMode = AtomicBoolean(false)
+    private val activeNetBytes = AtomicLong(0L)
+    private val activeNetCancel = AtomicBoolean(false)
 
     private val _state = MutableStateFlow<TransferSnapshot?>(null)
     val state: StateFlow<TransferSnapshot?> = _state.asStateFlow()
@@ -125,9 +152,10 @@ object TransferManager {
 
     fun cancelActive() {
         val id = activeTaskId.get()
-        if (id != 0L) {
+        if (id != 0L || activeNetMode.get()) {
             activeCancelling.set(true)
-            VeloxNative.cancelTask(id)
+            activeNetCancel.set(true)
+            if (id != 0L) VeloxNative.cancelTask(id)
             _state.value?.let { cur ->
                 _state.value = cur.copy(isCancelling = true, subtitle = "Cancelando…")
             }
@@ -160,9 +188,13 @@ object TransferManager {
     }
 
     private suspend fun executeSingleOp(op: TransferOp) {
-        val taskId = VeloxNative.createTaskHandle()
+        val isNetOp = op is TransferOp.NetworkDownload || op is TransferOp.NetworkUpload
+        val taskId = if (isNetOp) 0L else VeloxNative.createTaskHandle()
         activeTaskId.set(taskId)
         activeCancelling.set(false)
+        activeNetMode.set(isNetOp)
+        activeNetBytes.set(0L)
+        activeNetCancel.set(false)
 
         var totalFiles = 0L
         var totalBytes = 0L
@@ -200,6 +232,14 @@ object TransferManager {
                         totalBytes = m[1]
                     }
                 }
+                is TransferOp.NetworkDownload -> {
+                    totalFiles = 1L
+                    totalBytes = op.totalBytes.coerceAtLeast(0L)
+                }
+                is TransferOp.NetworkUpload -> {
+                    totalFiles = 1L
+                    totalBytes = File(op.localFilePath).length().coerceAtLeast(0L)
+                }
                 is TransferOp.ExtractArchive -> {
                     val entries = VeloxNative.listArchiveEntriesWithPassword(op.archivePath, op.password)
                     if (entries != null && !(entries.size == 1 && entries[0] == VeloxNative.ARCHIVE_SENTINEL_PASSWORD_REQUIRED)) {
@@ -231,53 +271,62 @@ object TransferManager {
             var emaSpeed = 0.0
 
             while (isActive) {
-                val prog = VeloxNative.getTaskProgress(taskId)
                 val nowNs = System.nanoTime()
-                if (prog != null && prog.size >= 3) {
-                    val doneBytes = prog[0].coerceAtLeast(0L)
-                    val doneFiles = prog[1].coerceAtLeast(0L)
-                    val cancelled = prog[2] != 0L || activeCancelling.get()
-
-                    val dtSec = ((nowNs - lastTimeNs) / 1_000_000_000.0).coerceAtLeast(0.05)
-                    val deltaBytes = (doneBytes - lastBytes).coerceAtLeast(0L)
-                    val instSpeed = deltaBytes / dtSec
-                    emaSpeed = if (emaSpeed <= 1.0) instSpeed else (emaSpeed * 0.65 + instSpeed * 0.35)
-                    lastBytes = doneBytes
-                    lastTimeNs = nowNs
-
-                    val speed = emaSpeed.toLong().coerceAtLeast(0L)
-                    val pct = when {
-                        totalBytes > 0L -> ((doneBytes * 100L) / totalBytes).toInt().coerceIn(0, 100)
-                        totalFiles > 0L -> ((doneFiles * 100L) / totalFiles).toInt().coerceIn(0, 100)
-                        else -> -1
-                    }
-                    val eta = if (totalBytes > doneBytes && speed > 1024L) {
-                        ((totalBytes - doneBytes) / speed).coerceAtLeast(1L)
-                    } else {
-                        -1L
-                    }
-
-                    val sub = if (cancelled) {
-                        "Cancelando…"
-                    } else {
-                        buildSubtitle(doneBytes, totalBytes, speed, eta, queue.size)
-                    }
-
-                    _state.value = TransferSnapshot(
-                        taskId = taskId,
-                        title = op.label,
-                        subtitle = sub,
-                        bytesDone = doneBytes,
-                        totalBytes = totalBytes,
-                        filesDone = doneFiles,
-                        totalFiles = totalFiles,
-                        percent = pct,
-                        speedBytesPerSec = speed,
-                        etaSeconds = eta,
-                        queuedCount = queue.size,
-                        isCancelling = cancelled
-                    )
+                val (doneBytes, doneFiles, cancelled) = if (isNetOp) {
+                    Triple(activeNetBytes.get().coerceAtLeast(0L), 0L, activeNetCancel.get() || activeCancelling.get())
+                } else {
+                    val prog = VeloxNative.getTaskProgress(taskId)
+                    if (prog != null && prog.size >= 3) {
+                        Triple(
+                            prog[0].coerceAtLeast(0L),
+                            prog[1].coerceAtLeast(0L),
+                            prog[2] != 0L || activeCancelling.get()
+                        )
+                    } else null
+                } ?: run {
+                    delay(250L)
+                    continue
                 }
+
+                val dtSec = ((nowNs - lastTimeNs) / 1_000_000_000.0).coerceAtLeast(0.05)
+                val deltaBytes = (doneBytes - lastBytes).coerceAtLeast(0L)
+                val instSpeed = deltaBytes / dtSec
+                emaSpeed = if (emaSpeed <= 1.0) instSpeed else (emaSpeed * 0.65 + instSpeed * 0.35)
+                lastBytes = doneBytes
+                lastTimeNs = nowNs
+
+                val speed = emaSpeed.toLong().coerceAtLeast(0L)
+                val pct = when {
+                    totalBytes > 0L -> ((doneBytes * 100L) / totalBytes).toInt().coerceIn(0, 100)
+                    totalFiles > 0L -> ((doneFiles * 100L) / totalFiles).toInt().coerceIn(0, 100)
+                    else -> -1
+                }
+                val eta = if (totalBytes > doneBytes && speed > 1024L) {
+                    ((totalBytes - doneBytes) / speed).coerceAtLeast(1L)
+                } else {
+                    -1L
+                }
+
+                val sub = if (cancelled) {
+                    "Cancelando…"
+                } else {
+                    buildSubtitle(doneBytes, totalBytes, speed, eta, queue.size)
+                }
+
+                _state.value = TransferSnapshot(
+                    taskId = taskId,
+                    title = op.label,
+                    subtitle = sub,
+                    bytesDone = doneBytes,
+                    totalBytes = totalBytes,
+                    filesDone = doneFiles,
+                    totalFiles = totalFiles,
+                    percent = pct,
+                    speedBytesPerSec = speed,
+                    etaSeconds = eta,
+                    queuedCount = queue.size,
+                    isCancelling = cancelled
+                )
                 delay(250L)
             }
         }
@@ -287,6 +336,8 @@ object TransferManager {
                 is TransferOp.CopyMove -> runCopyMove(taskId, op, startedNs)
                 is TransferOp.ExtractArchive -> runExtract(taskId, op)
                 is TransferOp.CompressArchive -> runCompress(taskId, op)
+                is TransferOp.NetworkDownload -> runNetworkDownload(op, startedNs)
+                is TransferOp.NetworkUpload -> runNetworkUpload(op, startedNs)
             }
         } catch (t: Throwable) {
             TransferCompletion(
@@ -298,7 +349,8 @@ object TransferManager {
             )
         } finally {
             poller.cancel()
-            VeloxNative.releaseTaskHandle(taskId)
+            activeNetMode.set(false)
+            if (taskId != 0L) VeloxNative.releaseTaskHandle(taskId)
         }
 
         _completions.tryEmit(completion)
@@ -464,6 +516,82 @@ object TransferManager {
             cancelled = false,
             affectedDir = op.destDir
         )
+    }
+
+    private fun resolveUniqueDestFile(dir: File, name: String): File {
+        val direct = File(dir, name)
+        if (!direct.exists()) return direct
+        val dot = name.lastIndexOf('.')
+        val stem = if (dot > 0) name.substring(0, dot) else name
+        val ext = if (dot > 0) name.substring(dot) else ""
+        for (i in 1..9999) {
+            val cand = File(dir, "$stem ($i)$ext")
+            if (!cand.exists()) return cand
+        }
+        return File(dir, "${System.currentTimeMillis()}_$name")
+    }
+
+    private fun runNetworkDownload(op: TransferOp.NetworkDownload, startedNs: Long): TransferCompletion {
+        val dlDir = File(op.destDir).apply { mkdirs() }
+        val dst = resolveUniqueDestFile(dlDir, op.fileName)
+        val pw = NetworkSessionVault.getPassword(op.profile.id).orEmpty()
+        return try {
+            RemoteClient.connect(op.profile, pw).use { client ->
+                client.downloadWithProgress(op.remotePath, dst, activeNetCancel, activeNetBytes)
+            }
+            VeloxNative.indexUpsertPath(dst.absolutePath)
+            val elapsedSec = ((System.nanoTime() - startedNs) / 1_000_000_000.0).coerceAtLeast(0.05)
+            val bytes = activeNetBytes.get().coerceAtLeast(dst.length())
+            val speedStr = if (bytes > 512 * 1024) " (${Formatters.formatBytes((bytes / elapsedSec).toLong())}/s)" else ""
+            TransferCompletion(
+                title = op.label,
+                message = "Descargado: ${dst.name}$speedStr",
+                success = true,
+                cancelled = false,
+                affectedDir = op.destDir
+            )
+        } catch (t: Throwable) {
+            runCatching { dst.delete() }
+            val wasCancel = activeNetCancel.get() || activeCancelling.get()
+            TransferCompletion(
+                title = op.label,
+                message = if (wasCancel) "Descarga cancelada" else "Error al descargar: ${t.message ?: t.javaClass.simpleName}",
+                success = false,
+                cancelled = wasCancel,
+                affectedDir = op.destDir
+            )
+        }
+    }
+
+    private fun runNetworkUpload(op: TransferOp.NetworkUpload, startedNs: Long): TransferCompletion {
+        val localFile = File(op.localFilePath)
+        val pw = NetworkSessionVault.getPassword(op.profile.id).orEmpty()
+        return try {
+            RemoteClient.connect(op.profile, pw).use { client ->
+                client.uploadWithProgress(localFile, op.remoteDir, op.remoteName, activeNetCancel, activeNetBytes)
+            }
+            val elapsedSec = ((System.nanoTime() - startedNs) / 1_000_000_000.0).coerceAtLeast(0.05)
+            val bytes = activeNetBytes.get().coerceAtLeast(localFile.length())
+            val speedStr = if (bytes > 512 * 1024) " (${Formatters.formatBytes((bytes / elapsedSec).toLong())}/s)" else ""
+            TransferCompletion(
+                title = op.label,
+                message = "Subido: ${op.remoteName}$speedStr",
+                success = true,
+                cancelled = false,
+                affectedDir = op.remoteDir
+            )
+        } catch (t: Throwable) {
+            val wasCancel = activeNetCancel.get() || activeCancelling.get()
+            TransferCompletion(
+                title = op.label,
+                message = if (wasCancel) "Subida cancelada" else "Error al subir: ${t.message ?: t.javaClass.simpleName}",
+                success = false,
+                cancelled = wasCancel,
+                affectedDir = op.remoteDir
+            )
+        } finally {
+            if (op.deleteLocalAfter) runCatching { localFile.delete() }
+        }
     }
 
     fun formatEta(etaSeconds: Long): String {

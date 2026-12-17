@@ -9,6 +9,7 @@ import androidx.core.content.FileProvider
 import com.velox.files.nativecore.VeloxNative
 import com.velox.files.viewer.DocxViewerActivity
 import com.velox.files.viewer.ImageViewerActivity
+import com.velox.files.viewer.MediaPlayerActivity
 import com.velox.files.viewer.PdfViewerActivity
 import com.velox.files.viewer.PptxViewerActivity
 import com.velox.files.viewer.SheetViewerActivity
@@ -66,7 +67,7 @@ object VeloxFileOpener {
             "xlsx", "xlsm", "xlsb", "xls", "ods", "csv", "tsv" -> VeloxNative.CAT_SHEET
             "docx" -> VeloxNative.CAT_WORD
             "pptx", "ppsx" -> VeloxNative.CAT_SLIDE
-            "zip", "tar", "gz", "tgz", "xz", "bz2", "7z", "rar", "zst", "lz4" -> VeloxNative.CAT_ARCHIVE
+            "zip", "tar", "gz", "tgz", "xz", "txz", "bz2", "tbz2", "7z", "rar", "zst", "tzst", "lz4" -> VeloxNative.CAT_ARCHIVE
             "apk", "apks", "xapk", "aab" -> VeloxNative.CAT_APK
             "txt", "log", "json", "jsonl", "xml", "yaml", "yml", "toml", "ini", "cfg", "conf",
             "md", "rs", "kt", "kts", "java", "c", "h", "cpp", "hpp", "py", "js", "ts", "html",
@@ -108,6 +109,12 @@ object VeloxFileOpener {
                     putExtra(TextViewerActivity.EXTRA_HEX_MODE, false)
                 })
             }
+            VeloxNative.CAT_VIDEO, VeloxNative.CAT_AUDIO -> {
+                context.startActivity(Intent(context, MediaPlayerActivity::class.java).apply {
+                    putExtra(MediaPlayerActivity.EXTRA_PATH, fullPath)
+                    putExtra(MediaPlayerActivity.EXTRA_IS_AUDIO, category == VeloxNative.CAT_AUDIO)
+                })
+            }
             VeloxNative.CAT_APK -> {
                 if (fullPath.lowercase().endsWith(".apk")) {
                     ApkInspector.showApkFileInspector(context, fullPath)
@@ -122,7 +129,10 @@ object VeloxFileOpener {
     fun openWithSystemApp(context: Context, fullPath: String) {
         try {
             val file = File(fullPath)
-            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            val uri = UriOpener.getShareableUri(context, file) ?: run {
+                Toast.makeText(context, "No se pudo preparar el archivo para abrir", Toast.LENGTH_SHORT).show()
+                return
+            }
             val ext = file.extension.lowercase()
             val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
             val intent = Intent(Intent.ACTION_VIEW).apply {
@@ -140,10 +150,7 @@ object VeloxFileOpener {
         for (p in paths) {
             val f = File(p)
             if (f.isFile) {
-                try {
-                    uris.add(FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", f))
-                } catch (_: Throwable) {
-                }
+                UriOpener.getShareableUri(context, f)?.let { uris.add(it) }
             }
         }
         if (uris.isEmpty()) {

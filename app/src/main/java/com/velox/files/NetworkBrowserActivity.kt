@@ -34,6 +34,8 @@ import com.velox.files.network.NetworkServerStore
 import com.velox.files.network.NetworkSessionVault
 import com.velox.files.network.RemoteClient
 import com.velox.files.network.RemoteEntry
+import com.velox.files.transfer.TransferManager
+import com.velox.files.transfer.TransferOp
 import com.velox.files.ui.FileVectorIconDrawer
 import com.velox.files.ui.FloatingDock
 import com.velox.files.ui.FloatingIcon
@@ -63,6 +65,11 @@ class NetworkBrowserActivity : AppCompatActivity() {
     private lateinit var loadingBar: ProgressBar
     private lateinit var emptyText: TextView
     private lateinit var bottomDock: FloatingDock
+    private lateinit var transferPill: LinearLayout
+    private lateinit var transferTitleTv: TextView
+    private lateinit var transferSubTv: TextView
+    private lateinit var transferProgress: ProgressBar
+    private lateinit var transferCancelBtn: TextView
 
     private val servers = mutableListOf<NetworkServerProfile>()
     private var activeProfile: NetworkServerProfile? = null
@@ -112,6 +119,66 @@ class NetworkBrowserActivity : AppCompatActivity() {
         bottomDock = FloatingDock(this)
         rebuildBottomDock()
 
+        transferPill = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            elevation = 12f * dp
+            setPadding(14.dpPx(), 10.dpPx(), 12.dpPx(), 10.dpPx())
+            background = FloatingMenuKit.createCapsuleBackground(
+                this@NetworkBrowserActivity,
+                FloatingPalette.DOCK_ELEVATED,
+                FloatingPalette.DOCK_BORDER,
+                radiusDp = 20f,
+                strokeDp = 1f
+            )
+        }
+        val tRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val tCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = 8.dpPx() }
+        }
+        transferTitleTv = TextView(this).apply {
+            setTextColor(FloatingPalette.TEXT_PRIMARY)
+            textSize = 12.5f
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        transferSubTv = TextView(this).apply {
+            setTextColor(FloatingPalette.TEXT_SECONDARY)
+            textSize = 11f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        tCol.addView(transferTitleTv)
+        tCol.addView(transferSubTv)
+        transferCancelBtn = TextView(this).apply {
+            text = "Cancelar"
+            setTextColor(FloatingPalette.DANGER)
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(10.dpPx(), 5.dpPx(), 10.dpPx(), 5.dpPx())
+            background = FloatingMenuKit.createInteractivePillDrawable(
+                this@NetworkBrowserActivity, 0x22F85149, 0x55F85149, radiusDp = 12f, strokeDp = 1f
+            )
+            setOnClickListener { TransferManager.cancelActive() }
+        }
+        tRow.addView(tCol)
+        tRow.addView(transferCancelBtn)
+        transferProgress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            isIndeterminate = true
+            progressTintList = android.content.res.ColorStateList.valueOf(FloatingPalette.ACCENT)
+            indeterminateTintList = android.content.res.ColorStateList.valueOf(FloatingPalette.ACCENT)
+        }
+        transferPill.addView(tRow)
+        transferPill.addView(transferProgress, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 4.dpPx()).apply {
+            topMargin = 6.dpPx()
+        })
+
         root.addView(recyclerView, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT
@@ -127,6 +194,15 @@ class NetworkBrowserActivity : AppCompatActivity() {
             Gravity.CENTER
         ))
         root.addView(topBar, FloatingMenuKit.topFloatingBarLayoutParams(this))
+        root.addView(transferPill, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM
+        ).apply {
+            marginStart = 12.dpPx()
+            marginEnd = 12.dpPx()
+            bottomMargin = 82.dpPx()
+        })
         root.addView(bottomDock, FloatingMenuKit.bottomFloatingDockLayoutParams(this))
 
         setContentView(root)
@@ -135,8 +211,12 @@ class NetworkBrowserActivity : AppCompatActivity() {
             topBar.requestLayout()
             (bottomDock.layoutParams as FrameLayout.LayoutParams).bottomMargin = bottom + 14.dpPx()
             bottomDock.requestLayout()
+            (transferPill.layoutParams as FrameLayout.LayoutParams).bottomMargin = bottom + 82.dpPx()
+            transferPill.requestLayout()
             recyclerView.setPadding(12.dpPx(), top + 78.dpPx(), 12.dpPx(), bottom + 96.dpPx())
         }
+
+        observeNetworkTransfers()
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -316,58 +396,90 @@ class NetworkBrowserActivity : AppCompatActivity() {
         }
     }
 
-    private fun downloadRemoteFileToDownloads(entry: RemoteEntry) {
-        val client = activeClient ?: return
-        loadingBar.visibility = View.VISIBLE
+    private fun observeNetworkTransfers() {
         lifecycleScope.launch {
-            val res = withContext(Dispatchers.IO) {
-                runCatching {
-                    val dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-                    if (!dlDir.exists()) dlDir.mkdirs()
-                    val dst = File(dlDir, entry.name)
-                    client.download(entry.path, dst)
-                    VeloxNative.indexUpsertPath(dst.absolutePath)
-                    dst
+            TransferManager.state.collect { snap ->
+                if (snap == null) {
+                    transferPill.visibility = View.GONE
+                } else {
+                    transferPill.visibility = View.VISIBLE
+                    transferTitleTv.text = if (snap.percent >= 0) "${snap.title} • ${snap.percent}%" else snap.title
+                    transferSubTv.text = snap.subtitle
+                    if (snap.percent < 0) {
+                        if (!transferProgress.isIndeterminate) transferProgress.isIndeterminate = true
+                    } else {
+                        if (transferProgress.isIndeterminate) transferProgress.isIndeterminate = false
+                        transferProgress.progress = snap.percent
+                    }
+                    transferCancelBtn.isEnabled = !snap.isCancelling
+                    transferCancelBtn.alpha = if (snap.isCancelling) 0.45f else 1f
                 }
             }
-            loadingBar.visibility = View.GONE
-            res.onSuccess { f ->
-                Toast.makeText(this@NetworkBrowserActivity, "Guardado en Descargas: ${f.name}", Toast.LENGTH_LONG).show()
-            }.onFailure { err ->
-                Toast.makeText(this@NetworkBrowserActivity, "Error al descargar: ${err.message}", Toast.LENGTH_LONG).show()
+        }
+        lifecycleScope.launch {
+            TransferManager.completions.collect { done ->
+                Toast.makeText(
+                    this@NetworkBrowserActivity,
+                    done.message,
+                    if (done.success) Toast.LENGTH_SHORT else Toast.LENGTH_LONG
+                ).show()
+                if (done.success && activeClient != null && done.affectedDir == currentRemoteDir) {
+                    loadRemoteDir(currentRemoteDir)
+                }
             }
         }
     }
 
+    private fun downloadRemoteFileToDownloads(entry: RemoteEntry) {
+        val profile = activeProfile ?: return
+        val dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).absolutePath
+        TransferManager.enqueue(
+            this,
+            TransferOp.NetworkDownload(
+                profile = profile,
+                remotePath = entry.path,
+                fileName = entry.name,
+                totalBytes = entry.size,
+                destDir = dlDir
+            )
+        )
+        Toast.makeText(this, "Descargando ${entry.name} en segundo plano…", Toast.LENGTH_SHORT).show()
+    }
+
     private fun uploadDocumentUri(uri: android.net.Uri) {
-        val client = activeClient ?: return
+        val profile = activeProfile ?: return
+        val targetRemoteDir = currentRemoteDir
         loadingBar.visibility = View.VISIBLE
         lifecycleScope.launch {
-            val res = withContext(Dispatchers.IO) {
+            val staged = withContext(Dispatchers.IO) {
                 runCatching {
                     var name = "archivo_${System.currentTimeMillis()}"
                     contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
                         if (c.moveToFirst()) c.getString(0)?.takeIf { it.isNotBlank() }?.let { name = it }
                     }
                     if (!previewCacheDir.exists()) previewCacheDir.mkdirs()
-                    val tmp = File(previewCacheDir, name.replace(Regex("[^A-Za-z0-9._-]"), "_"))
+                    val tmp = File(previewCacheDir, "up_${System.currentTimeMillis()}_${name.replace(Regex("[^A-Za-z0-9._-]"), "_")}")
                     contentResolver.openInputStream(uri)?.use { inp ->
                         tmp.outputStream().use { out -> inp.copyTo(out, 64 * 1024) }
                     } ?: error("No se pudo leer el archivo local")
-                    try {
-                        client.upload(tmp, currentRemoteDir)
-                    } finally {
-                        tmp.delete()
-                    }
-                    name
+                    tmp to name
                 }
             }
             loadingBar.visibility = View.GONE
-            res.onSuccess { name ->
-                Toast.makeText(this@NetworkBrowserActivity, "Subido: $name", Toast.LENGTH_SHORT).show()
-                loadRemoteDir(currentRemoteDir)
+            staged.onSuccess { (tmpFile, name) ->
+                TransferManager.enqueue(
+                    this@NetworkBrowserActivity,
+                    TransferOp.NetworkUpload(
+                        profile = profile,
+                        localFilePath = tmpFile.absolutePath,
+                        remoteName = name,
+                        remoteDir = targetRemoteDir,
+                        deleteLocalAfter = true
+                    )
+                )
+                Toast.makeText(this@NetworkBrowserActivity, "Subiendo $name en segundo plano…", Toast.LENGTH_SHORT).show()
             }.onFailure { err ->
-                Toast.makeText(this@NetworkBrowserActivity, "Error al subir: ${err.message}", Toast.LENGTH_LONG).show()
+                Toast.makeText(this@NetworkBrowserActivity, "Error al preparar subida: ${err.message}", Toast.LENGTH_LONG).show()
             }
         }
     }

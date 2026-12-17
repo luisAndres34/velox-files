@@ -185,6 +185,7 @@ class PdfViewerActivity : AppCompatActivity() {
             onBack = { FloatingMenuKit.finishViewer(this) }
         ).apply {
             setOnClickListener { if (pageCount > 1) showJumpPageDialog() }
+            addTrailingIcon(FloatingIcon.SHARE) { showExportPagePngMenu() }
             addTrailingIcon(FloatingIcon.LIST) { showOutlinesDialog() }
         }
         root.addView(floatingTopBar, FloatingMenuKit.topFloatingBarLayoutParams(this))
@@ -967,6 +968,95 @@ class PdfViewerActivity : AppCompatActivity() {
                         ViewGroup.LayoutParams.WRAP_CONTENT
                     ).apply { bottomMargin = 5.dpPx() })
                 }
+            }
+        }
+    }
+
+    private fun showExportPagePngMenu() {
+        val pNum = currentPage + 1
+        FloatingMenuKit.showFloatingActionMenu(
+            context = this,
+            title = "Página $pNum como imagen PNG",
+            items = listOf(
+                FloatingMenuKit.FloatingActionItem("Exportar página $pNum a Imágenes (PNG)", FloatingIcon.PASTE),
+                FloatingMenuKit.FloatingActionItem("Compartir página $pNum como PNG", FloatingIcon.SHARE)
+            )
+        ) { which ->
+            exportCurrentPageAsPng(shareAfter = which == 1)
+        }
+    }
+
+    private fun exportCurrentPageAsPng(shareAfter: Boolean) {
+        if (pageCount <= 0) return
+        val pageIdx = currentPage.coerceIn(0, pageCount - 1)
+        val docName = (source?.displayName ?: "documento").substringBeforeLast('.').replace(Regex("[^A-Za-z0-9._-]"), "_")
+        Toast.makeText(this, "Renderizando página ${pageIdx + 1} en alta resolución…", Toast.LENGTH_SHORT).show()
+
+        lifecycleScope.launch {
+            val outFile = withContext(Dispatchers.IO) {
+                runCatching {
+                    val targetW = 2000
+                    val bmp: Bitmap = if (useRustHayro && rustPdfId != 0L) {
+                        val geom = VeloxNative.getPdfGeometry(rustPdfId)
+                        val pw = geom?.getOrNull(pageIdx * 2)?.takeIf { it > 1f } ?: 595f
+                        val ph = geom?.getOrNull(pageIdx * 2 + 1)?.takeIf { it > 1f } ?: 842f
+                        val targetH = ((targetW.toFloat() * ph / pw).toInt()).coerceIn(200, 4200)
+                        val b = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+                        val ok = VeloxNative.renderPdfFullPageIntoBitmap(rustPdfId, pageIdx, targetW, true, 0L, b)
+                        if (!ok) {
+                            b.recycle()
+                            return@runCatching null
+                        }
+                        b
+                    } else {
+                        val renderer = nativeRenderer ?: return@runCatching null
+                        synchronized(renderer) {
+                            renderer.openPage(pageIdx).use { page ->
+                                val scale = targetW.toFloat() / page.width.coerceAtLeast(1)
+                                val targetH = (page.height * scale).toInt().coerceIn(200, 4200)
+                                val b = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+                                b.eraseColor(android.graphics.Color.WHITE)
+                                page.render(b, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                b
+                            }
+                        }
+                    }
+
+                    val destDir = if (shareAfter) {
+                        java.io.File(cacheDir, "velox_pdf_png").apply { mkdirs() }
+                    } else {
+                        java.io.File(
+                            android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_PICTURES),
+                            "VeloxPDF"
+                        ).apply { mkdirs() }
+                    }
+                    val file = java.io.File(destDir, "${docName}_p${pageIdx + 1}.png")
+                    java.io.FileOutputStream(file).use { fos ->
+                        bmp.compress(Bitmap.CompressFormat.PNG, 100, fos)
+                        fos.fd.sync()
+                    }
+                    bmp.recycle()
+                    if (!shareAfter) VeloxNative.indexUpsertPath(file.absolutePath)
+                    file
+                }.getOrNull()
+            }
+
+            if (outFile == null) {
+                Toast.makeText(this@PdfViewerActivity, "No se pudo exportar la página como PNG", Toast.LENGTH_LONG).show()
+                return@launch
+            }
+            if (shareAfter) {
+                val uri = UriOpener.getShareableUri(this@PdfViewerActivity, outFile)
+                if (uri != null) {
+                    val share = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                        type = "image/png"
+                        putExtra(android.content.Intent.EXTRA_STREAM, uri)
+                        addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    startActivity(android.content.Intent.createChooser(share, "Compartir página ${pageIdx + 1}"))
+                }
+            } else {
+                Toast.makeText(this@PdfViewerActivity, "Guardado en Imágenes/VeloxPDF/${outFile.name}", Toast.LENGTH_LONG).show()
             }
         }
     }

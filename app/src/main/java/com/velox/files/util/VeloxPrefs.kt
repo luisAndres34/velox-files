@@ -20,6 +20,7 @@ object VeloxPrefs {
     private const val KEY_TEXT_WORD_WRAP = "text_default_word_wrap"
     private const val KEY_TEXT_RENDER_MD = "text_render_markdown"
     private const val KEY_TEXT_SYNTAX = "text_syntax_highlight"
+    private const val KEY_PRIVILEGED_ACCESS = "privileged_android_data_access"
 
     const val THEME_DARK = 0
     const val THEME_AMOLED = 1
@@ -157,5 +158,15 @@ object VeloxPrefs {
     fun setSyntaxHighlight(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit().putBoolean(KEY_TEXT_SYNTAX, enabled).apply()
+    }
+
+    /** Optional Root (`su`) / Shizuku access for restricted Android/data & Android/obb folders. */
+    fun privilegedAccessEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_PRIVILEGED_ACCESS, false)
+
+    fun setPrivilegedAccessEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_PRIVILEGED_ACCESS, enabled).apply()
     }
 }

@@ -149,7 +149,9 @@ class ImageViewerActivity : AppCompatActivity() {
             title = source?.displayName ?: "Imagen",
             subtitle = "Cargando…",
             onBack = { FloatingMenuKit.finishViewer(this) }
-        )
+        ).apply {
+            addTrailingIcon(FloatingIcon.EDIT) { showImageEditorDialog() }
+        }
         val topLp = FloatingMenuKit.topFloatingBarLayoutParams(this)
         root.addView(floatingTopBar, topLp)
 
@@ -257,6 +259,197 @@ class ImageViewerActivity : AppCompatActivity() {
         floatingTopBar.setTitle(File(nextPath).name)
         floatingTopBar.setSubtitle("${galleryIndex + 1} / ${galleryPaths.size}")
         decodeBaseAndInitRegionDecoder()
+    }
+
+    private fun showImageEditorDialog() {
+        val path = source?.path
+        if (path == null || !File(path).isFile) {
+            Toast.makeText(this, "La edición solo está disponible para archivos locales", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val rot = zoomView.currentRotationDegrees()
+        val items = mutableListOf<FloatingMenuKit.FloatingActionItem>()
+        val handlers = mutableListOf<() -> Unit>()
+
+        if (rot != 0) {
+            items.add(FloatingMenuKit.FloatingActionItem("Guardar rotación actual (${rot}°)", FloatingIcon.ROTATE))
+            handlers.add { applyImageTransform(path, rotateDeg = rot, overwrite = true, suffix = "_rot") }
+        }
+        items.add(FloatingMenuKit.FloatingActionItem("Rotar 90° y guardar copia", FloatingIcon.ROTATE))
+        handlers.add { applyImageTransform(path, rotateDeg = 90, overwrite = false, suffix = "_rot90") }
+
+        items.add(FloatingMenuKit.FloatingActionItem("Recortar (1:1, 16:9, 4:3, 3:4)", FloatingIcon.ZOOM_FIT))
+        handlers.add {
+            FloatingMenuKit.showFloatingChoices(
+                context = this,
+                title = "Recortar imagen (centrado)",
+                items = listOf("Cuadrado 1:1", "Panorámico 16:9", "Clásico 4:3", "Retrato 3:4")
+            ) { which ->
+                val ratio = when (which) {
+                    0 -> 1f
+                    1 -> 16f / 9f
+                    2 -> 4f / 3f
+                    else -> 3f / 4f
+                }
+                val tag = when (which) { 0 -> "_1x1"; 1 -> "_16x9"; 2 -> "_4x3"; else -> "_3x4" }
+                applyImageTransform(path, cropRatio = ratio, suffix = tag)
+            }
+        }
+
+        items.add(FloatingMenuKit.FloatingActionItem("Redimensionar (75%, 50%, 1080px)", FloatingIcon.EDIT))
+        handlers.add {
+            FloatingMenuKit.showFloatingChoices(
+                context = this,
+                title = "Redimensionar imagen",
+                items = listOf("75% del tamaño original", "50% del tamaño original", "Ancho máximo 1080 px", "Ancho máximo 720 px")
+            ) { which ->
+                when (which) {
+                    0 -> applyImageTransform(path, scaleFactor = 0.75f, suffix = "_75pct")
+                    1 -> applyImageTransform(path, scaleFactor = 0.50f, suffix = "_50pct")
+                    2 -> applyImageTransform(path, maxWidthPx = 1080, suffix = "_1080p")
+                    else -> applyImageTransform(path, maxWidthPx = 720, suffix = "_720p")
+                }
+            }
+        }
+
+        items.add(FloatingMenuKit.FloatingActionItem("Convertir formato (JPG / PNG / WebP)", FloatingIcon.SHARE))
+        handlers.add {
+            FloatingMenuKit.showFloatingChoices(
+                context = this,
+                title = "Convertir formato",
+                items = listOf("JPEG (alta calidad 92%)", "PNG (sin pérdida)", "WebP (compacto 85%)")
+            ) { which ->
+                val fmt = when (which) {
+                    0 -> Bitmap.CompressFormat.JPEG
+                    1 -> Bitmap.CompressFormat.PNG
+                    else -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        Bitmap.CompressFormat.WEBP_LOSSY
+                    } else {
+                        @Suppress("DEPRECATION")
+                        Bitmap.CompressFormat.WEBP
+                    }
+                }
+                val ext = when (which) { 0 -> "jpg"; 1 -> "png"; else -> "webp" }
+                val q = when (which) { 0 -> 92; 1 -> 100; else -> 85 }
+                applyImageTransform(path, outFormat = fmt, outExt = ext, outQuality = q, suffix = "_conv")
+            }
+        }
+
+        FloatingMenuKit.showFloatingActionMenu(this, "Editar imagen", items) { which -> handlers[which]() }
+    }
+
+    private fun applyImageTransform(
+        srcPath: String,
+        rotateDeg: Int = 0,
+        cropRatio: Float? = null,
+        scaleFactor: Float? = null,
+        maxWidthPx: Int? = null,
+        outFormat: Bitmap.CompressFormat? = null,
+        outExt: String? = null,
+        outQuality: Int = 92,
+        overwrite: Boolean = false,
+        suffix: String = "_edit"
+    ) {
+        Toast.makeText(this, "Procesando imagen…", Toast.LENGTH_SHORT).show()
+        lifecycleScope.launch {
+            val savedFile = withContext(Dispatchers.IO) {
+                runCatching {
+                    val srcFile = File(srcPath)
+                    val opts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888 }
+                    var bmp = BitmapFactory.decodeFile(srcPath, opts) ?: return@runCatching null
+
+                    if (rotateDeg != 0) {
+                        val m = android.graphics.Matrix().apply { postRotate(rotateDeg.toFloat()) }
+                        val rotBmp = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+                        if (rotBmp != bmp) bmp.recycle()
+                        bmp = rotBmp
+                    }
+                    if (cropRatio != null && cropRatio > 0f) {
+                        val w = bmp.width
+                        val h = bmp.height
+                        val curRatio = w.toFloat() / h.toFloat()
+                        val (cw, ch) = if (curRatio > cropRatio) {
+                            ((h * cropRatio).toInt().coerceIn(1, w)) to h
+                        } else {
+                            w to ((w / cropRatio).toInt().coerceIn(1, h))
+                        }
+                        val x = ((w - cw) / 2).coerceAtLeast(0)
+                        val y = ((h - ch) / 2).coerceAtLeast(0)
+                        val cropped = Bitmap.createBitmap(bmp, x, y, cw, ch)
+                        if (cropped != bmp) bmp.recycle()
+                        bmp = cropped
+                    }
+                    if (scaleFactor != null && scaleFactor in 0.05f..0.99f) {
+                        val nw = (bmp.width * scaleFactor).toInt().coerceAtLeast(1)
+                        val nh = (bmp.height * scaleFactor).toInt().coerceAtLeast(1)
+                        val scaled = Bitmap.createScaledBitmap(bmp, nw, nh, true)
+                        if (scaled != bmp) bmp.recycle()
+                        bmp = scaled
+                    } else if (maxWidthPx != null && bmp.width > maxWidthPx) {
+                        val nw = maxWidthPx
+                        val nh = (bmp.height.toLong() * nw / bmp.width).toInt().coerceAtLeast(1)
+                        val scaled = Bitmap.createScaledBitmap(bmp, nw, nh, true)
+                        if (scaled != bmp) bmp.recycle()
+                        bmp = scaled
+                    }
+
+                    val srcExt = srcFile.extension.lowercase()
+                    val finalExt = outExt ?: srcExt.ifEmpty { "jpg" }
+                    val fmt = outFormat ?: when (finalExt) {
+                        "png" -> Bitmap.CompressFormat.PNG
+                        "webp" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            Bitmap.CompressFormat.WEBP_LOSSY
+                        } else {
+                            @Suppress("DEPRECATION")
+                            Bitmap.CompressFormat.WEBP
+                        }
+                        else -> Bitmap.CompressFormat.JPEG
+                    }
+
+                    val targetFile = if (overwrite) {
+                        srcFile
+                    } else {
+                        val parent = srcFile.parentFile ?: cacheDir
+                        val stem = srcFile.nameWithoutExtension
+                        var cand = File(parent, "${stem}${suffix}.$finalExt")
+                        var idx = 1
+                        while (cand.exists()) {
+                            cand = File(parent, "${stem}${suffix}_$idx.$finalExt")
+                            idx++
+                        }
+                        cand
+                    }
+                    val tmpFile = File(targetFile.parentFile ?: cacheDir, ".${targetFile.name}.veloxtmp")
+                    java.io.FileOutputStream(tmpFile).use { fos ->
+                        bmp.compress(fmt, outQuality, fos)
+                        fos.fd.sync()
+                    }
+                    bmp.recycle()
+                    if (overwrite && targetFile.exists()) targetFile.delete()
+                    if (!tmpFile.renameTo(targetFile)) {
+                        tmpFile.copyTo(targetFile, overwrite = true)
+                        tmpFile.delete()
+                    }
+                    VeloxNative.indexUpsertPath(targetFile.absolutePath)
+                    targetFile
+                }.getOrNull()
+            }
+
+            if (savedFile != null) {
+                Toast.makeText(this@ImageViewerActivity, "Guardado: ${savedFile.name}", Toast.LENGTH_LONG).show()
+                source?.close()
+                source = OpenedSource(savedFile.name, savedFile.absolutePath, null, null, 0L)
+                floatingTopBar.setTitle(savedFile.name)
+                prefetchedPath = null
+                prefetchedOutcome = null
+                regionDecoder?.recycle()
+                regionDecoder = null
+                loadGallerySiblingsAsync()
+                decodeBaseAndInitRegionDecoder()
+            } else {
+                Toast.makeText(this@ImageViewerActivity, "No se pudo guardar la imagen editada", Toast.LENGTH_LONG).show()
+            }
+        }
     }
 
     private fun toggleChrome() {

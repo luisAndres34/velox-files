@@ -22,6 +22,7 @@ import com.velox.files.ui.FloatingPalette
 import com.velox.files.ui.FloatingTopBar
 import com.velox.files.ui.ThumbnailLoader
 import com.velox.files.util.Formatters
+import com.velox.files.util.PrivilegedAccessHelper
 import com.velox.files.util.TrashManager
 import com.velox.files.util.VeloxPrefs
 import kotlinx.coroutines.Dispatchers
@@ -154,6 +155,39 @@ class SettingsActivity : AppCompatActivity() {
                 "Usa la ruta nativa sin pasar por la capa FUSE",
                 VeloxPrefs.preferRootFastPath(this)
             ) { VeloxPrefs.setPreferRootFastPath(this, it) }
+        }
+        val shizukuInstalled = PrivilegedAccessHelper.isShizukuInstalled(this)
+        addSwitchRow(
+            explorerCard,
+            "Acceso privilegiado (Android/data y obb)",
+            if (shizukuInstalled) {
+                "Usa Root (su) o Shizuku detectado para explorar carpetas restringidas"
+            } else {
+                "Usa Root (su) si el dispositivo está rooteado (o instala Shizuku)"
+            },
+            VeloxPrefs.privilegedAccessEnabled(this)
+        ) { enabled ->
+            VeloxPrefs.setPrivilegedAccessEnabled(this, enabled)
+            if (enabled) {
+                lifecycleScope.launch {
+                    val status = withContext(Dispatchers.IO) {
+                        PrivilegedAccessHelper.detectStatus(this@SettingsActivity)
+                    }
+                    val msg = when {
+                        status.rootAvailable -> "Root (su) detectado y listo para Android/data y obb"
+                        status.shizukuInstalled -> "Shizuku instalado (sin root directo). Asegúrate de iniciar el servicio Shizuku."
+                        else -> "No se detectó Root (su) ni Shizuku en este dispositivo"
+                    }
+                    Toast.makeText(this@SettingsActivity, msg, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+        addActionRow(
+            explorerCard,
+            "Bóveda cifrada (Velox Vault)",
+            "Cifrado local AES-256-CBC + HMAC-SHA256 con desbloqueo biométrico opcional"
+        ) {
+            startActivity(android.content.Intent(this, VaultActivity::class.java))
         }
 
         // 3. Visor de Texto, Código y Markdown

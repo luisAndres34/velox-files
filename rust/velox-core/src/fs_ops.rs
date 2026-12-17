@@ -1209,3 +1209,289 @@ pub fn list_category_files(
     matches.truncate(limit.clamp(10, 5000));
     Ok(matches)
 }
+
+/// Parallel ripgrep-style content search across text/code/log files in `root`.
+/// Returns `(1-based line_no, snippet, full_path)`.
+pub fn grep_folder_content(
+    root: &str,
+    query: &str,
+    case_sensitive: bool,
+    max_results: usize,
+) -> io::Result<Vec<(u64, String, String)>> {
+    use rayon::prelude::*;
+    use std::io::{BufRead, BufReader};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let needle = if case_sensitive {
+        query.to_string()
+    } else {
+        query.to_lowercase()
+    };
+
+    // Stage 1: Collect candidate text/code files <= 16 MB
+    const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+    const MAX_FILES: usize = 30_000;
+    let mut candidates: Vec<String> = Vec::new();
+    let mut stack = vec![Path::new(root).to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if candidates.len() >= MAX_FILES {
+            break;
+        }
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for item in rd.flatten() {
+            let Ok(ft) = item.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
+            let p = item.path();
+            let fname = item.file_name();
+            let nb = fname.to_string_lossy();
+            if ft.is_dir() {
+                if !should_skip_category_dir(nb.as_bytes(), &p.to_string_lossy()) && nb != ".git" {
+                    stack.push(p);
+                }
+            } else if ft.is_file() {
+                let cat = crate::soa::classify_category(nb.as_bytes(), crate::soa::FTYPE_FILE);
+                if cat == crate::soa::CAT_TEXT || nb.ends_with(".csv") || nb.ends_with(".tsv") {
+                    if let Ok(m) = item.metadata() {
+                        if m.len() > 0 && m.len() <= MAX_FILE_BYTES {
+                            candidates.push(p.to_string_lossy().into_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Stage 2: Parallel scan with Rayon + early exit once `max_results` reached
+    let limit = max_results.clamp(10, 1000);
+    let found_total = AtomicUsize::new(0);
+    let results: Vec<Vec<(u64, String, String)>> = candidates
+        .par_iter()
+        .map(|path_str| {
+            if found_total.load(Ordering::Relaxed) >= limit {
+                return Vec::new();
+            }
+            let Ok(f) = File::open(path_str) else {
+                return Vec::new();
+            };
+            let mut reader = BufReader::with_capacity(32 * 1024, f);
+            let mut line_buf = Vec::with_capacity(256);
+            let mut line_no = 0u64;
+            let mut hits = Vec::new();
+
+            loop {
+                if found_total.load(Ordering::Relaxed) >= limit || hits.len() >= 12 {
+                    break;
+                }
+                line_buf.clear();
+                let Ok(n) = reader.read_until(b'\n', &mut line_buf) else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                line_no += 1;
+                if line_no == 1 && crate::simd::is_likely_binary(&line_buf) {
+                    break;
+                }
+                let text = String::from_utf8_lossy(&line_buf);
+                let matched = if case_sensitive {
+                    memchr::memmem::find(text.as_bytes(), needle.as_bytes()).is_some()
+                } else {
+                    text.to_lowercase().contains(&needle)
+                };
+                if matched {
+                    let clean: String = text
+                        .trim()
+                        .replace(['\r', '\n', '|'], " ")
+                        .chars()
+                        .take(140)
+                        .collect();
+                    hits.push((line_no, clean, path_str.clone()));
+                    found_total.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            hits
+        })
+        .collect();
+
+    let mut flat: Vec<(u64, String, String)> = results.into_iter().flatten().collect();
+    flat.truncate(limit);
+    Ok(flat)
+}
+
+/// Line-by-line diff between two text files (LCS-based, capped at 3000 lines per file for fast mobile UX).
+/// Returns `(op: '=' | '-' | '+', line_a, line_b, text)`.
+pub fn diff_text_files(
+    path_a: &str,
+    path_b: &str,
+    max_lines: usize,
+) -> io::Result<Vec<(char, usize, usize, String)>> {
+    let cap = max_lines.clamp(50, 3000);
+    let read_lines = |p: &str| -> io::Result<Vec<String>> {
+        let raw = fs::read(p)?;
+        let text = String::from_utf8_lossy(&raw);
+        Ok(text
+            .lines()
+            .take(cap)
+            .map(|l| l.trim_end_matches('\r').to_string())
+            .collect())
+    };
+    let a = read_lines(path_a)?;
+    let b = read_lines(path_b)?;
+
+    // Trim common prefix & suffix so LCS DP only runs on the changed middle window
+    let mut prefix = 0usize;
+    while prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < (a.len() - prefix)
+        && suffix < (b.len() - prefix)
+        && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let mid_a = &a[prefix..a.len() - suffix];
+    let mid_b = &b[prefix..b.len() - suffix];
+
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    for i in 0..prefix {
+        out.push(('=', i + 1, i + 1, a[i].clone()));
+    }
+
+    // Standard LCS DP when middle diff fits comfortably in RAM (<= 1200 x 1200)
+    if mid_a.len() * mid_b.len() <= 1_440_000 {
+        let m = mid_a.len();
+        let n = mid_b.len();
+        let mut dp = vec![0u32; (m + 1) * (n + 1)];
+        let stride = n + 1;
+        for i in (0..m).rev() {
+            for j in (0..n).rev() {
+                dp[i * stride + j] = if mid_a[i] == mid_b[j] {
+                    dp[(i + 1) * stride + (j + 1)] + 1
+                } else {
+                    dp[(i + 1) * stride + j].max(dp[i * stride + (j + 1)])
+                };
+            }
+        }
+        let mut i = 0usize;
+        let mut j = 0usize;
+        while i < m && j < n {
+            if mid_a[i] == mid_b[j] {
+                out.push(('=', prefix + i + 1, prefix + j + 1, mid_a[i].clone()));
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)] {
+                out.push(('-', prefix + i + 1, 0, mid_a[i].clone()));
+                i += 1;
+            } else {
+                out.push(('+', 0, prefix + j + 1, mid_b[j].clone()));
+                j += 1;
+            }
+        }
+        while i < m {
+            out.push(('-', prefix + i + 1, 0, mid_a[i].clone()));
+            i += 1;
+        }
+        while j < n {
+            out.push(('+', 0, prefix + j + 1, mid_b[j].clone()));
+            j += 1;
+        }
+    } else {
+        for (i, line) in mid_a.iter().enumerate() {
+            out.push(('-', prefix + i + 1, 0, line.clone()));
+        }
+        for (j, line) in mid_b.iter().enumerate() {
+            out.push(('+', 0, prefix + j + 1, line.clone()));
+        }
+    }
+
+    for k in 0..suffix {
+        let la = a.len() - suffix + k + 1;
+        let lb = b.len() - suffix + k + 1;
+        out.push(('=', la, lb, a[la - 1].clone()));
+    }
+    Ok(out)
+}
+
+/// Compares two directories recursively by size (or exact SHA-256 when `use_sha256` is true).
+/// Returns rows: `"SAME|<count>"`, `"ONLY_A|<size>|<rel>"`, `"ONLY_B|<size>|<rel>"`, `"MOD|<sizeA>|<sizeB>|<rel>"`.
+pub fn diff_directories(dir_a: &str, dir_b: &str, use_sha256: bool) -> io::Result<Vec<String>> {
+    use std::collections::BTreeMap;
+
+    fn collect_tree(root: &str) -> io::Result<BTreeMap<String, (u64, String)>> {
+        let root_p = Path::new(root);
+        let mut map = BTreeMap::new();
+        let mut stack = vec![(root_p.to_path_buf(), String::new())];
+        let mut count = 0usize;
+        while let Some((dir, rel_prefix)) = stack.pop() {
+            if count > 50_000 {
+                break;
+            }
+            let Ok(rd) = fs::read_dir(&dir) else { continue };
+            for item in rd.flatten() {
+                let Ok(ft) = item.file_type() else { continue };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let name = item.file_name().to_string_lossy().into_owned();
+                if name == ".velox_trash" {
+                    continue;
+                }
+                let rel = if rel_prefix.is_empty() {
+                    name
+                } else {
+                    format!("{rel_prefix}/{name}")
+                };
+                let full = item.path();
+                if ft.is_dir() {
+                    stack.push((full, rel));
+                } else if ft.is_file() {
+                    let sz = item.metadata().map(|m| m.len()).unwrap_or(0);
+                    map.insert(rel, (sz, full.to_string_lossy().into_owned()));
+                    count += 1;
+                }
+            }
+        }
+        Ok(map)
+    }
+
+    let map_a = collect_tree(dir_a)?;
+    let map_b = collect_tree(dir_b)?;
+
+    let mut same_count = 0u64;
+    let mut rows = Vec::new();
+    for (rel, (sz_a, full_a)) in &map_a {
+        match map_b.get(rel) {
+            None => rows.push(format!("ONLY_A|{sz_a}|{rel}")),
+            Some((sz_b, full_b)) => {
+                if sz_a != sz_b {
+                    rows.push(format!("MOD|{sz_a}|{sz_b}|{rel}"));
+                } else if use_sha256 {
+                    let ha = compute_sha256_only(full_a).ok();
+                    let hb = compute_sha256_only(full_b).ok();
+                    if ha.is_some() && ha == hb {
+                        same_count += 1;
+                    } else {
+                        rows.push(format!("MOD|{sz_a}|{sz_b}|{rel}"));
+                    }
+                } else {
+                    same_count += 1;
+                }
+            }
+        }
+    }
+    for (rel, (sz_b, _)) in &map_b {
+        if !map_a.contains_key(rel) {
+            rows.push(format!("ONLY_B|{sz_b}|{rel}"));
+        }
+    }
+    rows.insert(0, format!("SAME|{same_count}"));
+    Ok(rows)
+}

@@ -454,6 +454,15 @@ object VeloxNative {
     external fun stopWifiServer(serverId: Long)
     external fun getWifiServerStats(serverId: Long): LongArray?
     external fun generateQrMatrix(content: String): ByteArray?
+
+    // Remaining Features: Parallel Grep, Text/Dir Diff, Edit/Rename inside ZIP & Velox Vault
+    external fun grepFolderContent(rootPath: String, query: String, caseSensitive: Boolean, maxResults: Int): Array<String>?
+    external fun diffTextFiles(pathA: String, pathB: String, maxLines: Int): Array<String>?
+    external fun diffDirectories(dirA: String, dirB: String, useSha256: Boolean): Array<String>?
+    external fun addPathsToZip(zipPath: String, srcPaths: Array<String>, innerPrefix: String, level: Int): LongArray?
+    external fun renameZipEntry(zipPath: String, oldInner: String, newInner: String): Long
+    external fun vaultEncryptFile(srcPath: String, dstPath: String, password: String): Long
+    external fun vaultDecryptFile(srcPath: String, dstPath: String, password: String): Long
 }
 
 data class EngineStats(

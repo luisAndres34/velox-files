@@ -322,6 +322,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
+name = "bzip2-rs"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "beeb59e7e4c811ab37cc73680c798c7a5da77fc9989c62b09138e31ee740f735"
+dependencies = [
+ "crc32fast",
+ "tinyvec",
+]
+
+[[package]]
 name = "calamine"
 version = "0.40.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1399,6 +1409,9 @@ name = "lzma-rust2"
 version = "0.26.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77b1ef24c57b441d91c7f70c72848ba55b1cf17838843d0a4ea75a9115284221"
+dependencies = [
+ "sha2 0.11.3",
+]
 
 [[package]]
 name = "measure_time"
@@ -1986,6 +1999,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ruzstd"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
+dependencies = [
+ "twox-hash",
+]
+
+[[package]]
 name = "ryu-js"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2532,6 +2554,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "tinyvec"
+version = "1.13.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
+
+[[package]]
 name = "ttf-parser"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2726,21 +2754,28 @@ dependencies = [
 name = "velox-core"
 version = "1.0.0"
 dependencies = [
+ "aes",
  "android_logger",
+ "bzip2-rs",
+ "cbc",
  "crossbeam-channel",
  "encoding_rs",
  "flate2",
+ "getrandom 0.4.3",
  "hayro",
+ "hmac",
  "image",
  "jni",
  "libc",
  "log",
  "lz4_flex",
+ "lzma-rust2",
  "memchr",
  "memmap2",
  "ndk-sys",
  "once_cell",
  "parking_lot",
+ "pbkdf2",
  "png",
  "qrcode",
  "radsort",
@@ -2748,6 +2783,7 @@ dependencies = [
  "redb",
  "regex",
  "rustix",
+ "ruzstd",
  "sevenz-rust2",
  "sha1",
  "sha2 0.11.3",

@@ -51,6 +51,7 @@ class TextViewerActivity : AppCompatActivity() {
     companion object {
         const val EXTRA_PATH = "extra_path"
         const val EXTRA_HEX_MODE = "extra_hex_mode"
+        const val EXTRA_START_IN_EDIT = "extra_start_in_edit"
     }
 
     private lateinit var canvasView: FastTextCanvasView
@@ -75,6 +76,9 @@ class TextViewerActivity : AppCompatActivity() {
     private var isMarkdownFile: Boolean = false
     private var markdownPreviewActive: Boolean = false
     private var isInlineEditing: Boolean = false
+    private var startInEditMode: Boolean = false
+    private var selectedCharset: java.nio.charset.Charset = Charsets.UTF_8
+    private var selectedCharsetLabel: String = "UTF-8"
 
     private var source: OpenedSource? = null
     private var docId: Long = 0L
@@ -106,6 +110,7 @@ class TextViewerActivity : AppCompatActivity() {
             return
         }
         val startHex = intent.getBooleanExtra(EXTRA_HEX_MODE, false)
+        startInEditMode = intent.getBooleanExtra(EXTRA_START_IN_EDIT, false)
         val dispLower = source?.displayName?.lowercase().orEmpty()
         isMarkdownFile = !startHex && (dispLower.endsWith(".md") || dispLower.endsWith(".markdown"))
 
@@ -246,6 +251,9 @@ class TextViewerActivity : AppCompatActivity() {
             subtitle = "Abriendo…",
             onBack = { FloatingMenuKit.finishViewer(this) }
         ).apply {
+            if (source?.path != null) {
+                addTrailingIcon(FloatingIcon.MORE) { showCharsetPickerDialog() }
+            }
             addTrailingIcon(FloatingIcon.SHARE) {
                 source?.let { UriOpener.share(this@TextViewerActivity, it, "text/plain") }
             }
@@ -347,8 +355,23 @@ class TextViewerActivity : AppCompatActivity() {
             )
             setOnClickListener { exitDirectEdit(save = false) }
         }
+        val replaceBtn = TextView(this).apply {
+            text = "Reemplazar"
+            setTextColor(FloatingPalette.ACCENT)
+            setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setPadding(12.dpPx(), 9.dpPx(), 12.dpPx(), 9.dpPx())
+            background = FloatingMenuKit.createInteractivePillDrawable(
+                this@TextViewerActivity,
+                FloatingPalette.DOCK_ACTIVE_BG,
+                android.graphics.Color.TRANSPARENT,
+                radiusDp = 18f,
+                strokeDp = 0f
+            )
+            setOnClickListener { showFindAndReplaceDialog() }
+        }
         val saveEditBtn = TextView(this).apply {
-            text = "Guardar cambios"
+            text = "Guardar"
             setTextColor(0xFF04131D.toInt())
             setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13.5f)
             typeface = android.graphics.Typeface.DEFAULT_BOLD
@@ -364,11 +387,18 @@ class TextViewerActivity : AppCompatActivity() {
         }
         editorActionBar.addView(cancelEditBtn)
         editorActionBar.addView(
+            replaceBtn,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = 8.dpPx() }
+        )
+        editorActionBar.addView(
             saveEditBtn,
             LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { marginStart = 10.dpPx() }
+            ).apply { marginStart = 8.dpPx() }
         )
         root.addView(
             editorActionBar,
@@ -441,7 +471,10 @@ class TextViewerActivity : AppCompatActivity() {
             scrubberView.setScrubEnabled(true)
             updateSubtitle(info)
 
-            if (isMarkdownFile && !useHex && fileSize <= 2 * 1024 * 1024L &&
+            if (startInEditMode && source?.path != null) {
+                startInEditMode = false
+                enterDirectFullScreenEdit()
+            } else if (isMarkdownFile && !useHex && fileSize <= 2 * 1024 * 1024L &&
                 VeloxPrefs.renderMarkdownByDefault(this@TextViewerActivity)
             ) {
                 loadAndShowMarkdownPreview()
@@ -474,7 +507,7 @@ class TextViewerActivity : AppCompatActivity() {
             "Offset 0x${java.lang.Long.toHexString(currentScrollRow * 16L).uppercase()} • ${Formatters.formatBytes(fileSize)}"
         } else {
             val suffix = if (complete) "" else "+"
-            "Línea ${currentScrollRow + 1} / $lineCount$suffix • ${Formatters.formatBytes(fileSize)}"
+            "Línea ${currentScrollRow + 1} / $lineCount$suffix • ${Formatters.formatBytes(fileSize)} • $selectedCharsetLabel"
         }
 
         floatingTopBar.setSubtitle(
@@ -673,7 +706,7 @@ class TextViewerActivity : AppCompatActivity() {
         }
         lifecycleScope.launch {
             val content = withContext(Dispatchers.IO) {
-                try { file.readText(Charsets.UTF_8) } catch (_: Throwable) { null }
+                try { file.readText(selectedCharset) } catch (_: Throwable) { null }
             }
             if (content == null) {
                 Toast.makeText(this@TextViewerActivity, "No se pudo leer el archivo para editar", Toast.LENGTH_SHORT).show()
@@ -688,8 +721,142 @@ class TextViewerActivity : AppCompatActivity() {
             floatingDock.visibility = View.GONE
             inlineEditorScroll.visibility = View.VISIBLE
             editorActionBar.visibility = View.VISIBLE
-            floatingTopBar.setSubtitle("Editando directamente…")
+            floatingTopBar.setSubtitle("Editando ($selectedCharsetLabel)…")
             inlineEditor.requestFocus()
+        }
+    }
+
+    private fun showCharsetPickerDialog() {
+        val options = listOf(
+            "UTF-8" to Charsets.UTF_8,
+            "Windows-1252" to java.nio.charset.Charset.forName("windows-1252"),
+            "ISO-8859-1 (Latin-1)" to Charsets.ISO_8859_1,
+            "UTF-16 LE" to Charsets.UTF_16LE,
+            "UTF-16 BE" to Charsets.UTF_16BE
+        )
+        val curIdx = options.indexOfFirst { it.first.startsWith(selectedCharsetLabel) }.coerceAtLeast(0)
+        FloatingMenuKit.showFloatingChoices(
+            context = this,
+            title = "Codificación de texto",
+            subtitle = "Se usará al recargar en editor/vista y al guardar.",
+            items = options.map { it.first },
+            selectedIndex = curIdx
+        ) { which ->
+            selectedCharsetLabel = options[which].first.substringBefore(" ")
+            selectedCharset = options[which].second
+            Toast.makeText(this, "Codificación: $selectedCharsetLabel", Toast.LENGTH_SHORT).show()
+            if (isInlineEditing) {
+                enterDirectFullScreenEdit()
+            } else if (markdownPreviewActive) {
+                loadAndShowMarkdownPreview()
+            } else if (source?.path != null && selectedCharset != Charsets.UTF_8) {
+                // Reload in full-screen editor/reader with chosen non-UTF-8 encoding
+                enterDirectFullScreenEdit()
+            } else {
+                lastInfo?.let { updateSubtitle(it) }
+            }
+        }
+    }
+
+    private fun showFindAndReplaceDialog() {
+        if (!isInlineEditing) return
+        lateinit var findEd: EditText
+        lateinit var replaceEd: EditText
+        lateinit var countTv: TextView
+
+        fun updateCount() {
+            val q = findEd.text?.toString().orEmpty()
+            val text = inlineEditor.text?.toString().orEmpty()
+            if (q.isEmpty()) {
+                countTv.text = "Introduce texto a buscar"
+                return
+            }
+            var idx = 0
+            var hits = 0
+            while (true) {
+                val found = text.indexOf(q, idx, ignoreCase = false)
+                if (found < 0) break
+                hits++
+                idx = found + q.length
+            }
+            countTv.text = "$hits coincidencia(s) encontrada(s)"
+        }
+
+        FloatingMenuKit.showFloatingCustom(
+            context = this,
+            title = "Buscar y Reemplazar",
+            positiveLabel = "Reemplazar todo",
+            negativeLabel = "Cerrar",
+            onPositive = { dlg ->
+                val q = findEd.text?.toString().orEmpty()
+                val rep = replaceEd.text?.toString().orEmpty()
+                if (q.isEmpty()) return@showFloatingCustom
+                val orig = inlineEditor.text?.toString().orEmpty()
+                val replaced = orig.replace(q, rep, ignoreCase = false)
+                inlineEditor.setText(replaced)
+                dlg.dismiss()
+                Toast.makeText(this, "Reemplazo aplicado", Toast.LENGTH_SHORT).show()
+            }
+        ) { body, dlg ->
+            fun makeBox(hint: String): EditText = EditText(this).apply {
+                this.hint = hint
+                setSingleLine(true)
+                setTextColor(FloatingPalette.TEXT_PRIMARY)
+                setHintTextColor(FloatingPalette.TEXT_SECONDARY)
+                setPadding(12.dpPx(), 9.dpPx(), 12.dpPx(), 9.dpPx())
+                background = FloatingMenuKit.createCapsuleBackground(
+                    this@TextViewerActivity, FloatingPalette.CHIP_BG, FloatingPalette.DOCK_BORDER, radiusDp = 12f, strokeDp = 1f
+                )
+            }
+            findEd = makeBox("Buscar…")
+            replaceEd = makeBox("Reemplazar por…")
+            countTv = TextView(this).apply {
+                text = "Introduce texto a buscar"
+                setTextColor(FloatingPalette.ACCENT)
+                textSize = 12f
+                setPadding(2.dpPx(), 4.dpPx(), 2.dpPx(), 8.dpPx())
+            }
+            val nextBtn = TextView(this).apply {
+                text = "Reemplazar siguiente"
+                setTextColor(FloatingPalette.TEXT_PRIMARY)
+                textSize = 13f
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                setPadding(12.dpPx(), 9.dpPx(), 12.dpPx(), 9.dpPx())
+                background = FloatingMenuKit.createInteractivePillDrawable(
+                    this@TextViewerActivity, FloatingPalette.CHIP_BG, FloatingPalette.DOCK_BORDER, radiusDp = 12f, strokeDp = 1f
+                )
+                setOnClickListener {
+                    val q = findEd.text?.toString().orEmpty()
+                    val rep = replaceEd.text?.toString().orEmpty()
+                    if (q.isEmpty()) return@setOnClickListener
+                    val cur = inlineEditor.text?.toString().orEmpty()
+                    val startAt = inlineEditor.selectionStart.coerceAtLeast(0)
+                    var pos = cur.indexOf(q, startAt, ignoreCase = false)
+                    if (pos < 0) pos = cur.indexOf(q, 0, ignoreCase = false)
+                    if (pos >= 0) {
+                        inlineEditor.text?.replace(pos, pos + q.length, rep)
+                        inlineEditor.setSelection((pos + rep.length).coerceAtMost(inlineEditor.length()))
+                        updateCount()
+                    } else {
+                        Toast.makeText(this@TextViewerActivity, "Sin más coincidencias", Toast.LENGTH_SHORT).show()
+                        dlg.dismiss()
+                    }
+                }
+            }
+            findEd.addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) { updateCount() }
+            })
+            body.addView(findEd, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = 8.dpPx()
+            })
+            body.addView(replaceEd, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = 6.dpPx()
+            })
+            body.addView(countTv)
+            body.addView(nextBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
     }
 
@@ -711,15 +878,29 @@ class TextViewerActivity : AppCompatActivity() {
         }
         val path = source?.path ?: return
         val updated = inlineEditor.text?.toString() ?: ""
+        val charset = selectedCharset
         lifecycleScope.launch {
             val ok = withContext(Dispatchers.IO) {
                 try {
-                    java.io.File(path).writeText(updated, Charsets.UTF_8)
+                    val target = java.io.File(path)
+                    val tmp = java.io.File(target.parentFile ?: cacheDir, ".${target.name}.velox_tmp_${System.currentTimeMillis()}")
+                    java.io.FileOutputStream(tmp).use { fos ->
+                        fos.write(updated.toByteArray(charset))
+                        fos.flush()
+                        fos.fd.sync()
+                    }
+                    if (!tmp.renameTo(target)) {
+                        tmp.copyTo(target, overwrite = true)
+                        tmp.delete()
+                    }
+                    VeloxNative.indexUpsertPath(path)
                     true
-                } catch (_: Throwable) { false }
+                } catch (_: Throwable) {
+                    false
+                }
             }
             if (ok) {
-                Toast.makeText(this@TextViewerActivity, "Cambios guardados", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this@TextViewerActivity, "Guardado atómicamente ($selectedCharsetLabel)", Toast.LENGTH_SHORT).show()
                 recreate()
             } else {
                 Toast.makeText(this@TextViewerActivity, "Error al guardar cambios", Toast.LENGTH_SHORT).show()

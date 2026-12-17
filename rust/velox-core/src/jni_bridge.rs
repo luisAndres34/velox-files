@@ -1,4 +1,4 @@
-//! Zero-Copy JNI bridge exposing the Velox Rust Core to Kotlin (`jni` 0.22 + Rust Edition 2024).
+﻿//! Zero-Copy JNI bridge exposing the Velox Rust Core to Kotlin (`jni` 0.22 + Rust Edition 2024).
 
 use crate::fs_ops;
 use crate::image_decoder;
@@ -4133,4 +4133,168 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_indexBatchUpd
         let upserts = read_string_array(env, &upsert_paths);
         idx.batch_update(&removes, &upserts);
     });
+}
+
+// ============================================================================
+// Remaining Features: Grep, Text/Dir Diff, Add/Rename inside ZIP & Velox Vault
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_grepFolderContent<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    root_path: JString<'local>,
+    query: JString<'local>,
+    case_sensitive: jboolean,
+    max_results: jint,
+) -> jobjectArray {
+    with_env_safe(unowned_env, |env| {
+        let (Some(root), Some(q)) = (get_string(env, &root_path), get_string(env, &query)) else {
+            return std::ptr::null_mut();
+        };
+        let Ok(hits) = fs_ops::grep_folder_content(&root, &q, case_sensitive, max_results.clamp(10, 1000) as usize) else {
+            return std::ptr::null_mut();
+        };
+        let rows: Vec<String> = hits
+            .into_iter()
+            .map(|(line_no, snippet, path)| format!("{line_no}|{snippet}|{path}"))
+            .collect();
+        make_string_array(env, &rows)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_diffTextFiles<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    path_a: JString<'local>,
+    path_b: JString<'local>,
+    max_lines: jint,
+) -> jobjectArray {
+    with_env_safe(unowned_env, |env| {
+        let (Some(pa), Some(pb)) = (get_string(env, &path_a), get_string(env, &path_b)) else {
+            return std::ptr::null_mut();
+        };
+        let Ok(diff) = fs_ops::diff_text_files(&pa, &pb, max_lines.clamp(50, 3000) as usize) else {
+            return std::ptr::null_mut();
+        };
+        let rows: Vec<String> = diff
+            .into_iter()
+            .map(|(op, la, lb, txt)| format!("{op}|{la}|{lb}|{txt}"))
+            .collect();
+        make_string_array(env, &rows)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_diffDirectories<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    dir_a: JString<'local>,
+    dir_b: JString<'local>,
+    use_sha256: jboolean,
+) -> jobjectArray {
+    with_env_safe(unowned_env, |env| {
+        let (Some(da), Some(db)) = (get_string(env, &dir_a), get_string(env, &dir_b)) else {
+            return std::ptr::null_mut();
+        };
+        let Ok(rows) = fs_ops::diff_directories(&da, &db, use_sha256) else {
+            return std::ptr::null_mut();
+        };
+        make_string_array(env, &rows)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_addPathsToZip<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    zip_path: JString<'local>,
+    src_paths: JObjectArray<'local, JString<'local>>,
+    inner_prefix: JString<'local>,
+    level: jint,
+) -> jlongArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(zp) = get_string(env, &zip_path) else {
+            return std::ptr::null_mut();
+        };
+        let pref = get_string(env, &inner_prefix).unwrap_or_default();
+        let srcs = read_string_array(env, &src_paths);
+        let cancel = AtomicBool::new(false);
+        match crate::archive_ops::add_paths_to_zip(&zp, &srcs, &pref, level.clamp(0, 3) as u8, &cancel) {
+            Ok((files, bytes)) => make_long_array(env, &[files as jlong, bytes as jlong]),
+            Err(_) => std::ptr::null_mut(),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_renameZipEntry<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    zip_path: JString<'local>,
+    old_inner: JString<'local>,
+    new_inner: JString<'local>,
+) -> jlong {
+    with_env_safe(unowned_env, |env| {
+        let (Some(zp), Some(old_i), Some(new_i)) = (
+            get_string(env, &zip_path),
+            get_string(env, &old_inner),
+            get_string(env, &new_inner),
+        ) else {
+            return -1;
+        };
+        let cancel = AtomicBool::new(false);
+        match crate::archive_ops::rename_zip_entry(&zp, &old_i, &new_i, &cancel) {
+            Ok(cnt) => cnt as jlong,
+            Err(_) => -1,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_vaultEncryptFile<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    src_path: JString<'local>,
+    dst_path: JString<'local>,
+    password: JString<'local>,
+) -> jlong {
+    with_env_safe(unowned_env, |env| {
+        let (Some(s), Some(d), Some(pw)) = (
+            get_string(env, &src_path),
+            get_string(env, &dst_path),
+            get_string(env, &password),
+        ) else {
+            return -1;
+        };
+        match crate::vault_ops::vault_encrypt_file(&s, &d, &pw) {
+            Ok(n) => n as jlong,
+            Err(_) => -1,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_vaultDecryptFile<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    src_path: JString<'local>,
+    dst_path: JString<'local>,
+    password: JString<'local>,
+) -> jlong {
+    with_env_safe(unowned_env, |env| {
+        let (Some(s), Some(d), Some(pw)) = (
+            get_string(env, &src_path),
+            get_string(env, &dst_path),
+            get_string(env, &password),
+        ) else {
+            return -1;
+        };
+        match crate::vault_ops::vault_decrypt_file(&s, &d, &pw) {
+            Ok(n) => n as jlong,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => -2,
+            Err(_) => -1,
+        }
+    })
 }
