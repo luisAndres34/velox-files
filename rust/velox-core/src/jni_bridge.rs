@@ -50,6 +50,7 @@ struct EngineRegistry {
     staged_files: RwLock<HashMap<i64, (Arc<velox_doclayout::SafeMappedFile>, String)>>,
     watches: RwLock<HashMap<i64, Arc<DirectoryWatcher>>>,
     tasks: RwLock<HashMap<i64, Arc<TransferTaskState>>>,
+    wifi_servers: RwLock<HashMap<i64, Arc<crate::wifi_server::WifiServerHandle>>>,
     thumb_cache: RwLock<Option<Arc<ThumbnailCache>>>,
     search_index: RwLock<Option<Arc<GlobalSearchIndex>>>,
     cache_dir: RwLock<Option<PathBuf>>,
@@ -65,6 +66,7 @@ static REGISTRY: Lazy<EngineRegistry> = Lazy::new(|| EngineRegistry {
     staged_files: RwLock::new(HashMap::new()),
     watches: RwLock::new(HashMap::new()),
     tasks: RwLock::new(HashMap::new()),
+    wifi_servers: RwLock::new(HashMap::new()),
     thumb_cache: RwLock::new(None),
     search_index: RwLock::new(None),
     cache_dir: RwLock::new(None),
@@ -3908,6 +3910,88 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getPdfSelecti
             return std::ptr::null_mut();
         };
         new_jstring(env, &text)
+    })
+}
+
+// ============================================================================
+// Fase C: Local Wi-Fi HTTP File Server & ISO-18004 QR Code Matrix Generator
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_startWifiServer<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    root_path: JString<'local>,
+    preferred_port: jint,
+    read_only: jboolean,
+    pin: JString<'local>,
+) -> jlongArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(root) = get_string(env, &root_path) else {
+            return std::ptr::null_mut();
+        };
+        let pin_str = get_string(env, &pin).unwrap_or_default();
+        let port = preferred_port.clamp(0, 65535) as u16;
+        match crate::wifi_server::start_wifi_server(&root, port, read_only, &pin_str) {
+            Ok(handle) => {
+                let actual_port = handle.port as jlong;
+                let id = next_handle();
+                REGISTRY.wifi_servers.write().insert(id, Arc::new(handle));
+                make_long_array(env, &[id, actual_port])
+            }
+            Err(_) => std::ptr::null_mut(),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_stopWifiServer<'local>(
+    _unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    server_id: jlong,
+) {
+    if let Some(h) = REGISTRY.wifi_servers.write().remove(&server_id) {
+        h.stop();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getWifiServerStats<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    server_id: jlong,
+) -> jlongArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(h) = REGISTRY.wifi_servers.read().get(&server_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let (reqs, sent, recvd, running) = h.stats();
+        make_long_array(
+            env,
+            &[reqs as jlong, sent as jlong, recvd as jlong, if running { 1 } else { 0 }],
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_generateQrMatrix<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    content: JString<'local>,
+) -> jbyteArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(s) = get_string(env, &content) else {
+            return std::ptr::null_mut();
+        };
+        let Some((w, mods)) = crate::wifi_server::generate_qr_matrix(&s) else {
+            return std::ptr::null_mut();
+        };
+        let mut out = Vec::with_capacity(4 + mods.len());
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&mods);
+        env.byte_array_from_slice(&out)
+            .map(|a| a.into_raw())
+            .unwrap_or(std::ptr::null_mut())
     })
 }
 

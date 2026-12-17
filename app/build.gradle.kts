@@ -78,7 +78,22 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = false
-            excludes += setOf("**/libredb-*.so", "**/libdocx_layout*.so")
+            excludes += setOf(
+                "**/libredb-*.so",
+                "**/libdocx_layout*.so",
+                "**/libdocx_parse-*.so",
+                "**/libooxml_opc-*.so",
+                "**/libsevenz_rust2-*.so"
+            )
+        }
+        resources {
+            excludes += setOf(
+                "META-INF/DEPENDENCIES",
+                "META-INF/LICENSE*",
+                "META-INF/NOTICE*",
+                "META-INF/AL2.0",
+                "META-INF/LGPL2.1"
+            )
         }
     }
 }
@@ -175,4 +190,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.11.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
     implementation("androidx.profileinstaller:profileinstaller:1.4.1")
+    // Fase C: Pure-JVM SMB2/SMB3 (Windows/NAS) & modern SFTP/SSH clients
+    implementation("com.hierynomus:smbj:0.15.0")
+    implementation("com.github.mwiede:jsch:2.28.9")
 }

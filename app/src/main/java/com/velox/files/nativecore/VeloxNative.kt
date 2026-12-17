@@ -448,6 +448,12 @@ object VeloxNative {
     external fun hitTestPdfChar(pdfId: Long, pageIndex: Int, ptX: Float, ptY: Float): Int
     external fun getPdfSelectionRects(pdfId: Long, pageIndex: Int, startChar: Int, endChar: Int): FloatArray?
     external fun getPdfSelectionText(pdfId: Long, pageIndex: Int, startChar: Int, endChar: Int): String?
+
+    // Fase C: Local Wi-Fi HTTP File Server & ISO-18004 QR Matrix Generator
+    external fun startWifiServer(rootPath: String, preferredPort: Int, readOnly: Boolean, pin: String): LongArray?
+    external fun stopWifiServer(serverId: Long)
+    external fun getWifiServerStats(serverId: Long): LongArray?
+    external fun generateQrMatrix(content: String): ByteArray?
 }
 
 data class EngineStats(

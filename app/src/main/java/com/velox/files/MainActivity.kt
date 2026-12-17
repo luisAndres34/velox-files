@@ -49,6 +49,7 @@ import com.velox.files.ui.FloatingScrollHideController
 import com.velox.files.ui.FloatingSearchCapsule
 import com.velox.files.ui.ThumbnailLoader
 import com.velox.files.ui.setFloatingVisible
+import com.velox.files.util.ApkInspector
 import com.velox.files.util.Formatters
 import com.velox.files.util.TrashManager
 import com.velox.files.util.UriOpener
@@ -102,7 +103,20 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
     private lateinit var progressBar: ProgressBar
     private lateinit var topHeaderCard: LinearLayout
     private lateinit var viewModePill: TextView
+    private lateinit var dualPanePill: TextView
     private lateinit var tabsPill: TextView
+
+    // Fase C: Dual-Pane Split-Screen state (side-by-side in landscape, top/bottom in portrait)
+    private lateinit var splitContainer: LinearLayout
+    private lateinit var secondaryPaneContainer: LinearLayout
+    private lateinit var secondaryDivider: View
+    private lateinit var secondaryTitleTv: TextView
+    private lateinit var secondaryRecycler: RecyclerView
+    private lateinit var secondaryAdapter: FileListAdapter
+    private var dualPaneEnabled: Boolean = false
+    private var secondaryPath: String = ""
+    private var secondarySessionId: Long = 0L
+    private var secondaryOpenJob: Job? = null
 
     // Multi-tab folder paths
     private val openTabs = mutableListOf<String>()
@@ -302,6 +316,11 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
             VeloxNative.closeDirectory(sessionId)
             sessionId = 0L
         }
+        secondaryOpenJob?.cancel()
+        if (secondarySessionId != 0L) {
+            VeloxNative.closeDirectory(secondarySessionId)
+            secondarySessionId = 0L
+        }
         for (cached in recentSessions.values) {
             if (cached.watchId != 0L) VeloxNative.stopWatch(cached.watchId)
             if (cached.sessionId != 0L) VeloxNative.closeDirectory(cached.sessionId)
@@ -440,6 +459,29 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
             ).apply { marginStart = 6.dpPx() }
         )
 
+        dualPanePill = TextView(this).apply {
+            text = "2×"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(FloatingPalette.TEXT_PRIMARY)
+            setPadding(9.dpPx(), 5.dpPx(), 9.dpPx(), 5.dpPx())
+            background = FloatingMenuKit.createInteractivePillDrawable(
+                this@MainActivity,
+                FloatingPalette.CHIP_BG,
+                FloatingPalette.DOCK_BORDER,
+                radiusDp = 14f,
+                strokeDp = 1f
+            )
+            setOnClickListener { toggleDualPane() }
+        }
+        headerTop.addView(
+            dualPanePill,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = 6.dpPx() }
+        )
+
         tabsPill = TextView(this).apply {
             text = "1"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
@@ -519,11 +561,20 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
 
         mainCol.addView(topHeaderCard)
 
-        // 2. Full-Bleed 120/144 FPS Zero-Copy RecyclerView
-        val listHost = FrameLayout(this).apply {
+        // 2. Full-Bleed 120/144 FPS Zero-Copy RecyclerView (with optional Dual-Pane Split-Screen)
+        val isLand = resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+        splitContainer = LinearLayout(this).apply {
+            orientation = if (isLand) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
             )
+        }
+        val listHost = FrameLayout(this).apply {
+            layoutParams = if (isLand) {
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+            } else {
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            }
         }
 
         val spanCols = ((resources.displayMetrics.widthPixels / dp) / 120f).toInt().coerceIn(2, 4)
@@ -579,7 +630,132 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
 
         listHost.addView(recyclerView)
         listHost.addView(emptyText)
-        mainCol.addView(listHost)
+        splitContainer.addView(listHost)
+
+        secondaryDivider = View(this).apply {
+            setBackgroundColor(FloatingPalette.DOCK_BORDER)
+            visibility = View.GONE
+        }
+        splitContainer.addView(
+            secondaryDivider,
+            if (isLand) {
+                LinearLayout.LayoutParams(2.dpPx(), ViewGroup.LayoutParams.MATCH_PARENT)
+            } else {
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 2.dpPx())
+            }
+        )
+
+        // Secondary Dual-Pane Folder Explorer (Pane B)
+        secondaryPaneContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setBackgroundColor(FloatingPalette.BG)
+            layoutParams = if (isLand) {
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+            } else {
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            }
+        }
+        val secHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(FloatingPalette.SURFACE)
+            setPadding(12.dpPx(), 7.dpPx(), 10.dpPx(), 7.dpPx())
+        }
+        secondaryTitleTv = TextView(this).apply {
+            text = "Panel B"
+            setTextColor(FloatingPalette.ACCENT)
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.MIDDLE
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        fun makeSecMiniBtn(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
+            text = label
+            setTextColor(FloatingPalette.TEXT_PRIMARY)
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(8.dpPx(), 4.dpPx(), 8.dpPx(), 4.dpPx())
+            background = FloatingMenuKit.createInteractivePillDrawable(
+                this@MainActivity,
+                FloatingPalette.CHIP_BG,
+                FloatingPalette.DOCK_BORDER,
+                radiusDp = 10f,
+                strokeDp = 1f
+            )
+            setOnClickListener { onClick() }
+        }
+        secHeader.addView(secondaryTitleTv)
+        secHeader.addView(makeSecMiniBtn("⬆") {
+            val parent = File(secondaryPath).parent
+            if (!parent.isNullOrEmpty() && File(parent).canRead()) openSecondaryDirectory(parent)
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = 6.dpPx() })
+        secHeader.addView(makeSecMiniBtn("⇄") { swapDualPanes() },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = 6.dpPx() })
+        secHeader.addView(makeSecMiniBtn("✕") { toggleDualPane() },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = 6.dpPx() })
+        secondaryPaneContainer.addView(secHeader)
+
+        secondaryAdapter = FileListAdapter(object : FileListAdapter.Callbacks {
+            override fun onEntryClick(entryId: Int, isDir: Boolean, category: Int, name: String, fullPath: String) {
+                if (isDir) {
+                    openSecondaryDirectory(fullPath)
+                } else {
+                    VeloxFileOpener.openFile(this@MainActivity, fullPath, category)
+                }
+            }
+
+            override fun onEntryLongClick(entryId: Int, fullPath: String) {
+                val nm = File(fullPath).name
+                val targetName = friendlyFolderTitle(currentPath)
+                FloatingMenuKit.showFloatingActionMenu(
+                    this@MainActivity,
+                    nm,
+                    listOf(
+                        FloatingMenuKit.FloatingActionItem("Copiar a Panel A ($targetName)", FloatingIcon.COPY),
+                        FloatingMenuKit.FloatingActionItem("Mover a Panel A ($targetName)", FloatingIcon.CUT),
+                        FloatingMenuKit.FloatingActionItem("Abrir", FloatingIcon.VIEW_MODE),
+                        FloatingMenuKit.FloatingActionItem("Eliminar", FloatingIcon.DELETE, danger = true)
+                    )
+                ) { which ->
+                    when (which) {
+                        0 -> enqueueTransfer(TransferOp.CopyMove(listOf(fullPath), currentPath, isMove = false, conflictMode = 1))
+                        1 -> enqueueTransfer(TransferOp.CopyMove(listOf(fullPath), currentPath, isMove = true, conflictMode = 1))
+                        2 -> {
+                            if (File(fullPath).isDirectory) openSecondaryDirectory(fullPath)
+                            else VeloxFileOpener.openFile(this@MainActivity, fullPath)
+                        }
+                        3 -> confirmDeletePaths(listOf(fullPath))
+                    }
+                }
+            }
+
+            override fun onSelectionChanged(selectedCount: Int) {}
+        })
+        secondaryRecycler = RecyclerView(this).apply {
+            layoutManager = LinearLayoutManager(this@MainActivity)
+            adapter = secondaryAdapter
+            setHasFixedSize(true)
+            itemAnimator = null
+            clipToPadding = false
+            setPadding(0, 4.dpPx(), 0, 116.dpPx())
+            addOnScrollListener(object : RecyclerView.OnScrollListener() {
+                override fun onScrollStateChanged(rv: RecyclerView, newState: Int) {
+                    if (newState == RecyclerView.SCROLL_STATE_IDLE) triggerSecondaryLazyStat()
+                }
+                override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
+                    if (dy != 0) triggerSecondaryLazyStat()
+                }
+            })
+        }
+        secondaryPaneContainer.addView(
+            secondaryRecycler,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        )
+        splitContainer.addView(secondaryPaneContainer)
+
+        mainCol.addView(splitContainer)
         root.addView(mainCol)
 
         // 3. Collapsible Floating Search Capsule (Carpeta vs Global Tantivy)
@@ -1477,8 +1653,15 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
                     showOpenChoiceDialog(name, fullPath)
                 }
             }
-            VeloxNative.CAT_VIDEO, VeloxNative.CAT_AUDIO, VeloxNative.CAT_APK -> {
+            VeloxNative.CAT_VIDEO, VeloxNative.CAT_AUDIO -> {
                 openWithSystemApp(fullPath)
+            }
+            VeloxNative.CAT_APK -> {
+                if (fullPath.lowercase().endsWith(".apk")) {
+                    ApkInspector.showApkFileInspector(this, fullPath)
+                } else {
+                    openWithSystemApp(fullPath)
+                }
             }
             else -> {
                 showOpenChoiceDialog(name, fullPath)
@@ -1516,6 +1699,15 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
         addAct("Seleccionar varios", FloatingIcon.SELECT_ALL) {
             adapter.toggleSelection(entryId)
             updateSelectionBar()
+        }
+        if (dualPaneEnabled && secondaryPath.isNotEmpty() && secondaryPath != currentPath) {
+            val secName = friendlyFolderTitle(secondaryPath)
+            addAct("Copiar a Panel B ($secName)", FloatingIcon.COPY) {
+                enqueueTransfer(TransferOp.CopyMove(listOf(fullPath), secondaryPath, isMove = false, conflictMode = 1))
+            }
+            addAct("Mover a Panel B ($secName)", FloatingIcon.CUT) {
+                enqueueTransfer(TransferOp.CopyMove(listOf(fullPath), secondaryPath, isMove = true, conflictMode = 1))
+            }
         }
         if (isArchive) {
             addAct("Explorar archivo", FloatingIcon.ARCHIVE) { openArchiveAsFolder(fullPath) }
@@ -1811,10 +2003,17 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
                 ).show()
                 if (done.success && done.openDirAfter && done.affectedDir.isNotEmpty() && File(done.affectedDir).isDirectory) {
                     openDirectory(done.affectedDir)
-                } else if (currentArchivePath == null &&
-                    (done.affectedDir == currentPath || done.affectedDir.startsWith(currentPath))
-                ) {
-                    openDirectory(currentPath, preserveScroll = true)
+                } else {
+                    if (currentArchivePath == null &&
+                        (done.affectedDir == currentPath || done.affectedDir.startsWith(currentPath))
+                    ) {
+                        openDirectory(currentPath, preserveScroll = true)
+                    }
+                    if (dualPaneEnabled && secondaryPath.isNotEmpty() &&
+                        (done.affectedDir == secondaryPath || done.affectedDir.startsWith(secondaryPath))
+                    ) {
+                        openSecondaryDirectory(secondaryPath)
+                    }
                 }
             }
         }
@@ -2819,8 +3018,50 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
                 topMargin = 4.dpPx()
-                bottomMargin = 10.dpPx()
+                bottomMargin = 6.dpPx()
             })
+
+            // 4b. Fase C Ecosystem Row: Wi-Fi Share, Network Clients (SMB/SFTP/FTP/WebDAV), App Manager
+            val ecoRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            val wifiSub = TextView(this).apply {
+                text = "HTTP + QR"
+                setTextColor(FloatingPalette.TEXT_SECONDARY)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            }
+            val netSub = TextView(this).apply {
+                text = "SMB / SFTP"
+                setTextColor(FloatingPalette.TEXT_SECONDARY)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            }
+            val appsSub = TextView(this).apply {
+                text = "Backup APK"
+                setTextColor(FloatingPalette.TEXT_SECONDARY)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            }
+            ecoRow.addView(
+                makeToolTile("Wi-Fi PC", wifiSub) {
+                    startActivity(Intent(this@MainActivity, WifiShareActivity::class.java).apply {
+                        putExtra(WifiShareActivity.EXTRA_INITIAL_PATH, currentPath)
+                    })
+                },
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = 6.dpPx() }
+            )
+            ecoRow.addView(
+                makeToolTile("Red", netSub) {
+                    startActivity(Intent(this@MainActivity, NetworkBrowserActivity::class.java))
+                },
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = 6.dpPx() }
+            )
+            ecoRow.addView(
+                makeToolTile("Apps", appsSub) {
+                    startActivity(Intent(this@MainActivity, AppManagerActivity::class.java))
+                },
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            )
+            body.addView(ecoRow, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = 10.dpPx() })
 
             // 5. Quick Access & Bookmarks
             fun addQuickRow(label: String, onClick: () -> Unit) {
@@ -2900,13 +3141,124 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
 
     private fun showStorageRootsDialog() {
         val roots = Formatters.discoverStorageRoots(preferRootFastPath)
-        val labels = roots.map { "${it.label} (${it.path})" }
+        val labels = roots.map { "${it.label} (${it.path})" }.toMutableList()
+        labels.add("Servidores de red (SMB / SFTP / FTP / WebDAV)")
+        labels.add("Compartir por Wi-Fi (HTTP + QR)")
         FloatingMenuKit.showFloatingChoices(
             context = this,
-            title = "Almacenamiento",
+            title = "Discos y volúmenes",
             items = labels
         ) { which ->
-            openDirectory(roots[which].path)
+            when {
+                which < roots.size -> openDirectory(roots[which].path)
+                which == roots.size -> startActivity(Intent(this, NetworkBrowserActivity::class.java))
+                else -> startActivity(Intent(this, WifiShareActivity::class.java).apply {
+                    putExtra(WifiShareActivity.EXTRA_INITIAL_PATH, currentPath)
+                })
+            }
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applySplitOrientation(newConfig.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE)
+    }
+
+    private fun applySplitOrientation(isLand: Boolean) {
+        if (!::splitContainer.isInitialized) return
+        splitContainer.orientation = if (isLand) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+        val primaryHost = splitContainer.getChildAt(0)
+        primaryHost.layoutParams = if (isLand) {
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+        } else {
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        secondaryDivider.layoutParams = if (isLand) {
+            LinearLayout.LayoutParams(2.dpPx(), ViewGroup.LayoutParams.MATCH_PARENT)
+        } else {
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 2.dpPx())
+        }
+        secondaryPaneContainer.layoutParams = if (isLand) {
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+        } else {
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        splitContainer.requestLayout()
+    }
+
+    private fun toggleDualPane() {
+        dualPaneEnabled = !dualPaneEnabled
+        dualPanePill.setTextColor(if (dualPaneEnabled) 0xFF04131D.toInt() else FloatingPalette.TEXT_PRIMARY)
+        dualPanePill.background = FloatingMenuKit.createInteractivePillDrawable(
+            this,
+            if (dualPaneEnabled) FloatingPalette.ACCENT else FloatingPalette.CHIP_BG,
+            if (dualPaneEnabled) FloatingPalette.ACCENT else FloatingPalette.DOCK_BORDER,
+            radiusDp = 14f,
+            strokeDp = 1f
+        )
+        secondaryDivider.visibility = if (dualPaneEnabled) View.VISIBLE else View.GONE
+        secondaryPaneContainer.visibility = if (dualPaneEnabled) View.VISIBLE else View.GONE
+        applySplitOrientation(resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE)
+
+        if (dualPaneEnabled) {
+            val target = secondaryPath.ifEmpty {
+                openTabs.firstOrNull { it != currentPath }
+                    ?: Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).absolutePath
+                        .takeIf { File(it).isDirectory }
+                    ?: primaryExternalPath
+            }
+            openSecondaryDirectory(target)
+        } else {
+            secondaryOpenJob?.cancel()
+            if (secondarySessionId != 0L) {
+                VeloxNative.closeDirectory(secondarySessionId)
+                secondarySessionId = 0L
+            }
+        }
+    }
+
+    private fun swapDualPanes() {
+        if (!dualPaneEnabled || secondaryPath.isEmpty()) return
+        val oldPrimary = currentPath
+        val oldSecondary = secondaryPath
+        openDirectory(oldSecondary)
+        openSecondaryDirectory(oldPrimary)
+    }
+
+    private fun openSecondaryDirectory(path: String) {
+        secondaryOpenJob?.cancel()
+        secondaryPath = path
+        secondaryTitleTv.text = "Panel B • ${friendlyFolderTitle(path)}"
+        secondaryOpenJob = lifecycleScope.launch {
+            val oldId = secondarySessionId
+            val (newId, visCount) = withContext(Dispatchers.IO) {
+                if (oldId != 0L) VeloxNative.closeDirectory(oldId)
+                val id = VeloxNative.openDirectory(path, sortMode, sortDescending, foldersFirst, showHidden)
+                val st = if (id != 0L) VeloxNative.getDirectoryStats(id) else null
+                id to (st?.getOrNull(1)?.toInt() ?: 0)
+            }
+            secondarySessionId = newId
+            if (newId != 0L) {
+                secondaryAdapter.attachDirectorySession(newId, path, visCount)
+                triggerSecondaryLazyStat()
+            }
+        }
+    }
+
+    private fun triggerSecondaryLazyStat() {
+        val sid = secondarySessionId
+        if (!dualPaneEnabled || sid == 0L) return
+        val lm = secondaryRecycler.layoutManager as? LinearLayoutManager ?: return
+        val first = lm.findFirstVisibleItemPosition().coerceAtLeast(0)
+        val last = lm.findLastVisibleItemPosition().coerceAtLeast(first)
+        val count = (last - first + 1).coerceAtLeast(16)
+        lifecycleScope.launch(Dispatchers.IO) {
+            val updated = VeloxNative.statVisibleWindow(sid, first, count, 12)
+            if (updated > 0) {
+                withContext(Dispatchers.Main) {
+                    if (secondarySessionId == sid) secondaryAdapter.refreshCurrentWindow(first, count)
+                }
+            }
         }
     }
 

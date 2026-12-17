@@ -108,6 +108,13 @@ object VeloxFileOpener {
                     putExtra(TextViewerActivity.EXTRA_HEX_MODE, false)
                 })
             }
+            VeloxNative.CAT_APK -> {
+                if (fullPath.lowercase().endsWith(".apk")) {
+                    ApkInspector.showApkFileInspector(context, fullPath)
+                } else {
+                    openWithSystemApp(context, fullPath)
+                }
+            }
             else -> openWithSystemApp(context, fullPath)
         }
     }

@@ -65,3 +65,8 @@ Lcom/velox/files/util/VeloxFileOpener;
 Lcom/velox/files/TrashActivity;
 Lcom/velox/files/CategoryFilesActivity;
 Lcom/velox/files/StorageAnalyzerActivity;
+Lcom/velox/files/WifiShareActivity;
+Lcom/velox/files/NetworkBrowserActivity;
+Lcom/velox/files/AppManagerActivity;
+Lcom/velox/files/network/WifiShareController;
+Lcom/velox/files/util/ApkInspector;

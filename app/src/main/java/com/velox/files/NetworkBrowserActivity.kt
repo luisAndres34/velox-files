@@ -1,0 +1,717 @@
+package com.velox.files
+
+import android.content.Intent
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.os.Bundle
+import android.os.Environment
+import android.text.InputType
+import android.text.TextUtils
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.Switch
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.lifecycleScope
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
+import com.velox.files.nativecore.VeloxNative
+import com.velox.files.network.NetworkProtocol
+import com.velox.files.network.NetworkServerProfile
+import com.velox.files.network.NetworkServerStore
+import com.velox.files.network.NetworkSessionVault
+import com.velox.files.network.RemoteClient
+import com.velox.files.network.RemoteEntry
+import com.velox.files.ui.FileVectorIconDrawer
+import com.velox.files.ui.FloatingDock
+import com.velox.files.ui.FloatingIcon
+import com.velox.files.ui.FloatingMenuKit
+import com.velox.files.ui.FloatingPalette
+import com.velox.files.ui.FloatingTopBar
+import com.velox.files.util.Formatters
+import com.velox.files.util.VeloxFileOpener
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+
+/**
+ * Full SMB2/SMB3, SFTP (SSH), FTP/FTPS, and WebDAV network file browser:
+ * - Manage saved network connections (credentials kept only in volatile in-memory vault)
+ * - Browse remote folders, download to Downloads, upload local files, mkdir, delete
+ * - Open remote documents/images/PDFs directly in Velox viewers via private temp cache
+ */
+class NetworkBrowserActivity : AppCompatActivity() {
+
+    private val dp: Float get() = resources.displayMetrics.density
+    private fun Int.dpPx(): Int = (this * dp).toInt()
+
+    private lateinit var topBar: FloatingTopBar
+    private lateinit var recyclerView: RecyclerView
+    private lateinit var loadingBar: ProgressBar
+    private lateinit var emptyText: TextView
+    private lateinit var bottomDock: FloatingDock
+
+    private val servers = mutableListOf<NetworkServerProfile>()
+    private var activeProfile: NetworkServerProfile? = null
+    private var activeClient: RemoteClient? = null
+    private var currentRemoteDir: String = ""
+    private val remoteEntries = mutableListOf<RemoteEntry>()
+
+    private val previewCacheDir: File by lazy { File(cacheDir, "velox_net_preview") }
+
+    private val uploadPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val u = uri ?: return@registerForActivityResult
+        uploadDocumentUri(u)
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        FloatingPalette.applyTheme(this)
+        FloatingMenuKit.enableVeloxEdgeToEdge(this)
+        super.onCreate(savedInstanceState)
+
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(FloatingPalette.BG)
+        }
+
+        recyclerView = RecyclerView(this).apply {
+            layoutManager = LinearLayoutManager(this@NetworkBrowserActivity)
+            clipToPadding = false
+        }
+
+        emptyText = TextView(this).apply {
+            text = "Añade un servidor SMB, SFTP, FTP o WebDAV para comenzar"
+            setTextColor(FloatingPalette.TEXT_SECONDARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            gravity = Gravity.CENTER
+            setPadding(32.dpPx(), 0, 32.dpPx(), 0)
+            visibility = View.GONE
+        }
+
+        loadingBar = ProgressBar(this).apply { visibility = View.GONE }
+
+        topBar = FloatingTopBar(
+            this,
+            title = "Red y servidores",
+            subtitle = "SMB • SFTP • FTP • WebDAV",
+            onBack = { handleBackNavigation() }
+        )
+
+        bottomDock = FloatingDock(this)
+        rebuildBottomDock()
+
+        root.addView(recyclerView, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        ))
+        root.addView(emptyText, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.CENTER
+        ))
+        root.addView(loadingBar, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.CENTER
+        ))
+        root.addView(topBar, FloatingMenuKit.topFloatingBarLayoutParams(this))
+        root.addView(bottomDock, FloatingMenuKit.bottomFloatingDockLayoutParams(this))
+
+        setContentView(root)
+        FloatingMenuKit.applySystemAndImeInsets(root) { top, bottom, _ ->
+            (topBar.layoutParams as FrameLayout.LayoutParams).topMargin = top + 10.dpPx()
+            topBar.requestLayout()
+            (bottomDock.layoutParams as FrameLayout.LayoutParams).bottomMargin = bottom + 14.dpPx()
+            bottomDock.requestLayout()
+            recyclerView.setPadding(12.dpPx(), top + 78.dpPx(), 12.dpPx(), bottom + 96.dpPx())
+        }
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                handleBackNavigation()
+            }
+        })
+
+        showServerList()
+    }
+
+    override fun onDestroy() {
+        val c = activeClient
+        activeClient = null
+        if (c != null) {
+            Thread { runCatching { c.close() } }.start()
+        }
+        if (previewCacheDir.exists()) {
+            previewCacheDir.listFiles()?.forEach { it.delete() }
+        }
+        super.onDestroy()
+    }
+
+    private fun handleBackNavigation() {
+        if (activeClient != null) {
+            if (currentRemoteDir.isNotEmpty()) {
+                val parent = currentRemoteDir.trim('/').substringBeforeLast('/', "")
+                loadRemoteDir(parent)
+            } else {
+                disconnectAndShowServers()
+            }
+        } else {
+            finish()
+        }
+    }
+
+    private fun rebuildBottomDock() {
+        bottomDock.removeAllViews()
+        if (activeClient == null) {
+            bottomDock.addAction(FloatingIcon.NEW_FOLDER, "Añadir") { showServerEditorDialog(null) }
+            bottomDock.addAction(FloatingIcon.SHARE, "Wi-Fi PC") {
+                startActivity(Intent(this, WifiShareActivity::class.java))
+            }
+        } else {
+            bottomDock.addAction(FloatingIcon.UP, "Subir niv.") {
+                if (currentRemoteDir.isNotEmpty()) {
+                    loadRemoteDir(currentRemoteDir.trim('/').substringBeforeLast('/', ""))
+                }
+            }
+            bottomDock.addAction(FloatingIcon.PASTE, "Subir arch.") {
+                uploadPicker.launch(arrayOf("*/*"))
+            }
+            bottomDock.addAction(FloatingIcon.NEW_FOLDER, "Carpeta") { showRemoteMkdirDialog() }
+            bottomDock.addAction(FloatingIcon.ROTATE, "Recargar") { loadRemoteDir(currentRemoteDir) }
+            bottomDock.addAction(FloatingIcon.CLOSE, "Salir", FloatingPalette.DANGER) {
+                disconnectAndShowServers()
+            }
+        }
+    }
+
+    private fun showServerList() {
+        servers.clear()
+        servers.addAll(NetworkServerStore.list(this))
+        topBar.setTitle("Red y servidores")
+        topBar.setSubtitle("SMB • SFTP • FTP • WebDAV")
+        recyclerView.adapter = ServerListAdapter()
+        emptyText.text = "No hay servidores guardados.\nPulsa «Añadir» para conectar SMB, SFTP, FTP o WebDAV."
+        emptyText.visibility = if (servers.isEmpty()) View.VISIBLE else View.GONE
+        rebuildBottomDock()
+    }
+
+    private fun disconnectAndShowServers() {
+        val c = activeClient
+        activeClient = null
+        activeProfile = null
+        currentRemoteDir = ""
+        remoteEntries.clear()
+        if (c != null) {
+            lifecycleScope.launch(Dispatchers.IO) { runCatching { c.close() } }
+        }
+        showServerList()
+    }
+
+    private fun connectToServer(profile: NetworkServerProfile) {
+        val cachedPw = NetworkSessionVault.getPassword(profile.id)
+        if (profile.username.isNotBlank() && cachedPw == null) {
+            FloatingMenuKit.showFloatingInput(
+                context = this,
+                title = "Conectar a ${profile.name}",
+                subtitle = "${profile.protocol.name} • ${profile.username}@${profile.host}",
+                hint = "Contraseña",
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+                positiveLabel = "Conectar"
+            ) { pw ->
+                NetworkSessionVault.putPassword(profile.id, pw)
+                openRemoteSession(profile, pw)
+            }
+        } else {
+            openRemoteSession(profile, cachedPw ?: "")
+        }
+    }
+
+    private fun openRemoteSession(profile: NetworkServerProfile, password: String) {
+        loadingBar.visibility = View.VISIBLE
+        emptyText.visibility = View.GONE
+        lifecycleScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val client = RemoteClient.connect(profile, password)
+                    val entries = client.list("")
+                    client to entries
+                }
+            }
+            loadingBar.visibility = View.GONE
+            res.onSuccess { (client, entries) ->
+                activeClient = client
+                activeProfile = profile
+                currentRemoteDir = ""
+                remoteEntries.clear()
+                remoteEntries.addAll(entries)
+                topBar.setTitle(profile.name)
+                topBar.setSubtitle("/ (${entries.size} elementos)")
+                recyclerView.adapter = RemoteEntriesAdapter()
+                emptyText.text = "Carpeta remota vacía"
+                emptyText.visibility = if (entries.isEmpty()) View.VISIBLE else View.GONE
+                rebuildBottomDock()
+            }.onFailure { err ->
+                NetworkSessionVault.clearPassword(profile.id)
+                Toast.makeText(
+                    this@NetworkBrowserActivity,
+                    "Error al conectar: ${err.message ?: err.javaClass.simpleName}",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    private fun loadRemoteDir(dir: String) {
+        val client = activeClient ?: return
+        loadingBar.visibility = View.VISIBLE
+        lifecycleScope.launch {
+            val res = withContext(Dispatchers.IO) { runCatching { client.list(dir) } }
+            loadingBar.visibility = View.GONE
+            res.onSuccess { entries ->
+                currentRemoteDir = dir
+                remoteEntries.clear()
+                remoteEntries.addAll(entries)
+                val label = if (dir.isEmpty()) "/" else "/$dir"
+                topBar.setSubtitle("$label (${entries.size} elementos)")
+                recyclerView.adapter?.notifyDataSetChanged()
+                emptyText.visibility = if (entries.isEmpty()) View.VISIBLE else View.GONE
+            }.onFailure { err ->
+                Toast.makeText(this@NetworkBrowserActivity, "Error: ${err.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun openRemoteFileInViewer(entry: RemoteEntry) {
+        val client = activeClient ?: return
+        loadingBar.visibility = View.VISIBLE
+        Toast.makeText(this, "Descargando ${entry.name}…", Toast.LENGTH_SHORT).show()
+        lifecycleScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    if (!previewCacheDir.exists()) previewCacheDir.mkdirs()
+                    val safe = entry.name.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                    val dst = File(previewCacheDir, "${entry.path.hashCode().toUInt()}_$safe")
+                    client.download(entry.path, dst)
+                    dst
+                }
+            }
+            loadingBar.visibility = View.GONE
+            res.onSuccess { file ->
+                VeloxFileOpener.openFile(this@NetworkBrowserActivity, file.absolutePath)
+            }.onFailure { err ->
+                Toast.makeText(this@NetworkBrowserActivity, "Error al abrir: ${err.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun downloadRemoteFileToDownloads(entry: RemoteEntry) {
+        val client = activeClient ?: return
+        loadingBar.visibility = View.VISIBLE
+        lifecycleScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                    if (!dlDir.exists()) dlDir.mkdirs()
+                    val dst = File(dlDir, entry.name)
+                    client.download(entry.path, dst)
+                    VeloxNative.indexUpsertPath(dst.absolutePath)
+                    dst
+                }
+            }
+            loadingBar.visibility = View.GONE
+            res.onSuccess { f ->
+                Toast.makeText(this@NetworkBrowserActivity, "Guardado en Descargas: ${f.name}", Toast.LENGTH_LONG).show()
+            }.onFailure { err ->
+                Toast.makeText(this@NetworkBrowserActivity, "Error al descargar: ${err.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun uploadDocumentUri(uri: android.net.Uri) {
+        val client = activeClient ?: return
+        loadingBar.visibility = View.VISIBLE
+        lifecycleScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    var name = "archivo_${System.currentTimeMillis()}"
+                    contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) c.getString(0)?.takeIf { it.isNotBlank() }?.let { name = it }
+                    }
+                    if (!previewCacheDir.exists()) previewCacheDir.mkdirs()
+                    val tmp = File(previewCacheDir, name.replace(Regex("[^A-Za-z0-9._-]"), "_"))
+                    contentResolver.openInputStream(uri)?.use { inp ->
+                        tmp.outputStream().use { out -> inp.copyTo(out, 64 * 1024) }
+                    } ?: error("No se pudo leer el archivo local")
+                    try {
+                        client.upload(tmp, currentRemoteDir)
+                    } finally {
+                        tmp.delete()
+                    }
+                    name
+                }
+            }
+            loadingBar.visibility = View.GONE
+            res.onSuccess { name ->
+                Toast.makeText(this@NetworkBrowserActivity, "Subido: $name", Toast.LENGTH_SHORT).show()
+                loadRemoteDir(currentRemoteDir)
+            }.onFailure { err ->
+                Toast.makeText(this@NetworkBrowserActivity, "Error al subir: ${err.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun showRemoteMkdirDialog() {
+        val client = activeClient ?: return
+        FloatingMenuKit.showFloatingInput(
+            context = this,
+            title = "Nueva carpeta remota",
+            hint = "Nombre de carpeta",
+            positiveLabel = "Crear"
+        ) { name ->
+            val clean = name.trim()
+            if (clean.isEmpty()) return@showFloatingInput
+            loadingBar.visibility = View.VISIBLE
+            lifecycleScope.launch {
+                val res = withContext(Dispatchers.IO) { runCatching { client.mkdir(currentRemoteDir, clean) } }
+                loadingBar.visibility = View.GONE
+                res.onSuccess { loadRemoteDir(currentRemoteDir) }
+                    .onFailure { Toast.makeText(this@NetworkBrowserActivity, "Error: ${it.message}", Toast.LENGTH_LONG).show() }
+            }
+        }
+    }
+
+    private fun showRemoteEntryActions(entry: RemoteEntry) {
+        val items = mutableListOf<FloatingMenuKit.FloatingActionItem>()
+        val handlers = mutableListOf<() -> Unit>()
+        if (!entry.isDir) {
+            items.add(FloatingMenuKit.FloatingActionItem("Abrir con visor", FloatingIcon.VIEW_MODE))
+            handlers.add { openRemoteFileInViewer(entry) }
+            items.add(FloatingMenuKit.FloatingActionItem("Descargar a Descargas", FloatingIcon.PASTE))
+            handlers.add { downloadRemoteFileToDownloads(entry) }
+        }
+        items.add(FloatingMenuKit.FloatingActionItem("Eliminar en servidor", FloatingIcon.DELETE, danger = true))
+        handlers.add {
+            FloatingMenuKit.showFloatingConfirm(
+                context = this,
+                title = "¿Eliminar en servidor?",
+                message = "Se eliminará '${entry.name}' del servidor remoto.",
+                positiveLabel = "Eliminar",
+                danger = true
+            ) {
+                val client = activeClient ?: return@showFloatingConfirm
+                loadingBar.visibility = View.VISIBLE
+                lifecycleScope.launch {
+                    val res = withContext(Dispatchers.IO) { runCatching { client.delete(entry.path, entry.isDir) } }
+                    loadingBar.visibility = View.GONE
+                    res.onSuccess { loadRemoteDir(currentRemoteDir) }
+                        .onFailure { Toast.makeText(this@NetworkBrowserActivity, "Error: ${it.message}", Toast.LENGTH_LONG).show() }
+                }
+            }
+        }
+        FloatingMenuKit.showFloatingActionMenu(this, entry.name, items) { which -> handlers[which]() }
+    }
+
+    private fun showServerEditorDialog(existing: NetworkServerProfile?) {
+        var proto = existing?.protocol ?: NetworkProtocol.SMB
+        lateinit var nameEd: EditText
+        lateinit var hostEd: EditText
+        lateinit var portEd: EditText
+        lateinit var shareEd: EditText
+        lateinit var userEd: EditText
+        lateinit var tlsSwitch: Switch
+
+        fun makeInput(hint: String, initial: String, type: Int = InputType.TYPE_CLASS_TEXT): EditText =
+            EditText(this).apply {
+                this.hint = hint
+                setText(initial)
+                setSingleLine(true)
+                inputType = type
+                setTextColor(FloatingPalette.TEXT_PRIMARY)
+                setHintTextColor(FloatingPalette.TEXT_SECONDARY)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                setPadding(12.dpPx(), 10.dpPx(), 12.dpPx(), 10.dpPx())
+                background = FloatingMenuKit.createCapsuleBackground(
+                    this@NetworkBrowserActivity,
+                    FloatingPalette.CHIP_BG,
+                    FloatingPalette.DOCK_BORDER,
+                    radiusDp = 12f,
+                    strokeDp = 1f
+                )
+            }
+
+        FloatingMenuKit.showFloatingCustom(
+            context = this,
+            title = if (existing == null) "Nueva conexión de red" else "Editar servidor",
+            positiveLabel = "Guardar",
+            negativeLabel = "Cancelar",
+            onPositive = { dlg ->
+                val host = hostEd.text?.toString()?.trim().orEmpty()
+                if (host.isEmpty()) {
+                    Toast.makeText(this, "Introduce la IP o dominio del servidor", Toast.LENGTH_SHORT).show()
+                    return@showFloatingCustom
+                }
+                val port = portEd.text?.toString()?.trim()?.toIntOrNull() ?: proto.defaultPort
+                val profile = NetworkServerProfile(
+                    id = existing?.id ?: java.util.UUID.randomUUID().toString(),
+                    name = nameEd.text?.toString()?.trim().orEmpty().ifEmpty { host },
+                    protocol = proto,
+                    host = host,
+                    port = port,
+                    shareOrRoot = shareEd.text?.toString()?.trim().orEmpty(),
+                    username = userEd.text?.toString()?.trim().orEmpty(),
+                    useTls = tlsSwitch.isChecked
+                )
+                NetworkServerStore.upsert(this, profile)
+                dlg.dismiss()
+                showServerList()
+            }
+        ) { body, _ ->
+            val protoRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            val protoBtns = ArrayList<TextView>()
+            fun refreshProtos() {
+                NetworkProtocol.entries.forEachIndexed { idx, p ->
+                    val tv = protoBtns[idx]
+                    val sel = p == proto
+                    tv.setTextColor(if (sel) 0xFF04131D.toInt() else FloatingPalette.TEXT_PRIMARY)
+                    tv.background = FloatingMenuKit.createCapsuleBackground(
+                        this@NetworkBrowserActivity,
+                        if (sel) FloatingPalette.ACCENT else FloatingPalette.CHIP_BG,
+                        Color.TRANSPARENT,
+                        radiusDp = 12f,
+                        strokeDp = 0f
+                    )
+                }
+            }
+            NetworkProtocol.entries.forEach { p ->
+                val tv = TextView(this).apply {
+                    text = p.name
+                    textSize = 12f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setPadding(10.dpPx(), 7.dpPx(), 10.dpPx(), 7.dpPx())
+                    setOnClickListener {
+                        proto = p
+                        portEd.setText(p.defaultPort.toString())
+                        tlsSwitch.isChecked = p == NetworkProtocol.WEBDAV
+                        refreshProtos()
+                    }
+                }
+                protoBtns.add(tv)
+                protoRow.addView(tv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = 6.dpPx()
+                })
+            }
+            body.addView(protoRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = 10.dpPx()
+            })
+
+            fun addField(ed: EditText) {
+                body.addView(ed, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = 8.dpPx()
+                })
+            }
+            nameEd = makeInput("Nombre (ej. NAS Casa)", existing?.name ?: "")
+            hostEd = makeInput("IP o Host (ej. 192.168.1.50)", existing?.host ?: "")
+            portEd = makeInput("Puerto", (existing?.port ?: proto.defaultPort).toString(), InputType.TYPE_CLASS_NUMBER)
+            shareEd = makeInput("Recurso SMB o ruta raíz (ej. Shared o /home)", existing?.shareOrRoot ?: "")
+            userEd = makeInput("Usuario (vacío = anónimo)", existing?.username ?: "")
+            addField(nameEd)
+            addField(hostEd)
+            addField(portEd)
+            addField(shareEd)
+            addField(userEd)
+
+            val tlsRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(4.dpPx(), 4.dpPx(), 4.dpPx(), 2.dpPx())
+            }
+            tlsRow.addView(TextView(this).apply {
+                text = "Usar TLS / HTTPS (FTPS / WebDAV)"
+                setTextColor(FloatingPalette.TEXT_PRIMARY)
+                textSize = 13f
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            tlsSwitch = Switch(this).apply { isChecked = existing?.useTls ?: (proto == NetworkProtocol.WEBDAV) }
+            tlsRow.addView(tlsSwitch)
+            body.addView(tlsRow)
+            refreshProtos()
+        }
+    }
+
+    private inner class ServerListAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+        override fun getItemCount(): Int = servers.size
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
+            val row = LinearLayout(this@NetworkBrowserActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(14.dpPx(), 12.dpPx(), 14.dpPx(), 12.dpPx())
+                layoutParams = RecyclerView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = 8.dpPx() }
+            }
+            return object : RecyclerView.ViewHolder(row) {}
+        }
+
+        override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
+            val p = servers[position]
+            val row = holder.itemView as LinearLayout
+            row.removeAllViews()
+            row.background = FloatingMenuKit.createInteractivePillDrawable(
+                this@NetworkBrowserActivity,
+                FloatingPalette.SURFACE,
+                FloatingPalette.DOCK_BORDER,
+                radiusDp = 16f,
+                strokeDp = 1f
+            )
+            val badge = TextView(this@NetworkBrowserActivity).apply {
+                text = p.protocol.name
+                setTextColor(0xFF04131D.toInt())
+                textSize = 11f
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                setPadding(10.dpPx(), 6.dpPx(), 10.dpPx(), 6.dpPx())
+                background = FloatingMenuKit.createCapsuleBackground(
+                    this@NetworkBrowserActivity,
+                    FloatingPalette.ACCENT,
+                    Color.TRANSPARENT,
+                    radiusDp = 10f,
+                    strokeDp = 0f
+                )
+            }
+            row.addView(badge, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = 12.dpPx()
+            })
+            val col = LinearLayout(this@NetworkBrowserActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            col.addView(TextView(this@NetworkBrowserActivity).apply {
+                text = p.name
+                setTextColor(FloatingPalette.TEXT_PRIMARY)
+                textSize = 15f
+                typeface = Typeface.DEFAULT_BOLD
+            })
+            val sharePart = if (p.shareOrRoot.isNotEmpty()) "/${p.shareOrRoot.trimStart('/')}" else ""
+            col.addView(TextView(this@NetworkBrowserActivity).apply {
+                text = "${p.host}:${p.port}$sharePart"
+                setTextColor(FloatingPalette.TEXT_SECONDARY)
+                textSize = 12f
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.MIDDLE
+            })
+            row.addView(col)
+            row.setOnClickListener { connectToServer(p) }
+            row.setOnLongClickListener {
+                FloatingMenuKit.showFloatingActionMenu(
+                    this@NetworkBrowserActivity,
+                    p.name,
+                    listOf(
+                        FloatingMenuKit.FloatingActionItem("Conectar", FloatingIcon.JUMP),
+                        FloatingMenuKit.FloatingActionItem("Editar", FloatingIcon.EDIT),
+                        FloatingMenuKit.FloatingActionItem("Eliminar", FloatingIcon.DELETE, danger = true)
+                    )
+                ) { which ->
+                    when (which) {
+                        0 -> connectToServer(p)
+                        1 -> showServerEditorDialog(p)
+                        2 -> {
+                            NetworkServerStore.delete(this@NetworkBrowserActivity, p.id)
+                            showServerList()
+                        }
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    private inner class RemoteBadge(context: android.content.Context) : View(context) {
+        private val drawer = FileVectorIconDrawer(dp)
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val rect = RectF()
+        var isDir = false
+        var category = VeloxNative.CAT_BINARY
+
+        override fun onDraw(canvas: Canvas) {
+            rect.set(0f, 0f, width.toFloat(), height.toFloat())
+            bgPaint.color = FloatingPalette.CHIP_BG
+            canvas.drawRoundRect(rect, 11f * dp, 11f * dp, bgPaint)
+            drawer.draw(canvas, rect, category, isDir, VeloxFileOpener.categoryTint(category))
+        }
+    }
+
+    private inner class RemoteEntriesAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+        override fun getItemCount(): Int = remoteEntries.size
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
+            val row = LinearLayout(this@NetworkBrowserActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(12.dpPx(), 9.dpPx(), 12.dpPx(), 9.dpPx())
+                layoutParams = RecyclerView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = 6.dpPx() }
+            }
+            return object : RecyclerView.ViewHolder(row) {}
+        }
+
+        override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
+            val e = remoteEntries[position]
+            val row = holder.itemView as LinearLayout
+            row.removeAllViews()
+            row.background = FloatingMenuKit.createInteractivePillDrawable(
+                this@NetworkBrowserActivity,
+                FloatingPalette.SURFACE,
+                FloatingPalette.DOCK_BORDER,
+                radiusDp = 15f,
+                strokeDp = 1f
+            )
+            val cat = if (e.isDir) VeloxNative.CAT_DIR else VeloxFileOpener.inferCategory(e.name)
+            row.addView(RemoteBadge(this@NetworkBrowserActivity).apply {
+                isDir = e.isDir
+                category = cat
+            }, LinearLayout.LayoutParams(40.dpPx(), 40.dpPx()).apply { marginEnd = 10.dpPx() })
+
+            val col = LinearLayout(this@NetworkBrowserActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            col.addView(TextView(this@NetworkBrowserActivity).apply {
+                text = e.name
+                setTextColor(FloatingPalette.TEXT_PRIMARY)
+                textSize = 14.5f
+                typeface = Typeface.DEFAULT_BOLD
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.MIDDLE
+            })
+            val sub = if (e.isDir) "Carpeta remota" else Formatters.formatBytes(e.size)
+            col.addView(TextView(this@NetworkBrowserActivity).apply {
+                text = sub
+                setTextColor(FloatingPalette.TEXT_SECONDARY)
+                textSize = 11.5f
+            })
+            row.addView(col)
+
+            row.setOnClickListener {
+                if (e.isDir) loadRemoteDir(e.path) else openRemoteFileInViewer(e)
+            }
+            row.setOnLongClickListener {
+                showRemoteEntryActions(e)
+                true
+            }
+        }
+    }
+}

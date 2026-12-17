@@ -14,6 +14,7 @@ pub mod text_viewer;
 pub mod thumb_cache;
 pub mod unicode_search;
 pub mod watcher;
+pub mod wifi_server;
 
 #[cfg(test)]
 mod tests {
@@ -426,5 +427,68 @@ mod tests {
         .unwrap();
         assert_eq!(w7z as usize, payload.len());
         assert_eq!(fs::read(&single_7z_out).unwrap(), payload);
+    }
+
+    #[test]
+    fn test_fase_c_wifi_http_server_and_qr_code() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+
+        // 1. QR Code ISO-18004 matrix generation
+        let (w, mods) = crate::wifi_server::generate_qr_matrix("http://192.168.1.42:8080").unwrap();
+        assert!(w >= 21);
+        assert_eq!(mods.len(), (w * w) as usize);
+
+        // 2. Local HTTP server browse, download, upload, PIN check & traversal block
+        let dir = tempdir().unwrap();
+        let sample = dir.path().join("hello.txt");
+        fs::write(&sample, b"Hello from Velox Wi-Fi!").unwrap();
+
+        let srv = crate::wifi_server::start_wifi_server(
+            dir.path().to_str().unwrap(),
+            0, // ephemeral/auto free port
+            false,
+            "1234",
+        )
+        .unwrap();
+
+        let send_raw = |req: &str| -> String {
+            let mut s = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            resp
+        };
+
+        // Without PIN -> 401
+        let unauth = send_raw("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(unauth.starts_with("HTTP/1.1 401"), "Expected 401, got: {unauth}");
+
+        // With PIN -> 200 listing containing hello.txt
+        let ok_list = send_raw("GET / HTTP/1.1\r\nHost: localhost\r\nX-Velox-Pin: 1234\r\n\r\n");
+        assert!(ok_list.starts_with("HTTP/1.1 200"));
+        assert!(ok_list.contains("hello.txt"));
+
+        // Path traversal rejected -> 403
+        let trav = send_raw("GET /dl/..%2F..%2Fetc%2Fpasswd HTTP/1.1\r\nHost: localhost\r\nX-Velox-Pin: 1234\r\n\r\n");
+        assert!(trav.starts_with("HTTP/1.1 403"), "Expected 403, got: {trav}");
+
+        // Download file
+        let dl = send_raw("GET /dl/hello.txt HTTP/1.1\r\nHost: localhost\r\nX-Velox-Pin: 1234\r\n\r\n");
+        assert!(dl.starts_with("HTTP/1.1 200"));
+        assert!(dl.ends_with("Hello from Velox Wi-Fi!"));
+
+        // Upload file
+        let up_body = "Uploaded over Wi-Fi!";
+        let up_req = format!(
+            "POST /upload?dir=&name=from_pc.txt HTTP/1.1\r\nHost: localhost\r\nX-Velox-Pin: 1234\r\nContent-Length: {}\r\n\r\n{}",
+            up_body.len(),
+            up_body
+        );
+        let up_resp = send_raw(&up_req);
+        assert!(up_resp.starts_with("HTTP/1.1 200"), "Expected upload 200, got: {up_resp}");
+        assert_eq!(fs::read_to_string(dir.path().join("from_pc.txt")).unwrap(), up_body);
+
+        srv.stop();
     }
 }
