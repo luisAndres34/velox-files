@@ -73,6 +73,13 @@ class PdfViewerActivity : AppCompatActivity() {
     private lateinit var resultsDrawer: LinearLayout
     private lateinit var resultsRecycler: RecyclerView
     private lateinit var resultsAdapter: PdfResultsAdapter
+    private lateinit var selectionActionPill: LinearLayout
+
+    // Interactive PDF text selection & outlines state
+    private var selPageIdx: Int = -1
+    private var selStartChar: Int = 0
+    private var selEndChar: Int = 0
+    private var cachedOutlines: List<Triple<Int, Int, String>>? = null
 
     private var chromeVisible: Boolean = true
     private var navBottomInsetPx: Int = 0
@@ -146,6 +153,9 @@ class PdfViewerActivity : AppCompatActivity() {
                     toggleChrome()
                 }
             }
+            onLongPressPagePoint = { p, ptX, ptY -> handlePdfLongPress(p, ptX, ptY) }
+            onDragSelectionHandle = { p, isEnd, ptX, ptY -> handlePdfDragHandle(p, isEnd, ptX, ptY) }
+            onSelectionCleared = { hideSelectionPill() }
         }
         root.addView(pdfView)
 
@@ -175,6 +185,7 @@ class PdfViewerActivity : AppCompatActivity() {
             onBack = { FloatingMenuKit.finishViewer(this) }
         ).apply {
             setOnClickListener { if (pageCount > 1) showJumpPageDialog() }
+            addTrailingIcon(FloatingIcon.LIST) { showOutlinesDialog() }
         }
         root.addView(floatingTopBar, FloatingMenuKit.topFloatingBarLayoutParams(this))
 
@@ -279,6 +290,56 @@ class PdfViewerActivity : AppCompatActivity() {
             }
         )
 
+        // 4b. Floating Text Selection Action Pill (Copy / Copy Page / Search / Clear)
+        selectionActionPill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            elevation = 12f * dp
+            visibility = View.GONE
+            background = FloatingMenuKit.createCapsuleBackground(
+                this@PdfViewerActivity,
+                FloatingPalette.DOCK_ELEVATED,
+                FloatingPalette.DOCK_BORDER,
+                radiusDp = 22f,
+                strokeDp = 1f
+            )
+            setPadding(10.dpPx(), 7.dpPx(), 10.dpPx(), 7.dpPx())
+        }
+        fun addSelPillBtn(label: String, accent: Boolean = false, onClick: () -> Unit) {
+            selectionActionPill.addView(TextView(this).apply {
+                text = label
+                setTextColor(if (accent) 0xFF04131D.toInt() else FloatingPalette.TEXT_PRIMARY)
+                textSize = 12.5f
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(12.dpPx(), 6.dpPx(), 12.dpPx(), 6.dpPx())
+                background = FloatingMenuKit.createInteractivePillDrawable(
+                    this@PdfViewerActivity,
+                    if (accent) FloatingPalette.ACCENT else FloatingPalette.CHIP_BG,
+                    android.graphics.Color.TRANSPARENT,
+                    radiusDp = 14f,
+                    strokeDp = 0f
+                )
+                setOnClickListener { onClick() }
+            }, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = 6.dpPx() })
+        }
+        addSelPillBtn("Copiar", accent = true) { copyCurrentSelection() }
+        addSelPillBtn("Copiar pág.") { copyCurrentPageText() }
+        addSelPillBtn("Buscar") { searchCurrentSelection() }
+        addSelPillBtn("✕") { clearPdfSelection() }
+        root.addView(
+            selectionActionPill,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            ).apply {
+                bottomMargin = 86.dpPx()
+            }
+        )
+
         // 5. Floating Bottom Tool Dock
         floatingDock = FloatingDock(this).apply {
             searchDockBtn = addAction(FloatingIcon.SEARCH, "Buscar") { toggleSearchBar() }
@@ -318,6 +379,9 @@ class PdfViewerActivity : AppCompatActivity() {
 
             (resultsDrawer.layoutParams as FrameLayout.LayoutParams).bottomMargin = imeBottom + 80.dpPx()
             resultsDrawer.requestLayout()
+
+            (selectionActionPill.layoutParams as FrameLayout.LayoutParams).bottomMargin = imeBottom + 82.dpPx()
+            selectionActionPill.requestLayout()
 
             pdfView.setContentInsets((top + 64.dpPx()).toFloat(), (bottom + 84.dpPx()).toFloat())
             scrubberView.setPadding(0, top + 64.dpPx(), 0, bottom + 82.dpPx())
@@ -729,6 +793,181 @@ class PdfViewerActivity : AppCompatActivity() {
         if (docKey.isNotEmpty() && pageCount > 1) {
             val frac = pdfView.getCurrentPage().toFloat() / (pageCount - 1).toFloat()
             com.velox.files.util.VeloxPrefs.saveReadingFraction(this, docKey, frac)
+        }
+    }
+
+    private fun handlePdfLongPress(pageIndex: Int, ptX: Float, ptY: Float) {
+        if (rustPdfId == 0L) {
+            Toast.makeText(this, "Selección de texto disponible con motor Rust", Toast.LENGTH_SHORT).show()
+            return
+        }
+        lifecycleScope.launch {
+            val pair = withContext(Dispatchers.IO) {
+                val range = VeloxNative.hitTestPdfWord(rustPdfId, pageIndex, ptX, ptY) ?: return@withContext null
+                if (range.size < 2) return@withContext null
+                val rects = VeloxNative.getPdfSelectionRects(rustPdfId, pageIndex, range[0], range[1])
+                    ?: return@withContext null
+                Triple(range[0], range[1], rects)
+            }
+            if (pair == null || pair.third.size < 4) {
+                Toast.makeText(this@PdfViewerActivity, "No se detectó texto en ese punto", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            selPageIdx = pageIndex
+            selStartChar = pair.first
+            selEndChar = pair.second
+            pdfView.setSelection(pageIndex, pair.third)
+            selectionActionPill.visibility = View.VISIBLE
+        }
+    }
+
+    private fun handlePdfDragHandle(pageIndex: Int, isEndHandle: Boolean, ptX: Float, ptY: Float) {
+        if (rustPdfId == 0L || pageIndex != selPageIdx) return
+        val hit = VeloxNative.hitTestPdfChar(rustPdfId, pageIndex, ptX, ptY)
+        if (hit < 0) return
+        if (isEndHandle) {
+            selEndChar = (hit + 1).coerceAtLeast(selStartChar + 1)
+        } else {
+            selStartChar = hit.coerceAtMost(selEndChar - 1).coerceAtLeast(0)
+        }
+        val rects = VeloxNative.getPdfSelectionRects(rustPdfId, pageIndex, selStartChar, selEndChar)
+        if (rects != null && rects.size >= 4) {
+            pdfView.setSelection(pageIndex, rects)
+        }
+    }
+
+    private fun hideSelectionPill() {
+        selPageIdx = -1
+        selectionActionPill.visibility = View.GONE
+    }
+
+    private fun clearPdfSelection() {
+        pdfView.clearSelection(notify = false)
+        hideSelectionPill()
+    }
+
+    private fun copyCurrentSelection() {
+        if (rustPdfId == 0L || selPageIdx < 0) return
+        val text = VeloxNative.getPdfSelectionText(rustPdfId, selPageIdx, selStartChar, selEndChar).orEmpty()
+        if (text.isNotEmpty()) {
+            val cm = getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("PDF", text))
+            Toast.makeText(this, "Texto copiado (${text.length} car.)", Toast.LENGTH_SHORT).show()
+        }
+        clearPdfSelection()
+    }
+
+    private fun copyCurrentPageText() {
+        if (rustPdfId == 0L) return
+        val page = if (selPageIdx >= 0) selPageIdx else pdfView.getCurrentPage()
+        lifecycleScope.launch {
+            val text = withContext(Dispatchers.IO) { VeloxNative.getPdfPageText(rustPdfId, page).orEmpty() }
+            if (text.isNotEmpty()) {
+                val cm = getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("PDF Página ${page + 1}", text))
+                Toast.makeText(this@PdfViewerActivity, "Texto de página ${page + 1} copiado", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this@PdfViewerActivity, "La página no contiene texto extraíble", Toast.LENGTH_SHORT).show()
+            }
+            clearPdfSelection()
+        }
+    }
+
+    private fun searchCurrentSelection() {
+        if (rustPdfId == 0L || selPageIdx < 0) return
+        val text = VeloxNative.getPdfSelectionText(rustPdfId, selPageIdx, selStartChar, selEndChar)?.trim().orEmpty()
+        clearPdfSelection()
+        if (text.isNotEmpty()) {
+            if (searchCapsule.visibility != View.VISIBLE) toggleSearchBar()
+            searchInput.setText(text)
+            searchInput.setSelection(text.length)
+            scheduleLiveSearch(immediate = true)
+        }
+    }
+
+    private fun showOutlinesDialog() {
+        if (rustPdfId == 0L) {
+            showJumpPageDialog()
+            return
+        }
+        lifecycleScope.launch {
+            val outlines = cachedOutlines ?: withContext(Dispatchers.IO) {
+                val raw = VeloxNative.getPdfOutlines(rustPdfId) ?: emptyArray()
+                raw.mapNotNull { line ->
+                    val parts = line.split('|', limit = 3)
+                    if (parts.size < 3) return@mapNotNull null
+                    val lvl = parts[0].toIntOrNull() ?: 0
+                    val page = parts[1].toIntOrNull() ?: -1
+                    Triple(lvl, page, parts[2])
+                }
+            }.also { cachedOutlines = it }
+
+            FloatingMenuKit.showFloatingCustom(
+                context = this@PdfViewerActivity,
+                title = "Índice del documento",
+                subtitle = if (outlines.isEmpty()) "Este PDF no incluye marcadores integrados" else "${outlines.size} secciones",
+                positiveLabel = "Copiar texto pág. ${currentPage + 1}",
+                negativeLabel = "Cerrar",
+                onPositive = { dlg ->
+                    dlg.dismiss()
+                    copyCurrentPageText()
+                }
+            ) { body, dlg ->
+                if (outlines.isEmpty()) {
+                    body.addView(TextView(this@PdfViewerActivity).apply {
+                        text = "Tip: mantén pulsado sobre cualquier palabra del PDF para seleccionar y copiar texto."
+                        setTextColor(FloatingPalette.TEXT_SECONDARY)
+                        textSize = 13.5f
+                    })
+                    return@showFloatingCustom
+                }
+                for ((lvl, pageIdx, title) in outlines) {
+                    val row = LinearLayout(this@PdfViewerActivity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        val indent = (lvl.coerceAtMost(5) * 14).dpPx()
+                        setPadding(12.dpPx() + indent, 10.dpPx(), 12.dpPx(), 10.dpPx())
+                        background = FloatingMenuKit.createInteractivePillDrawable(
+                            this@PdfViewerActivity,
+                            FloatingPalette.CHIP_BG,
+                            android.graphics.Color.TRANSPARENT,
+                            radiusDp = 12f,
+                            strokeDp = 0f
+                        )
+                        isEnabled = pageIdx in 0 until pageCount
+                        alpha = if (isEnabled) 1f else 0.5f
+                        setOnClickListener {
+                            if (pageIdx in 0 until pageCount) {
+                                dlg.dismiss()
+                                pdfView.jumpToPage(pageIdx)
+                            }
+                        }
+                    }
+                    row.addView(TextView(this@PdfViewerActivity).apply {
+                        text = title
+                        setTextColor(FloatingPalette.TEXT_PRIMARY)
+                        textSize = if (lvl == 0) 14f else 13f
+                        typeface = if (lvl == 0) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                        maxLines = 2
+                        ellipsize = TextUtils.TruncateAt.END
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                            marginEnd = 8.dpPx()
+                        }
+                    })
+                    if (pageIdx >= 0) {
+                        row.addView(TextView(this@PdfViewerActivity).apply {
+                            text = "p. ${pageIdx + 1}"
+                            setTextColor(FloatingPalette.ACCENT)
+                            textSize = 12f
+                            typeface = Typeface.DEFAULT_BOLD
+                        })
+                    }
+                    body.addView(row, LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = 5.dpPx() })
+                }
+            }
         }
     }
 

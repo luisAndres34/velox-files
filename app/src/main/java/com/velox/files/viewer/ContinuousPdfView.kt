@@ -76,6 +76,25 @@ class ContinuousPdfView(context: Context) : View(context) {
     private var bottomMarginPx = 8f * density
 
     var onSingleTap: (() -> Unit)? = null
+    var onLongPressPagePoint: ((pageIndex: Int, ptX: Float, ptY: Float) -> Unit)? = null
+    var onDragSelectionHandle: ((pageIndex: Int, isEndHandle: Boolean, ptX: Float, ptY: Float) -> Unit)? = null
+    var onSelectionCleared: (() -> Unit)? = null
+
+    // Interactive PDF text selection state
+    private var selPage: Int = -1
+    private var selRects: FloatArray = FloatArray(0)
+    private var draggingHandle: Int = 0 // 0=none, 1=start, 2=end
+    private var startHandleScreenX: Float = -1000f
+    private var startHandleScreenY: Float = -1000f
+    private var endHandleScreenX: Float = -1000f
+    private var endHandleScreenY: Float = -1000f
+    private val selFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x5538BDF8 }
+    private val selHandlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF38BDF8.toInt() }
+    private val selHandleStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFFFFFFFF.toInt()
+        style = Paint.Style.STROKE
+        strokeWidth = 1.6f * density
+    }
 
     // Document geometry (PDF points)
     private var pageCount: Int = 0
@@ -219,8 +238,19 @@ class ContinuousPdfView(context: Context) : View(context) {
             }
 
             override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                if (selPage >= 0) {
+                    clearSelection(notify = true)
+                    return true
+                }
                 onSingleTap?.invoke()
                 return true
+            }
+
+            override fun onLongPress(e: MotionEvent) {
+                if (pageCount == 0) return
+                val hit = screenToPagePoint(e.x, e.y) ?: return
+                performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                onLongPressPagePoint?.invoke(hit.first, hit.second, hit.third)
             }
 
             override fun onDoubleTap(e: MotionEvent): Boolean {
@@ -293,6 +323,54 @@ class ContinuousPdfView(context: Context) : View(context) {
         highlightCache.clear()
         highlightPending.clear()
         invalidate()
+    }
+
+    fun setSelection(pageIndex: Int, flatRects: FloatArray) {
+        selPage = if (flatRects.size >= 4) pageIndex else -1
+        selRects = if (flatRects.size >= 4) flatRects else FloatArray(0)
+        invalidate()
+    }
+
+    fun clearSelection(notify: Boolean = false) {
+        if (selPage >= 0 || selRects.isNotEmpty()) {
+            selPage = -1
+            selRects = FloatArray(0)
+            draggingHandle = 0
+            invalidate()
+            if (notify) onSelectionCleared?.invoke()
+        }
+    }
+
+    fun hasSelection(): Boolean = selPage >= 0 && selRects.size >= 4
+
+    private fun screenToPagePoint(sx: Float, sy: Float): Triple<Int, Float, Float>? {
+        if (pageCount == 0 || scalePxPerPt <= 0f) return null
+        val originX = docOriginX(scalePxPerPt)
+        val (firstVis, lastVis) = visiblePageRange()
+        for (p in firstVis..lastVis) {
+            val pxLeft = originX + pageLeftPt(p) * scalePxPerPt - scrollX
+            val pxTop = topMarginPx + pageYOffsets[p] * scalePxPerPt - scrollY
+            val pxRight = pxLeft + pageWidths[p] * scalePxPerPt
+            val pxBottom = pxTop + pageHeights[p] * scalePxPerPt
+            if (sx >= pxLeft - 16f * density && sx <= pxRight + 16f * density &&
+                sy >= pxTop - 16f * density && sy <= pxBottom + 16f * density
+            ) {
+                val ptX = ((sx - pxLeft) / scalePxPerPt).coerceIn(0f, pageWidths[p])
+                val ptY = ((sy - pxTop) / scalePxPerPt).coerceIn(0f, pageHeights[p])
+                return Triple(p, ptX, ptY)
+            }
+        }
+        return null
+    }
+
+    private fun screenToSpecificPagePoint(pageIndex: Int, sx: Float, sy: Float): Pair<Float, Float>? {
+        if (pageIndex !in 0 until pageCount || scalePxPerPt <= 0f) return null
+        val originX = docOriginX(scalePxPerPt)
+        val pxLeft = originX + pageLeftPt(pageIndex) * scalePxPerPt - scrollX
+        val pxTop = topMarginPx + pageYOffsets[pageIndex] * scalePxPerPt - scrollY
+        val ptX = ((sx - pxLeft) / scalePxPerPt).coerceIn(0f, pageWidths[pageIndex])
+        val ptY = ((sy - pxTop) / scalePxPerPt).coerceIn(0f, pageHeights[pageIndex])
+        return ptX to ptY
     }
 
     fun getCurrentPage(): Int = currentPrimaryPage
@@ -524,6 +602,41 @@ class ContinuousPdfView(context: Context) : View(context) {
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (selPage >= 0 && selRects.size >= 4) {
+            val touchRad = 28f * density
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    val dStart = kotlin.math.hypot(
+                        (event.x - startHandleScreenX).toDouble(),
+                        (event.y - startHandleScreenY).toDouble()
+                    ).toFloat()
+                    val dEnd = kotlin.math.hypot(
+                        (event.x - endHandleScreenX).toDouble(),
+                        (event.y - endHandleScreenY).toDouble()
+                    ).toFloat()
+                    if (dStart <= touchRad || dEnd <= touchRad) {
+                        draggingHandle = if (dStart <= dEnd) 1 else 2
+                        scroller.forceFinished(true)
+                        return true
+                    }
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (draggingHandle != 0) {
+                        val pt = screenToSpecificPagePoint(selPage, event.x, event.y)
+                        if (pt != null) {
+                            onDragSelectionHandle?.invoke(selPage, draggingHandle == 2, pt.first, pt.second)
+                        }
+                        return true
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (draggingHandle != 0) {
+                        draggingHandle = 0
+                        return true
+                    }
+                }
+            }
+        }
         scaleDetector.onTouchEvent(event)
         if (!scaleDetector.isInProgress) {
             gestureDetector.onTouchEvent(event)
@@ -684,6 +797,38 @@ class ContinuousPdfView(context: Context) : View(context) {
                         i += 5
                     }
                 }
+            }
+
+            // Draw interactive text selection highlight & drag handles
+            if (p == selPage && selRects.size >= 4) {
+                var si = 0
+                while (si + 3 < selRects.size) {
+                    val sx0 = pxLeft + selRects[si] * scalePxPerPt
+                    val sy0 = pxTop + selRects[si + 1] * scalePxPerPt
+                    val sx1 = pxLeft + selRects[si + 2] * scalePxPerPt
+                    val sy1 = pxTop + selRects[si + 3] * scalePxPerPt
+                    hlRectF.set(sx0 - 1f * density, sy0 - 1f * density, sx1 + 1f * density, sy1 + 1f * density)
+                    canvas.drawRoundRect(hlRectF, 2.5f * density, 2.5f * density, selFillPaint)
+                    si += 4
+                }
+                val hRad = 7.5f * density
+                val firstX = pxLeft + selRects[0] * scalePxPerPt
+                val firstBottom = pxTop + selRects[3] * scalePxPerPt
+                val lastIdx = selRects.size - 4
+                val lastX = pxLeft + selRects[lastIdx + 2] * scalePxPerPt
+                val lastBottom = pxTop + selRects[lastIdx + 3] * scalePxPerPt
+                startHandleScreenX = firstX
+                startHandleScreenY = firstBottom + hRad
+                endHandleScreenX = lastX
+                endHandleScreenY = lastBottom + hRad
+
+                canvas.drawLine(firstX, pxTop + selRects[1] * scalePxPerPt, firstX, firstBottom, selHandlePaint)
+                canvas.drawCircle(startHandleScreenX, startHandleScreenY, hRad, selHandlePaint)
+                canvas.drawCircle(startHandleScreenX, startHandleScreenY, hRad, selHandleStroke)
+
+                canvas.drawLine(lastX, pxTop + selRects[lastIdx + 1] * scalePxPerPt, lastX, lastBottom, selHandlePaint)
+                canvas.drawCircle(endHandleScreenX, endHandleScreenY, hRad, selHandlePaint)
+                canvas.drawCircle(endHandleScreenX, endHandleScreenY, hRad, selHandleStroke)
             }
 
             dstRectF.set(pxLeft, pxTop, pxRight, pxBottom)

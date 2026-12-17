@@ -739,6 +739,347 @@ impl PdfDocumentHandle {
         }
         out
     }
+
+    /// Lazily extracts & caches the reading-order `PageTextIndex` for `page_index`.
+    pub fn get_or_extract_page_text(&self, page_index: usize) -> Option<Arc<PageTextIndex>> {
+        if page_index >= self.page_count {
+            return None;
+        }
+        if let Some(existing) = self.text_pages.read().get(page_index).and_then(|o| o.clone()) {
+            return Some(existing);
+        }
+        let page = self.search_pdf.pages().get(page_index)?;
+        let interp_cache = InterpreterCache::new();
+        let extracted = Arc::new(extract_page_text_with_cache(page, &interp_cache));
+        let mut guard = self.text_pages.write();
+        if page_index < guard.len() {
+            if guard[page_index].is_none() {
+                guard[page_index] = Some(Arc::clone(&extracted));
+            }
+        }
+        Some(extracted)
+    }
+
+    pub fn get_page_plain_text(&self, page_index: usize) -> String {
+        self.get_or_extract_page_text(page_index)
+            .map(|t| t.display_text.clone())
+            .unwrap_or_default()
+    }
+
+    /// Hit-tests `(pt_x, pt_y)` (in PDF display points, top-left origin) to the closest character index.
+    pub fn hit_test_char(&self, page_index: usize, pt_x: f32, pt_y: f32) -> Option<usize> {
+        let idx = self.get_or_extract_page_text(page_index)?;
+        if idx.char_rects.is_empty() {
+            return None;
+        }
+        let mut best_i: Option<usize> = None;
+        let mut best_dist = f32::MAX;
+        for (i, r) in idx.char_rects.iter().enumerate() {
+            if r[2] <= r[0] && r[3] <= r[1] {
+                continue;
+            }
+            let dx = if pt_x < r[0] {
+                r[0] - pt_x
+            } else if pt_x > r[2] {
+                pt_x - r[2]
+            } else {
+                0.0
+            };
+            let dy = if pt_y < r[1] {
+                r[1] - pt_y
+            } else if pt_y > r[3] {
+                pt_y - r[3]
+            } else {
+                0.0
+            };
+            // Weight vertical distance slightly higher so dragging along a line stays anchored
+            let d = dx * dx + (dy * 1.6) * (dy * 1.6);
+            if d < best_dist {
+                best_dist = d;
+                best_i = Some(i);
+            }
+        }
+        if best_dist <= 36.0 * 36.0 {
+            best_i
+        } else {
+            None
+        }
+    }
+
+    /// Hit-tests `(pt_x, pt_y)` and expands to the surrounding word `[start_char, end_char)` (exclusive).
+    pub fn hit_test_word(&self, page_index: usize, pt_x: f32, pt_y: f32) -> Option<(usize, usize)> {
+        let idx = self.get_or_extract_page_text(page_index)?;
+        let hit = self.hit_test_char(page_index, pt_x, pt_y)?;
+        let n = idx.char_rects.len();
+        if hit >= n {
+            return None;
+        }
+        let is_word_char = |ci: usize| -> bool {
+            let b0 = *idx.char_byte_offsets.get(ci).unwrap_or(&0);
+            let b1 = *idx.char_byte_offsets.get(ci + 1).unwrap_or(&b0);
+            idx.display_text
+                .get(b0..b1)
+                .and_then(|s| s.chars().next())
+                .map(|c| !c.is_whitespace())
+                .unwrap_or(false)
+        };
+        let mut start = hit;
+        let mut end = hit + 1;
+        if is_word_char(hit) {
+            while start > 0 && is_word_char(start - 1) {
+                start -= 1;
+            }
+            while end < n && is_word_char(end) {
+                end += 1;
+            }
+        }
+        Some((start, end))
+    }
+
+    /// Returns `(selected_unicode_text, merged_line_rects)` for `[start_char, end_char)` on `page_index`.
+    pub fn select_text_range(
+        &self,
+        page_index: usize,
+        start_char: usize,
+        end_char: usize,
+    ) -> Option<(String, Vec<[f32; 4]>)> {
+        let idx = self.get_or_extract_page_text(page_index)?;
+        let n = idx.char_rects.len();
+        if n == 0 {
+            return None;
+        }
+        let lo = start_char.min(end_char).min(n.saturating_sub(1));
+        let hi = start_char.max(end_char).clamp(lo + 1, n);
+        let b0 = *idx.char_byte_offsets.get(lo).unwrap_or(&0);
+        let b1 = *idx
+            .char_byte_offsets
+            .get(hi)
+            .unwrap_or(&idx.display_text.len());
+        let text = idx.display_text.get(b0..b1)?.to_string();
+        let rects = crate::pdf_search::merge_char_rects_by_line(&idx.char_rects[lo..hi]);
+        Some((text, rects))
+    }
+
+    /// Extracts PDF Outlines / Bookmarks (Table of Contents) with resolved 0-based page indices.
+    pub fn get_outlines(&self) -> Vec<(u32, i32, String)> {
+        use hayro::hayro_syntax::object::{
+            Array, Dict, MaybeRef, Name, ObjRef, Object, ObjectIdentifier, String as PdfString,
+        };
+        use std::collections::{HashMap, HashSet};
+
+        let xref = self.search_pdf.xref();
+        let Some(catalog) = xref.get::<Dict<'_>>(xref.root_id()) else {
+            return Vec::new();
+        };
+        let Some(outlines_dict) = catalog.get::<Dict<'_>>(b"Outlines".as_slice()) else {
+            return Vec::new();
+        };
+
+        fn get_dict_ref(dict: &Dict<'_>, key: &[u8]) -> Option<ObjRef> {
+            match dict.get_raw::<Object<'_>>(key) {
+                Some(MaybeRef::Ref(r)) => Some(r),
+                _ => None,
+            }
+        }
+
+        // Map every Page ObjectIdentifier -> 0-based page index
+        let mut page_map: HashMap<ObjectIdentifier, i32> = HashMap::with_capacity(self.page_count);
+        fn collect_pages(
+            xref: &hayro::hayro_syntax::xref::XRef,
+            node_id: ObjectIdentifier,
+            out: &mut HashMap<ObjectIdentifier, i32>,
+            next_idx: &mut i32,
+            visited: &mut HashSet<ObjectIdentifier>,
+            depth: usize,
+        ) {
+            if depth > 64 || !visited.insert(node_id) {
+                return;
+            }
+            let Some(dict) = xref.get::<Dict<'_>>(node_id) else {
+                return;
+            };
+            let is_pages = dict
+                .get::<Name<'_>>(b"Type".as_slice())
+                .map(|n| n.as_ref() == b"Pages")
+                .unwrap_or(false)
+                || dict.contains_key(b"Kids".as_slice());
+            if is_pages {
+                if let Some(kids) = dict.get::<Array<'_>>(b"Kids".as_slice()) {
+                    for kid_obj in kids.raw_iter() {
+                        if let MaybeRef::Ref(r) = kid_obj {
+                            collect_pages(xref, r.into(), out, next_idx, visited, depth + 1);
+                        }
+                    }
+                }
+            } else {
+                out.insert(node_id, *next_idx);
+                *next_idx += 1;
+            }
+        }
+        if let Some(pages_ref) = get_dict_ref(&catalog, b"Pages".as_slice()) {
+            let mut next_idx = 0i32;
+            let mut p_vis = HashSet::new();
+            collect_pages(xref, pages_ref.into(), &mut page_map, &mut next_idx, &mut p_vis, 0);
+        }
+
+        let resolve_dest_array = |arr: &Array<'_>| -> i32 {
+            if let Some(MaybeRef::Ref(r)) = arr.raw_iter().next() {
+                let oid: ObjectIdentifier = r.into();
+                if let Some(&idx) = page_map.get(&oid) {
+                    return idx;
+                }
+            }
+            -1
+        };
+
+        let resolve_named_dest = |name_bytes: &[u8]| -> i32 {
+            // 1. Legacy Catalog /Dests dictionary
+            if let Some(dests_dict) = catalog.get::<Dict<'_>>(b"Dests".as_slice()) {
+                if let Some(arr) = dests_dict.get::<Array<'_>>(name_bytes) {
+                    return resolve_dest_array(&arr);
+                }
+                if let Some(d) = dests_dict.get::<Dict<'_>>(name_bytes) {
+                    if let Some(arr) = d.get::<Array<'_>>(b"D".as_slice()) {
+                        return resolve_dest_array(&arr);
+                    }
+                }
+            }
+            // 2. Modern Catalog /Names -> /Dests name tree
+            fn search_name_tree<'a>(
+                node: &Dict<'a>,
+                needle: &[u8],
+                depth: usize,
+            ) -> Option<Array<'a>> {
+                if depth > 32 {
+                    return None;
+                }
+                if let Some(names) = node.get::<Array<'a>>(b"Names".as_slice()) {
+                    let mut iter = names.iter::<Object<'a>>();
+                    while let (Some(k), Some(v)) = (iter.next(), iter.next()) {
+                        let matched = match k {
+                            Object::String(s) => s.as_ref() == needle,
+                            Object::Name(n) => n.as_ref() == needle,
+                            _ => false,
+                        };
+                        if matched {
+                            match v {
+                                Object::Array(a) => return Some(a),
+                                Object::Dict(d) => {
+                                    if let Some(a) = d.get::<Array<'a>>(b"D".as_slice()) {
+                                        return Some(a);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                if let Some(kids) = node.get::<Array<'a>>(b"Kids".as_slice()) {
+                    for kid in kids.iter::<Dict<'a>>() {
+                        if let Some(found) = search_name_tree(&kid, needle, depth + 1) {
+                            return Some(found);
+                        }
+                    }
+                }
+                None
+            }
+            if let Some(names_dict) = catalog.get::<Dict<'_>>(b"Names".as_slice()) {
+                if let Some(dests_tree) = names_dict.get::<Dict<'_>>(b"Dests".as_slice()) {
+                    if let Some(arr) = search_name_tree(&dests_tree, name_bytes, 0) {
+                        return resolve_dest_array(&arr);
+                    }
+                }
+            }
+            -1
+        };
+
+        let resolve_item_page = |item: &Dict<'_>| -> i32 {
+            // Direct /Dest
+            if let Some(arr) = item.get::<Array<'_>>(b"Dest".as_slice()) {
+                let p = resolve_dest_array(&arr);
+                if p >= 0 {
+                    return p;
+                }
+            } else if let Some(s) = item.get::<PdfString<'_>>(b"Dest".as_slice()) {
+                let p = resolve_named_dest(s.as_ref());
+                if p >= 0 {
+                    return p;
+                }
+            } else if let Some(n) = item.get::<Name<'_>>(b"Dest".as_slice()) {
+                let p = resolve_named_dest(n.as_ref());
+                if p >= 0 {
+                    return p;
+                }
+            }
+            // Action /A -> /S /GoTo -> /D
+            if let Some(act) = item.get::<Dict<'_>>(b"A".as_slice()) {
+                if let Some(arr) = act.get::<Array<'_>>(b"D".as_slice()) {
+                    let p = resolve_dest_array(&arr);
+                    if p >= 0 {
+                        return p;
+                    }
+                } else if let Some(s) = act.get::<PdfString<'_>>(b"D".as_slice()) {
+                    let p = resolve_named_dest(s.as_ref());
+                    if p >= 0 {
+                        return p;
+                    }
+                } else if let Some(n) = act.get::<Name<'_>>(b"D".as_slice()) {
+                    let p = resolve_named_dest(n.as_ref());
+                    if p >= 0 {
+                        return p;
+                    }
+                }
+            }
+            -1
+        };
+
+        let mut results: Vec<(u32, i32, String)> = Vec::new();
+        let mut visited: HashSet<ObjectIdentifier> = HashSet::new();
+
+        fn walk_outline(
+            xref: &hayro::hayro_syntax::xref::XRef,
+            start_ref: ObjRef,
+            level: u32,
+            resolve_page: &dyn Fn(&Dict<'_>) -> i32,
+            results: &mut Vec<(u32, i32, String)>,
+            visited: &mut HashSet<ObjectIdentifier>,
+        ) {
+            if level > 12 || results.len() >= 2000 {
+                return;
+            }
+            let mut cur_opt = Some(start_ref);
+            while let Some(cur_ref) = cur_opt {
+                if results.len() >= 2000 {
+                    break;
+                }
+                let oid: ObjectIdentifier = cur_ref.into();
+                if !visited.insert(oid) {
+                    break;
+                }
+                let Some(item) = xref.get::<Dict<'_>>(oid) else {
+                    break;
+                };
+                if let Some(title_raw) = item.get::<PdfString<'_>>(b"Title".as_slice()) {
+                    if let Some(title) = crate::pdf_search::decode_pdf_text_string(title_raw.as_ref()) {
+                        let clean = title.replace(['\r', '\n', '|'], " ").trim().to_string();
+                        if !clean.is_empty() {
+                            let page_idx = resolve_page(&item);
+                            results.push((level, page_idx, clean));
+                        }
+                    }
+                }
+                if let Some(first_child) = get_dict_ref(&item, b"First".as_slice()) {
+                    walk_outline(xref, first_child, level + 1, resolve_page, results, visited);
+                }
+                cur_opt = get_dict_ref(&item, b"Next".as_slice());
+            }
+        }
+
+        if let Some(first_top) = get_dict_ref(&outlines_dict, b"First".as_slice()) {
+            walk_outline(xref, first_top, 0, &resolve_item_page, &mut results, &mut visited);
+        }
+        results
+    }
 }
 
 impl Drop for PdfDocumentHandle {

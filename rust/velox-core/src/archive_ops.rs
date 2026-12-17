@@ -34,6 +34,7 @@ pub struct ArchiveEntryInfo {
     pub size: u64,
     pub compressed_size: u64,
     pub is_dir: bool,
+    pub encrypted: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,11 +185,13 @@ fn validate_and_collect_zip_entries<R: Read + Seek>(
             continue;
         }
         let is_dir = name.ends_with('/');
+        let encrypted = entry.encrypted();
         out.push(ArchiveEntryInfo {
             name,
             size,
             compressed_size,
             is_dir,
+            encrypted,
         });
     }
     Ok(out)
@@ -211,8 +214,22 @@ fn matches_prefixes(entry_name: &str, prefixes: &[String]) -> bool {
     false
 }
 
-/// Lists all entries in a ZIP, TAR.GZ, TAR, or 7z archive safely.
+fn is_sevenz_password_err(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    low.contains("password") || low.contains("decrypt") || low.contains("aes") || low.contains("cipher")
+}
+
+/// Lists all entries in a ZIP, TAR.GZ, TAR, or 7z archive safely (supports encrypted 7z headers).
 pub fn list_archive_entries(archive_path: &str) -> io::Result<Vec<ArchiveEntryInfo>> {
+    list_archive_entries_with_password(archive_path, "")
+}
+
+/// Lists entries in a ZIP, TAR.GZ, TAR, or 7z archive using an optional `password`.
+/// Returns `ErrorKind::PermissionDenied` ("PASSWORD_REQUIRED") when a 7z header is encrypted and password is missing/wrong.
+pub fn list_archive_entries_with_password(
+    archive_path: &str,
+    password: &str,
+) -> io::Result<Vec<ArchiveEntryInfo>> {
     match detect_archive_kind(archive_path) {
         ArchiveKind::Zip => {
             let file = BufReader::with_capacity(64 * 1024, File::open(archive_path)?);
@@ -245,6 +262,7 @@ pub fn list_archive_entries(archive_path: &str) -> io::Result<Vec<ArchiveEntryIn
                     size: entry.size(),
                     compressed_size: entry.size(),
                     is_dir,
+                    encrypted: false,
                 });
             }
             Ok(out)
@@ -273,16 +291,25 @@ pub fn list_archive_entries(archive_path: &str) -> io::Result<Vec<ArchiveEntryIn
                     size: entry.size(),
                     compressed_size: entry.size(),
                     is_dir,
+                    encrypted: false,
                 });
             }
             Ok(out)
         }
         ArchiveKind::SevenZ => {
-            let mut reader = sevenz_rust2::ArchiveReader::open(
-                archive_path,
-                sevenz_rust2::Password::empty(),
-            )
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+            let pw = if password.is_empty() {
+                sevenz_rust2::Password::empty()
+            } else {
+                sevenz_rust2::Password::from(password)
+            };
+            let mut reader = sevenz_rust2::ArchiveReader::open(archive_path, pw).map_err(|e| {
+                let msg = e.to_string();
+                if is_sevenz_password_err(&msg) {
+                    io::Error::new(io::ErrorKind::PermissionDenied, "PASSWORD_REQUIRED")
+                } else {
+                    io::Error::new(io::ErrorKind::InvalidData, msg)
+                }
+            })?;
             let archive = reader.archive();
             if archive.files.len() > MAX_ARCHIVE_ENTRIES {
                 return Err(io::Error::new(
@@ -290,6 +317,11 @@ pub fn list_archive_entries(archive_path: &str) -> io::Result<Vec<ArchiveEntryIn
                     "7z archive exceeds entry count limit",
                 ));
             }
+            let has_aes_folder = archive.blocks.iter().any(|b| {
+                b.coders
+                    .iter()
+                    .any(|c| c.encoder_method_id() == sevenz_rust2::EncoderMethod::ID_AES256_SHA256)
+            });
             let mut out = Vec::with_capacity(archive.files.len());
             for entry in &archive.files {
                 let name = normalize_entry_name(entry.name());
@@ -306,6 +338,7 @@ pub fn list_archive_entries(archive_path: &str) -> io::Result<Vec<ArchiveEntryIn
                     size: entry.size(),
                     compressed_size: entry.size(),
                     is_dir,
+                    encrypted: !is_dir && has_aes_folder,
                 });
             }
             let _ = &mut reader;
@@ -346,6 +379,31 @@ pub fn extract_archive_entries_with_progress(
     inner_prefixes: &[String],
     strip_prefix: Option<&str>,
     dest_dir: &str,
+    cancel: &AtomicBool,
+    bytes_progress: Option<&AtomicU64>,
+    files_progress: Option<&AtomicU64>,
+) -> io::Result<(u64, u64)> {
+    extract_archive_entries_with_password(
+        archive_path,
+        inner_prefixes,
+        strip_prefix,
+        dest_dir,
+        "",
+        cancel,
+        bytes_progress,
+        files_progress,
+    )
+}
+
+/// Password-aware extraction with anti-Zip Bomb guardrails and live atomic byte/file progress.
+/// Returns `ErrorKind::PermissionDenied` ("PASSWORD_REQUIRED") when a ZIP/7z requires or rejects password.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_archive_entries_with_password(
+    archive_path: &str,
+    inner_prefixes: &[String],
+    strip_prefix: Option<&str>,
+    dest_dir: &str,
+    password: &str,
     cancel: &AtomicBool,
     bytes_progress: Option<&AtomicU64>,
     files_progress: Option<&AtomicU64>,
@@ -397,10 +455,12 @@ pub fn extract_archive_entries_with_progress(
                 if cancel.load(Ordering::Acquire) {
                     return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
                 }
-                let mut entry = archive
-                    .by_index(i)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-                let norm_name = decode_zip_raw_name(entry.name_raw());
+                let (norm_name, is_encrypted) = {
+                    let raw = archive
+                        .by_index_raw(i)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                    (decode_zip_raw_name(raw.name_raw()), raw.encrypted())
+                };
                 let Some(target) = compute_target(&norm_name)? else {
                     continue;
                 };
@@ -408,6 +468,25 @@ pub fn extract_archive_entries_with_progress(
                     fs::create_dir_all(&target)?;
                     continue;
                 }
+                if is_encrypted && password.is_empty() {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "PASSWORD_REQUIRED"));
+                }
+                let mut entry = if is_encrypted {
+                    archive.by_index_decrypt(i, password.as_bytes()).map_err(|e| match e {
+                        zip::result::ZipError::InvalidPassword
+                        | zip::result::ZipError::UnsupportedArchive(_) => {
+                            io::Error::new(io::ErrorKind::PermissionDenied, "PASSWORD_REQUIRED")
+                        }
+                        other => io::Error::new(io::ErrorKind::InvalidData, other.to_string()),
+                    })?
+                } else {
+                    archive.by_index(i).map_err(|e| match e {
+                        zip::result::ZipError::InvalidPassword => {
+                            io::Error::new(io::ErrorKind::PermissionDenied, "PASSWORD_REQUIRED")
+                        }
+                        other => io::Error::new(io::ErrorKind::InvalidData, other.to_string()),
+                    })?
+                };
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent)?;
                 }
@@ -419,7 +498,20 @@ pub fn extract_archive_entries_with_progress(
                         let _ = fs::remove_file(&target);
                         return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
                     }
-                    let n = entry.read(&mut buf)?;
+                    let n = match entry.read(&mut buf) {
+                        Ok(n) => n,
+                        Err(e) => {
+                            drop(out_file);
+                            let _ = fs::remove_file(&target);
+                            if is_encrypted {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::PermissionDenied,
+                                    "PASSWORD_REQUIRED",
+                                ));
+                            }
+                            return Err(e);
+                        }
+                    };
                     if n == 0 {
                         break;
                     }
@@ -431,6 +523,8 @@ pub fn extract_archive_entries_with_progress(
                     if entry_written > MAX_SINGLE_UNCOMPRESSED
                         || bytes_done > MAX_TOTAL_UNCOMPRESSED
                     {
+                        drop(out_file);
+                        let _ = fs::remove_file(&target);
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "Decompressed stream exceeded safety budget",
@@ -491,6 +585,8 @@ pub fn extract_archive_entries_with_progress(
                     if entry_written > MAX_SINGLE_UNCOMPRESSED
                         || bytes_done > MAX_TOTAL_UNCOMPRESSED
                     {
+                        drop(out_file);
+                        let _ = fs::remove_file(&target);
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "Decompressed stream exceeded safety budget",
@@ -507,11 +603,28 @@ pub fn extract_archive_entries_with_progress(
             Ok((files_done, bytes_done))
         }
         ArchiveKind::SevenZ => {
-            let mut reader = sevenz_rust2::ArchiveReader::open(
-                archive_path,
-                sevenz_rust2::Password::empty(),
-            )
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+            let pw = if password.is_empty() {
+                sevenz_rust2::Password::empty()
+            } else {
+                sevenz_rust2::Password::from(password)
+            };
+            let mut reader = sevenz_rust2::ArchiveReader::open(archive_path, pw).map_err(|e| {
+                let msg = e.to_string();
+                if is_sevenz_password_err(&msg) {
+                    io::Error::new(io::ErrorKind::PermissionDenied, "PASSWORD_REQUIRED")
+                } else {
+                    io::Error::new(io::ErrorKind::InvalidData, msg)
+                }
+            })?;
+
+            let has_aes = reader.archive().blocks.iter().any(|b| {
+                b.coders
+                    .iter()
+                    .any(|c| c.encoder_method_id() == sevenz_rust2::EncoderMethod::ID_AES256_SHA256)
+            });
+            if has_aes && password.is_empty() {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "PASSWORD_REQUIRED"));
+            }
 
             reader
                 .for_each_entries(|entry, data_reader| {
@@ -552,6 +665,8 @@ pub fn extract_archive_entries_with_progress(
                         if entry_written > MAX_SINGLE_UNCOMPRESSED
                             || bytes_done > MAX_TOTAL_UNCOMPRESSED
                         {
+                            drop(out_file);
+                            let _ = fs::remove_file(&target);
                             return Err(sevenz_rust2::Error::Other(
                                 "Decompressed stream exceeded safety budget".into(),
                             ));
@@ -565,11 +680,224 @@ pub fn extract_archive_entries_with_progress(
                     }
                     Ok(true)
                 })
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                .map_err(|e| {
+                    let msg = e.to_string();
+                    if has_aes || is_sevenz_password_err(&msg) {
+                        io::Error::new(io::ErrorKind::PermissionDenied, "PASSWORD_REQUIRED")
+                    } else {
+                        io::Error::new(io::ErrorKind::InvalidData, msg)
+                    }
+                })?;
             if cancel.load(Ordering::Acquire) {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
             }
             Ok((files_done, bytes_done))
+        }
+    }
+}
+
+/// Extracts a SINGLE entry from a ZIP, TAR.GZ, TAR, or 7z directly into `dest_file`
+/// for instant direct preview in Velox viewers without extracting the whole archive.
+pub fn extract_single_entry_to_file(
+    archive_path: &str,
+    inner_path: &str,
+    dest_file: &str,
+    password: &str,
+    cancel: &AtomicBool,
+) -> io::Result<u64> {
+    let want = normalize_entry_name(inner_path);
+    let _ = validate_entry_path(&want)?;
+    let dst = Path::new(dest_file);
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut buf = vec![0u8; 64 * 1024];
+    let kind = detect_archive_kind(archive_path);
+    match kind {
+        ArchiveKind::Zip => {
+            let file = BufReader::with_capacity(64 * 1024, File::open(archive_path)?);
+            let mut archive = ZipArchive::new(file)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+            check_zip_guards(&mut archive)?;
+
+            for i in 0..archive.len() {
+                let (norm_name, is_encrypted) = {
+                    let raw = archive
+                        .by_index_raw(i)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                    (decode_zip_raw_name(raw.name_raw()), raw.encrypted())
+                };
+                if norm_name != want {
+                    continue;
+                }
+                if is_encrypted && password.is_empty() {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "PASSWORD_REQUIRED"));
+                }
+                let mut entry = if is_encrypted {
+                    archive.by_index_decrypt(i, password.as_bytes()).map_err(|e| match e {
+                        zip::result::ZipError::InvalidPassword
+                        | zip::result::ZipError::UnsupportedArchive(_) => {
+                            io::Error::new(io::ErrorKind::PermissionDenied, "PASSWORD_REQUIRED")
+                        }
+                        other => io::Error::new(io::ErrorKind::InvalidData, other.to_string()),
+                    })?
+                } else {
+                    archive
+                        .by_index(i)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
+                };
+                let mut out_file = BufWriter::with_capacity(64 * 1024, File::create(dst)?);
+                let mut written = 0u64;
+                loop {
+                    if cancel.load(Ordering::Acquire) {
+                        drop(out_file);
+                        let _ = fs::remove_file(dst);
+                        return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
+                    }
+                    let n = match entry.read(&mut buf) {
+                        Ok(n) => n,
+                        Err(e) => {
+                            drop(out_file);
+                            let _ = fs::remove_file(dst);
+                            if is_encrypted {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::PermissionDenied,
+                                    "PASSWORD_REQUIRED",
+                                ));
+                            }
+                            return Err(e);
+                        }
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    written = written.saturating_add(n as u64);
+                    if written > MAX_SINGLE_UNCOMPRESSED {
+                        drop(out_file);
+                        let _ = fs::remove_file(dst);
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Entry exceeded safe uncompressed budget",
+                        ));
+                    }
+                    out_file.write_all(&buf[..n])?;
+                }
+                out_file.flush()?;
+                return Ok(written);
+            }
+            Err(io::Error::new(io::ErrorKind::NotFound, "Entry not found"))
+        }
+        ArchiveKind::TarGz | ArchiveKind::Tar => {
+            let file = BufReader::with_capacity(64 * 1024, File::open(archive_path)?);
+            let reader: Box<dyn Read> = if kind == ArchiveKind::TarGz {
+                Box::new(GzDecoder::new(file))
+            } else {
+                Box::new(file)
+            };
+            let mut tar = tar::Archive::new(reader);
+            for entry_res in tar.entries()? {
+                let mut entry = entry_res?;
+                let raw = normalize_entry_name(&entry.path()?.to_string_lossy());
+                if raw != want {
+                    continue;
+                }
+                let mut out_file = BufWriter::with_capacity(64 * 1024, File::create(dst)?);
+                let mut written = 0u64;
+                loop {
+                    if cancel.load(Ordering::Acquire) {
+                        drop(out_file);
+                        let _ = fs::remove_file(dst);
+                        return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
+                    }
+                    let n = entry.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    written = written.saturating_add(n as u64);
+                    if written > MAX_SINGLE_UNCOMPRESSED {
+                        drop(out_file);
+                        let _ = fs::remove_file(dst);
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Entry exceeded safe uncompressed budget",
+                        ));
+                    }
+                    out_file.write_all(&buf[..n])?;
+                }
+                out_file.flush()?;
+                return Ok(written);
+            }
+            Err(io::Error::new(io::ErrorKind::NotFound, "Entry not found"))
+        }
+        ArchiveKind::SevenZ => {
+            let pw = if password.is_empty() {
+                sevenz_rust2::Password::empty()
+            } else {
+                sevenz_rust2::Password::from(password)
+            };
+            let mut reader = sevenz_rust2::ArchiveReader::open(archive_path, pw).map_err(|e| {
+                let msg = e.to_string();
+                if is_sevenz_password_err(&msg) {
+                    io::Error::new(io::ErrorKind::PermissionDenied, "PASSWORD_REQUIRED")
+                } else {
+                    io::Error::new(io::ErrorKind::InvalidData, msg)
+                }
+            })?;
+            let has_aes = reader.archive().blocks.iter().any(|b| {
+                b.coders
+                    .iter()
+                    .any(|c| c.encoder_method_id() == sevenz_rust2::EncoderMethod::ID_AES256_SHA256)
+            });
+            if has_aes && password.is_empty() {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "PASSWORD_REQUIRED"));
+            }
+
+            let mut found = false;
+            let mut written = 0u64;
+            reader
+                .for_each_entries(|entry, data_reader| {
+                    if cancel.load(Ordering::Acquire) {
+                        return Ok(false);
+                    }
+                    let norm = normalize_entry_name(entry.name());
+                    if norm != want {
+                        let _ = io::copy(data_reader, &mut io::sink());
+                        return Ok(true);
+                    }
+                    let mut out_file = BufWriter::with_capacity(64 * 1024, File::create(dst)?);
+                    loop {
+                        let n = data_reader.read(&mut buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        written = written.saturating_add(n as u64);
+                        if written > MAX_SINGLE_UNCOMPRESSED {
+                            drop(out_file);
+                            let _ = fs::remove_file(dst);
+                            return Err(sevenz_rust2::Error::Other(
+                                "Entry exceeded safe uncompressed budget".into(),
+                            ));
+                        }
+                        out_file.write_all(&buf[..n])?;
+                    }
+                    out_file.flush()?;
+                    found = true;
+                    Ok(false) // stop early once extracted!
+                })
+                .map_err(|e| {
+                    let msg = e.to_string();
+                    if has_aes || is_sevenz_password_err(&msg) {
+                        io::Error::new(io::ErrorKind::PermissionDenied, "PASSWORD_REQUIRED")
+                    } else {
+                        io::Error::new(io::ErrorKind::InvalidData, msg)
+                    }
+                })?;
+            if found {
+                Ok(written)
+            } else {
+                Err(io::Error::new(io::ErrorKind::NotFound, "Entry not found"))
+            }
         }
     }
 }
@@ -676,14 +1004,51 @@ pub fn compress_paths_with_progress(
     bytes_progress: Option<&AtomicU64>,
     files_progress: Option<&AtomicU64>,
 ) -> io::Result<(u64, u64)> {
+    compress_paths_with_password(
+        src_paths,
+        dest_path,
+        format,
+        level,
+        "",
+        cancel,
+        bytes_progress,
+        files_progress,
+    )
+}
+
+/// Password-aware compression supporting AES-256 for both ZIP and 7z, plus TAR.GZ.
+#[allow(clippy::too_many_arguments)]
+pub fn compress_paths_with_password(
+    src_paths: &[String],
+    dest_path: &str,
+    format: u8,
+    level: u8,
+    password: &str,
+    cancel: &AtomicBool,
+    bytes_progress: Option<&AtomicU64>,
+    files_progress: Option<&AtomicU64>,
+) -> io::Result<(u64, u64)> {
     let res = match format {
         FMT_TAR_GZ => {
             compress_tar_gz(src_paths, dest_path, level, cancel, bytes_progress, files_progress)
         }
-        FMT_SEVEN_Z => {
-            compress_seven_z(src_paths, dest_path, cancel, bytes_progress, files_progress)
-        }
-        _ => compress_zip(src_paths, dest_path, level, cancel, bytes_progress, files_progress),
+        FMT_SEVEN_Z => compress_seven_z(
+            src_paths,
+            dest_path,
+            password,
+            cancel,
+            bytes_progress,
+            files_progress,
+        ),
+        _ => compress_zip(
+            src_paths,
+            dest_path,
+            level,
+            password,
+            cancel,
+            bytes_progress,
+            files_progress,
+        ),
     };
     if res.is_err() && cancel.load(Ordering::Acquire) {
         let _ = fs::remove_file(dest_path);
@@ -696,20 +1061,21 @@ pub fn compress_paths_to_zip(
     dest_zip: &str,
     cancel: &AtomicBool,
 ) -> io::Result<(u64, u64)> {
-    compress_zip(src_paths, dest_zip, LEVEL_NORMAL, cancel, None, None)
+    compress_zip(src_paths, dest_zip, LEVEL_NORMAL, "", cancel, None, None)
 }
 
 fn compress_zip(
     src_paths: &[String],
     dest_zip: &str,
     level: u8,
+    password: &str,
     cancel: &AtomicBool,
     bytes_progress: Option<&AtomicU64>,
     files_progress: Option<&AtomicU64>,
 ) -> io::Result<(u64, u64)> {
     let out_file = BufWriter::with_capacity(64 * 1024, File::create(dest_zip)?);
     let mut zw = ZipWriter::new(out_file);
-    let opts = match level {
+    let base_opts = match level {
         LEVEL_STORE => SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
         LEVEL_FAST => SimpleFileOptions::default()
             .compression_method(CompressionMethod::Deflated)
@@ -721,14 +1087,20 @@ fn compress_zip(
             .compression_method(CompressionMethod::Deflated)
             .compression_level(Some(6)),
     };
+    let opts = if !password.is_empty() {
+        base_opts.with_aes_encryption(zip::AesMode::Aes256, password)
+    } else {
+        base_opts
+    };
     let mut files_done = 0u64;
     let mut bytes_done = 0u64;
     let mut buf = vec![0u8; 64 * 1024];
 
     #[allow(clippy::too_many_arguments)]
-    fn add_recursive<W: Write + Seek>(
+    fn add_recursive<'a, W: Write + Seek>(
         zw: &mut ZipWriter<W>,
-        opts: SimpleFileOptions,
+        opts: zip::write::FileOptions<'a, '_, ()>,
+        dir_opts: SimpleFileOptions,
         path: &Path,
         prefix: &str,
         cancel: &AtomicBool,
@@ -747,7 +1119,7 @@ fn compress_zip(
         }
         if meta.is_dir() {
             let dir_entry = format!("{prefix}/");
-            zw.add_directory(dir_entry, opts)
+            zw.add_directory(dir_entry, dir_opts)
                 .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
             for item in fs::read_dir(path)? {
                 let item = item?;
@@ -757,6 +1129,7 @@ fn compress_zip(
                 add_recursive(
                     zw,
                     opts,
+                    dir_opts,
                     &child,
                     &child_prefix,
                     cancel,
@@ -806,6 +1179,7 @@ fn compress_zip(
         add_recursive(
             &mut zw,
             opts,
+            base_opts,
             p,
             &base_name,
             cancel,
@@ -932,12 +1306,23 @@ fn compress_tar_gz(
 fn compress_seven_z(
     src_paths: &[String],
     dest_path: &str,
+    password: &str,
     cancel: &AtomicBool,
     bytes_progress: Option<&AtomicU64>,
     files_progress: Option<&AtomicU64>,
 ) -> io::Result<(u64, u64)> {
     let mut sz = sevenz_rust2::ArchiveWriter::create(dest_path)
         .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+    if !password.is_empty() {
+        let aes = sevenz_rust2::EncoderConfiguration::new(sevenz_rust2::EncoderMethod::AES256_SHA256)
+            .with_options(sevenz_rust2::encoder_options::EncoderOptions::Aes(
+                sevenz_rust2::encoder_options::AesEncoderOptions::new(
+                    sevenz_rust2::Password::from(password),
+                ),
+            ));
+        let lzma2 = sevenz_rust2::EncoderConfiguration::new(sevenz_rust2::EncoderMethod::LZMA2);
+        sz.set_content_methods(vec![aes, lzma2]);
+    }
     let mut files_done = 0u64;
     let mut bytes_done = 0u64;
 

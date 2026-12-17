@@ -413,6 +413,41 @@ object VeloxNative {
     ): LongArray?
     external fun scanStorageCategories(rootPath: String): LongArray?
     external fun listCategoryFiles(rootPath: String, bucket: Int, recentDays: Int, limit: Int): Array<String>?
+
+    // Fase B: Password ZIP/7z, Single-Entry Preview Extraction, PDF Text Selection & Outlines
+    const val ARCHIVE_ERR_PASSWORD_REQUIRED = -2L
+    const val ARCHIVE_SENTINEL_PASSWORD_REQUIRED = "__PASSWORD_REQUIRED__"
+
+    external fun listArchiveEntriesWithPassword(archivePath: String, password: String): Array<String>?
+    external fun extractArchiveWithTaskPassword(
+        taskId: Long,
+        archivePath: String,
+        innerPrefixes: Array<String>,
+        stripPrefix: String,
+        destDir: String,
+        password: String
+    ): LongArray?
+    external fun extractSingleArchiveEntry(
+        archivePath: String,
+        innerPath: String,
+        destFile: String,
+        password: String
+    ): Long
+    external fun compressPathsWithTaskPassword(
+        taskId: Long,
+        srcPaths: Array<String>,
+        destPath: String,
+        format: Int,
+        level: Int,
+        password: String
+    ): LongArray?
+
+    external fun getPdfOutlines(pdfId: Long): Array<String>?
+    external fun getPdfPageText(pdfId: Long, pageIndex: Int): String?
+    external fun hitTestPdfWord(pdfId: Long, pageIndex: Int, ptX: Float, ptY: Float): IntArray?
+    external fun hitTestPdfChar(pdfId: Long, pageIndex: Int, ptX: Float, ptY: Float): Int
+    external fun getPdfSelectionRects(pdfId: Long, pageIndex: Int, startChar: Int, endChar: Int): FloatArray?
+    external fun getPdfSelectionText(pdfId: Long, pageIndex: Int, startChar: Int, endChar: Int): String?
 }
 
 data class EngineStats(

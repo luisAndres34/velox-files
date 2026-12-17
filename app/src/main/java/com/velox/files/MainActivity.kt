@@ -111,12 +111,15 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
     private var lastAppliedThemeMode = -1
 
     // Virtual archive folder browsing state (ZIP / TAR.GZ / TAR / 7z)
-    private data class ArchiveRawEntry(val name: String, val size: Long, val isDir: Boolean)
+    private data class ArchiveRawEntry(val name: String, val size: Long, val isDir: Boolean, val encrypted: Boolean = false)
     private var currentArchivePath: String? = null
     private var currentArchiveInnerDir: String = ""
+    private var currentArchivePassword: String = ""
     private var currentArchiveAllEntries: List<ArchiveRawEntry> = emptyList()
     private var clipboardArchiveSource: String? = null
     private var clipboardArchiveStripPrefix: String = ""
+    private var clipboardArchivePassword: String = ""
+    private val archivePreviewCacheDir: File by lazy { File(cacheDir, "velox_archive_preview") }
 
     private val primaryExternalPath: String by lazy {
         Environment.getExternalStorageDirectory().absolutePath
@@ -216,6 +219,9 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
             handleShortcutIntent(intent)
             lifecycleScope.launch(Dispatchers.IO) {
                 TrashManager.purgeExpired30dIfEnabled(applicationContext)
+                if (archivePreviewCacheDir.exists()) {
+                    archivePreviewCacheDir.listFiles()?.forEach { it.delete() }
+                }
             }
         } else {
             permissionOverlay.visibility = View.VISIBLE
@@ -301,6 +307,9 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
             if (cached.sessionId != 0L) VeloxNative.closeDirectory(cached.sessionId)
         }
         recentSessions.clear()
+        if (archivePreviewCacheDir.exists()) {
+            archivePreviewCacheDir.listFiles()?.forEach { it.delete() }
+        }
         super.onDestroy()
     }
 
@@ -1407,7 +1416,7 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
             if (isDir) {
                 renderArchiveDir(fullPath)
             } else {
-                showArchiveFileActionMenu(name, fullPath)
+                openArchiveEntryDirectly(name, fullPath, category)
             }
             return
         }
@@ -1671,10 +1680,12 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
         if (archiveSrc != null) {
             val isMove = clipboardIsMove
             val strip = clipboardArchiveStripPrefix
+            val pw = clipboardArchivePassword
             val destDir = currentPath
             clipboardPaths = emptyList()
             clipboardArchiveSource = null
             clipboardArchiveStripPrefix = ""
+            clipboardArchivePassword = ""
             updateClipboardBar()
             enqueueTransfer(
                 TransferOp.ExtractArchive(
@@ -1683,7 +1694,8 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
                     stripPrefix = strip,
                     destDir = destDir,
                     deleteFromZipAfter = isMove,
-                    openDestAfter = false
+                    openDestAfter = false,
+                    password = pw
                 )
             )
             return
@@ -1779,6 +1791,19 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
         }
         lifecycleScope.launch {
             TransferManager.completions.collect { done ->
+                if (done.passwordRequired && done.retryExtractOp != null) {
+                    val op = done.retryExtractOp
+                    promptArchivePassword(
+                        archiveName = File(op.archivePath).name,
+                        wrongAttempt = op.password.isNotEmpty()
+                    ) { enteredPw ->
+                        if (op.archivePath == currentArchivePath) {
+                            currentArchivePassword = enteredPw
+                        }
+                        enqueueTransfer(op.copy(password = enteredPw))
+                    }
+                    return@collect
+                }
                 Toast.makeText(
                     this@MainActivity,
                     done.message,
@@ -1989,25 +2014,101 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
         }
     }
 
-    private fun openArchiveAsFolder(archivePath: String) {
+    private fun promptArchivePassword(
+        archiveName: String,
+        wrongAttempt: Boolean = false,
+        onPassword: (String) -> Unit
+    ) {
+        FloatingMenuKit.showFloatingInput(
+            context = this,
+            title = "Archivo protegido",
+            subtitle = if (wrongAttempt) "Contraseña incorrecta. Intenta de nuevo para $archiveName:" else "Introduce la contraseña de $archiveName:",
+            hint = "Contraseña",
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD,
+            positiveLabel = "Desbloquear"
+        ) { pw ->
+            if (pw.isNotEmpty()) onPassword(pw)
+        }
+    }
+
+    private fun openArchiveAsFolder(archivePath: String, password: String = "") {
         progressBar.visibility = View.VISIBLE
         lifecycleScope.launch {
-            val raw = withContext(Dispatchers.IO) { VeloxNative.listZipEntries(archivePath) }
+            val raw = withContext(Dispatchers.IO) {
+                VeloxNative.listArchiveEntriesWithPassword(archivePath, password)
+            }
             progressBar.visibility = View.GONE
             if (raw == null) {
                 Toast.makeText(this@MainActivity, "No se pudo abrir el archivo comprimido", Toast.LENGTH_LONG).show()
                 return@launch
             }
+            if (raw.size == 1 && raw[0] == VeloxNative.ARCHIVE_SENTINEL_PASSWORD_REQUIRED) {
+                promptArchivePassword(File(archivePath).name, wrongAttempt = password.isNotEmpty()) { entered ->
+                    openArchiveAsFolder(archivePath, entered)
+                }
+                return@launch
+            }
             val parsed = raw.mapNotNull { row ->
-                val parts = row.split('|', limit = 4)
-                val isD = parts.getOrNull(0) == "1"
-                val sz = parts.getOrNull(1)?.toLongOrNull() ?: 0L
-                val nm = parts.getOrNull(3) ?: return@mapNotNull null
-                ArchiveRawEntry(nm, sz, isD)
+                val parts = row.split('|', limit = 5)
+                if (parts.size < 5) return@mapNotNull null
+                val isD = parts[0] == "1"
+                val sz = parts[1].toLongOrNull() ?: 0L
+                val enc = parts[3] == "1"
+                val nm = parts[4]
+                ArchiveRawEntry(nm, sz, isD, enc)
             }
             currentArchivePath = archivePath
+            currentArchivePassword = password
             currentArchiveAllEntries = parsed
             renderArchiveDir("")
+        }
+    }
+
+    /**
+     * Extracts ONLY the tapped entry from ZIP/7z/TAR into a private temporary file and opens it
+     * directly in the corresponding Velox viewer without forcing a full archive extraction.
+     */
+    private fun openArchiveEntryDirectly(
+        name: String,
+        innerPath: String,
+        category: Int,
+        passwordOverride: String? = null
+    ) {
+        val archivePath = currentArchivePath ?: return
+        val entryInfo = currentArchiveAllEntries.firstOrNull { it.name == innerPath }
+        val pw = passwordOverride ?: currentArchivePassword
+        if (entryInfo?.encrypted == true && pw.isEmpty()) {
+            promptArchivePassword(File(archivePath).name, wrongAttempt = false) { entered ->
+                currentArchivePassword = entered
+                openArchiveEntryDirectly(name, innerPath, category, entered)
+            }
+            return
+        }
+
+        progressBar.visibility = View.VISIBLE
+        lifecycleScope.launch {
+            val safeName = name.replace(Regex("[^A-Za-z0-9._-]"), "_")
+            val destFile = File(archivePreviewCacheDir, "${innerPath.hashCode().toUInt()}_$safeName")
+            val res = withContext(Dispatchers.IO) {
+                if (!archivePreviewCacheDir.exists()) archivePreviewCacheDir.mkdirs()
+                VeloxNative.extractSingleArchiveEntry(archivePath, innerPath, destFile.absolutePath, pw)
+            }
+            progressBar.visibility = View.GONE
+            when {
+                res == VeloxNative.ARCHIVE_ERR_PASSWORD_REQUIRED -> {
+                    currentArchivePassword = ""
+                    promptArchivePassword(File(archivePath).name, wrongAttempt = pw.isNotEmpty()) { entered ->
+                        currentArchivePassword = entered
+                        openArchiveEntryDirectly(name, innerPath, category, entered)
+                    }
+                }
+                res >= 0L && destFile.isFile -> {
+                    VeloxFileOpener.openFile(this@MainActivity, destFile.absolutePath, category)
+                }
+                else -> {
+                    Toast.makeText(this@MainActivity, "No se pudo previsualizar '$name'", Toast.LENGTH_SHORT).show()
+                }
+            }
         }
     }
 
@@ -2105,6 +2206,7 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
         addCrumb("Salir", false) {
             currentArchivePath = null
             currentArchiveInnerDir = ""
+            currentArchivePassword = ""
             currentArchiveAllEntries = emptyList()
             openDirectory(currentPath, preserveScroll = true)
         }
@@ -2122,31 +2224,41 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
     private fun showArchiveFileActionMenu(name: String, innerPath: String) {
         val archivePath = currentArchivePath ?: return
         val isZip = archivePath.lowercase().endsWith(".zip")
-        val items = mutableListOf(
-            FloatingMenuKit.FloatingActionItem("Copiar fuera del archivo", FloatingIcon.COPY),
-            FloatingMenuKit.FloatingActionItem("Extraer todo el archivo", FloatingIcon.PASTE)
-        )
-        val handlers = mutableListOf<() -> Unit>(
-            {
-                clipboardArchiveSource = archivePath
-                clipboardArchiveStripPrefix = currentArchiveInnerDir
-                clipboardPaths = listOf(innerPath)
-                clipboardIsMove = false
-                updateClipboardBar()
-                Toast.makeText(this, "Copiado. Navega a una carpeta real y pulsa Pegar.", Toast.LENGTH_SHORT).show()
-            },
-            { extractFullArchiveHere(archivePath) }
-        )
+        val isDirEntry = innerPath.endsWith("/")
+        val items = mutableListOf<FloatingMenuKit.FloatingActionItem>()
+        val handlers = mutableListOf<() -> Unit>()
+
+        if (!isDirEntry) {
+            items.add(FloatingMenuKit.FloatingActionItem("Abrir directamente", FloatingIcon.VIEW_MODE))
+            handlers.add {
+                openArchiveEntryDirectly(name, innerPath, classifyExtensionForArchive(name))
+            }
+        }
+        items.add(FloatingMenuKit.FloatingActionItem("Copiar fuera del archivo", FloatingIcon.COPY))
+        handlers.add {
+            clipboardArchiveSource = archivePath
+            clipboardArchiveStripPrefix = currentArchiveInnerDir
+            clipboardArchivePassword = currentArchivePassword
+            clipboardPaths = listOf(innerPath)
+            clipboardIsMove = false
+            updateClipboardBar()
+            Toast.makeText(this, "Copiado. Navega a una carpeta real y pulsa Pegar.", Toast.LENGTH_SHORT).show()
+        }
         if (isZip) {
-            items.add(1, FloatingMenuKit.FloatingActionItem("Cortar y mover fuera del ZIP", FloatingIcon.CUT))
-            handlers.add(1) {
+            items.add(FloatingMenuKit.FloatingActionItem("Cortar y mover fuera del ZIP", FloatingIcon.CUT))
+            handlers.add {
                 clipboardArchiveSource = archivePath
                 clipboardArchiveStripPrefix = currentArchiveInnerDir
+                clipboardArchivePassword = currentArchivePassword
                 clipboardPaths = listOf(innerPath)
                 clipboardIsMove = true
                 updateClipboardBar()
                 Toast.makeText(this, "Cortado del ZIP. Navega a una carpeta real y pulsa Pegar.", Toast.LENGTH_SHORT).show()
             }
+        }
+        items.add(FloatingMenuKit.FloatingActionItem("Extraer todo el archivo", FloatingIcon.PASTE))
+        handlers.add { extractFullArchiveHere(archivePath) }
+        if (isZip) {
             items.add(FloatingMenuKit.FloatingActionItem("Eliminar del ZIP", FloatingIcon.DELETE, danger = true))
             handlers.add {
                 FloatingMenuKit.showFloatingConfirm(
@@ -2164,7 +2276,7 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
                         progressBar.visibility = View.GONE
                         if (rem > 0L) {
                             Toast.makeText(this@MainActivity, "Eliminado del ZIP", Toast.LENGTH_SHORT).show()
-                            openArchiveAsFolder(archivePath)
+                            openArchiveAsFolder(archivePath, currentArchivePassword)
                         } else {
                             Toast.makeText(this@MainActivity, "No se pudo eliminar del ZIP", Toast.LENGTH_SHORT).show()
                         }
@@ -2179,6 +2291,7 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
         val parent = File(archivePath).parent ?: currentPath
         val baseName = File(archivePath).nameWithoutExtension.removeSuffix(".tar").ifEmpty { "extraido" }
         val dest = if (parent.endsWith('/')) "$parent$baseName" else "$parent/$baseName"
+        val pw = if (archivePath == currentArchivePath) currentArchivePassword else ""
         enqueueTransfer(
             TransferOp.ExtractArchive(
                 archivePath = archivePath,
@@ -2186,7 +2299,8 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
                 stripPrefix = "",
                 destDir = dest,
                 deleteFromZipAfter = false,
-                openDestAfter = true
+                openDestAfter = true,
+                password = pw
             )
         )
     }
@@ -2197,6 +2311,8 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
         val base = if (paths.size == 1) File(paths[0]).nameWithoutExtension.ifEmpty { "archivo" } else "archivo"
 
         lateinit var nameEdit: EditText
+        var passwordEdit: EditText? = null
+        var passwordSection: LinearLayout? = null
         fun extFor(fmt: Int) = when (fmt) {
             1 -> ".tar.gz"
             2 -> ".7z"
@@ -2213,6 +2329,7 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
                 if (name.isEmpty()) name = base
                 val expectedExt = extFor(selectedFormat)
                 if (!name.lowercase().endsWith(expectedExt)) name += expectedExt
+                val pw = if (selectedFormat != 1) passwordEdit?.text?.toString().orEmpty() else ""
                 dlg.dismiss()
                 val dest = if (currentPath.endsWith('/')) "$currentPath$name" else "$currentPath/$name"
                 adapter.clearSelection()
@@ -2222,7 +2339,8 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
                         srcPaths = paths,
                         destPath = dest,
                         format = selectedFormat,
-                        level = selectedLevel
+                        level = selectedLevel,
+                        password = pw
                     )
                 )
             }
@@ -2264,6 +2382,7 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
                         strokeDp = 0f
                     )
                 }
+                passwordSection?.visibility = if (selectedFormat == 1) View.GONE else View.VISIBLE
             }
             fmtLabels.forEachIndexed { idx, lbl ->
                 val tv = TextView(this).apply {
@@ -2284,7 +2403,6 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
                     marginEnd = 8.dpPx()
                 })
             }
-            refreshFmtChips()
             body.addView(fmtRow)
 
             body.addView(TextView(this).apply {
@@ -2327,6 +2445,36 @@ class MainActivity : AppCompatActivity(), FileListAdapter.Callbacks {
             }
             refreshLvlChips()
             body.addView(lvlRow)
+
+            // Optional AES-256 Password (ZIP / 7z)
+            passwordSection = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, 12.dpPx(), 0, 0)
+            }
+            passwordSection.addView(TextView(this).apply {
+                text = "Cifrado AES-256 (opcional)"
+                setTextColor(FloatingPalette.TEXT_SECONDARY)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setPadding(0, 0, 0, 6.dpPx())
+            })
+            passwordEdit = EditText(this).apply {
+                hint = "Dejar vacío para sin contraseña"
+                setSingleLine(true)
+                inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                setTextColor(FloatingPalette.TEXT_PRIMARY)
+                setHintTextColor(FloatingPalette.TEXT_SECONDARY)
+                setPadding(12.dpPx(), 10.dpPx(), 12.dpPx(), 10.dpPx())
+                background = FloatingMenuKit.createCapsuleBackground(
+                    this@MainActivity,
+                    FloatingPalette.CHIP_BG,
+                    FloatingPalette.DOCK_BORDER,
+                    radiusDp = 12f,
+                    strokeDp = 1f
+                )
+            }
+            passwordSection.addView(passwordEdit, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            body.addView(passwordSection)
+            refreshFmtChips()
         }
     }
 

@@ -3632,6 +3632,285 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_listCategoryF
     })
 }
 
+// ============================================================================
+// Fase B: Password ZIP/7z, Single-Entry Preview Extract, PDF Text Selection & Outlines
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_listArchiveEntriesWithPassword<
+    'local,
+>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    archive_path: JString<'local>,
+    password: JString<'local>,
+) -> jobjectArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(p) = get_string(env, &archive_path) else {
+            return std::ptr::null_mut();
+        };
+        let pw = get_string(env, &password).unwrap_or_default();
+        match crate::archive_ops::list_archive_entries_with_password(&p, &pw) {
+            Ok(entries) => {
+                let encoded: Vec<String> = entries
+                    .iter()
+                    .map(|e| {
+                        format!(
+                            "{}|{}|{}|{}|{}",
+                            if e.is_dir { 1 } else { 0 },
+                            e.size,
+                            e.compressed_size,
+                            if e.encrypted { 1 } else { 0 },
+                            e.name
+                        )
+                    })
+                    .collect();
+                make_string_array(env, &encoded)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                make_string_array(env, &["__PASSWORD_REQUIRED__".to_string()])
+            }
+            Err(_) => std::ptr::null_mut(),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_extractArchiveWithTaskPassword<
+    'local,
+>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    task_id: jlong,
+    archive_path: JString<'local>,
+    inner_prefixes: JObjectArray<'local, JString<'local>>,
+    strip_prefix: JString<'local>,
+    dest_dir: JString<'local>,
+    password: JString<'local>,
+) -> jlongArray {
+    with_env_safe(unowned_env, |env| {
+        let (Some(ap), Some(dd)) = (get_string(env, &archive_path), get_string(env, &dest_dir)) else {
+            return std::ptr::null_mut();
+        };
+        let strip = get_string(env, &strip_prefix).unwrap_or_default();
+        let pw = get_string(env, &password).unwrap_or_default();
+        let prefixes = read_string_array(env, &inner_prefixes);
+        let state = REGISTRY.tasks.read().get(&task_id).cloned();
+        let fallback_cancel = AtomicBool::new(false);
+        let (cancel_ref, bytes_opt, files_opt) = match state.as_deref() {
+            Some(st) => (&st.cancel, Some(&st.bytes_done), Some(&st.files_done)),
+            None => (&fallback_cancel, None, None),
+        };
+        let strip_opt = if strip.is_empty() { None } else { Some(strip.as_str()) };
+        match crate::archive_ops::extract_archive_entries_with_password(
+            &ap, &prefixes, strip_opt, &dd, &pw, cancel_ref, bytes_opt, files_opt,
+        ) {
+            Ok((files, bytes)) => make_long_array(env, &[files as jlong, bytes as jlong]),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                make_long_array(env, &[-2, 0])
+            }
+            Err(_) => std::ptr::null_mut(),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_extractSingleArchiveEntry<
+    'local,
+>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    archive_path: JString<'local>,
+    inner_path: JString<'local>,
+    dest_file: JString<'local>,
+    password: JString<'local>,
+) -> jlong {
+    with_env_safe(unowned_env, |env| {
+        let (Some(ap), Some(ip), Some(df)) = (
+            get_string(env, &archive_path),
+            get_string(env, &inner_path),
+            get_string(env, &dest_file),
+        ) else {
+            return -1;
+        };
+        let pw = get_string(env, &password).unwrap_or_default();
+        let cancel = AtomicBool::new(false);
+        match crate::archive_ops::extract_single_entry_to_file(&ap, &ip, &df, &pw, &cancel) {
+            Ok(written) => written as jlong,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => -2,
+            Err(_) => -1,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_compressPathsWithTaskPassword<
+    'local,
+>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    task_id: jlong,
+    src_paths: JObjectArray<'local, JString<'local>>,
+    dest_path: JString<'local>,
+    format: jint,
+    level: jint,
+    password: JString<'local>,
+) -> jlongArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(dp) = get_string(env, &dest_path) else {
+            return std::ptr::null_mut();
+        };
+        let pw = get_string(env, &password).unwrap_or_default();
+        let paths = read_string_array(env, &src_paths);
+        let state = REGISTRY.tasks.read().get(&task_id).cloned();
+        let fallback_cancel = AtomicBool::new(false);
+        let (cancel_ref, bytes_opt, files_opt) = match state.as_deref() {
+            Some(st) => (&st.cancel, Some(&st.bytes_done), Some(&st.files_done)),
+            None => (&fallback_cancel, None, None),
+        };
+        match crate::archive_ops::compress_paths_with_password(
+            &paths,
+            &dp,
+            format.clamp(0, 2) as u8,
+            level.clamp(0, 3) as u8,
+            &pw,
+            cancel_ref,
+            bytes_opt,
+            files_opt,
+        ) {
+            Ok((files, bytes)) => make_long_array(env, &[files as jlong, bytes as jlong]),
+            Err(_) => std::ptr::null_mut(),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getPdfOutlines<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    pdf_id: jlong,
+) -> jobjectArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(doc) = REGISTRY.pdfs.read().get(&pdf_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let rows: Vec<String> = doc
+            .get_outlines()
+            .into_iter()
+            .map(|(lvl, page, title)| format!("{lvl}|{page}|{title}"))
+            .collect();
+        make_string_array(env, &rows)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getPdfPageText<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    pdf_id: jlong,
+    page_index: jint,
+) -> jstring {
+    with_env_safe(unowned_env, |env| {
+        let Some(doc) = REGISTRY.pdfs.read().get(&pdf_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let text = doc.get_page_plain_text(page_index.max(0) as usize);
+        new_jstring(env, &text)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_hitTestPdfWord<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    pdf_id: jlong,
+    page_index: jint,
+    pt_x: jfloat,
+    pt_y: jfloat,
+) -> jintArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(doc) = REGISTRY.pdfs.read().get(&pdf_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let Some((s, e)) = doc.hit_test_word(page_index.max(0) as usize, pt_x, pt_y) else {
+            return std::ptr::null_mut();
+        };
+        make_int_array(env, &[s as jint, e as jint])
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_hitTestPdfChar<'local>(
+    _unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    pdf_id: jlong,
+    page_index: jint,
+    pt_x: jfloat,
+    pt_y: jfloat,
+) -> jint {
+    let Some(doc) = REGISTRY.pdfs.read().get(&pdf_id).cloned() else {
+        return -1;
+    };
+    doc.hit_test_char(page_index.max(0) as usize, pt_x, pt_y)
+        .map(|i| i as jint)
+        .unwrap_or(-1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getPdfSelectionRects<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    pdf_id: jlong,
+    page_index: jint,
+    start_char: jint,
+    end_char: jint,
+) -> jfloatArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(doc) = REGISTRY.pdfs.read().get(&pdf_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let Some((_, rects)) = doc.select_text_range(
+            page_index.max(0) as usize,
+            start_char.max(0) as usize,
+            end_char.max(0) as usize,
+        ) else {
+            return std::ptr::null_mut();
+        };
+        let mut flat = Vec::with_capacity(rects.len() * 4);
+        for r in rects {
+            flat.push(r[0]);
+            flat.push(r[1]);
+            flat.push(r[2]);
+            flat.push(r[3]);
+        }
+        make_float_array(env, &flat)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getPdfSelectionText<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    pdf_id: jlong,
+    page_index: jint,
+    start_char: jint,
+    end_char: jint,
+) -> jstring {
+    with_env_safe(unowned_env, |env| {
+        let Some(doc) = REGISTRY.pdfs.read().get(&pdf_id).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let Some((text, _)) = doc.select_text_range(
+            page_index.max(0) as usize,
+            start_char.max(0) as usize,
+            end_char.max(0) as usize,
+        ) else {
+            return std::ptr::null_mut();
+        };
+        new_jstring(env, &text)
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_indexUpsertPath<'local>(
     unowned_env: EnvUnowned<'local>,

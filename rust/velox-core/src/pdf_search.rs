@@ -283,7 +283,7 @@ fn extract_glyph_unicode(pg: &hayro::hayro_interpret::font::PositionedGlyph<'_>)
     String::new()
 }
 
-fn decode_pdf_text_string(bytes: &[u8]) -> Option<String> {
+pub(crate) fn decode_pdf_text_string(bytes: &[u8]) -> Option<String> {
     if bytes.is_empty() {
         return None;
     }
@@ -675,7 +675,7 @@ pub fn search_page_text(
 }
 
 /// Merges adjacent character bounding boxes on the same visual line into clean highlight rectangles.
-fn merge_char_rects_by_line(rects: &[[f32; 4]]) -> Vec<[f32; 4]> {
+pub(crate) fn merge_char_rects_by_line(rects: &[[f32; 4]]) -> Vec<[f32; 4]> {
     let mut merged: Vec<[f32; 4]> = Vec::new();
     for &r in rects {
         if r[2] <= r[0] && r[3] <= r[1] {

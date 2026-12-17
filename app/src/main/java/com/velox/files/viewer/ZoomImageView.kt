@@ -47,11 +47,18 @@ class ZoomImageView(context: Context) : View(context) {
     private var maxScale = 18f
     private var currentScale = 1f
     private var rotationDegrees = 0
+    private var swipeDragX = 0f
+    private var isHorizontalSwiping = false
+    private val density = context.resources.displayMetrics.density
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var pendingViewportRunnable: Runnable? = null
 
     var onViewportSettled: ((ViewportRequest) -> Unit)? = null
+    var onHorizontalSwipe: ((delta: Int) -> Unit)? = null
+    var canSwipeGallery: Boolean = false
+
+    fun isZoomedIn(): Boolean = currentScale > minScale * 1.05f
 
     private val scaleDetector = ScaleGestureDetector(
         context,
@@ -74,7 +81,10 @@ class ZoomImageView(context: Context) : View(context) {
     private val gestureDetector = GestureDetector(
         context,
         object : GestureDetector.SimpleOnGestureListener() {
-            override fun onDown(e: MotionEvent): Boolean = true
+            override fun onDown(e: MotionEvent): Boolean {
+                isHorizontalSwiping = false
+                return true
+            }
 
             override fun onScroll(
                 e1: MotionEvent?,
@@ -82,11 +92,44 @@ class ZoomImageView(context: Context) : View(context) {
                 distanceX: Float,
                 distanceY: Float
             ): Boolean {
+                if (canSwipeGallery && !isZoomedIn()) {
+                    val totalDx = if (e1 != null) e2.x - e1.x else -distanceX
+                    val totalDy = if (e1 != null) e2.y - e1.y else -distanceY
+                    if (isHorizontalSwiping || (kotlin.math.abs(totalDx) > 14f * density && kotlin.math.abs(totalDx) > kotlin.math.abs(totalDy) * 1.25f)) {
+                        isHorizontalSwiping = true
+                        swipeDragX = totalDx.coerceIn(-width * 0.45f, width * 0.45f)
+                        invalidate()
+                        return true
+                    }
+                }
                 drawMatrix.postTranslate(-distanceX, -distanceY)
                 clampTranslation()
                 invalidate()
                 scheduleViewportDetailUpdate()
                 return true
+            }
+
+            override fun onFling(
+                e1: MotionEvent?,
+                e2: MotionEvent,
+                velocityX: Float,
+                velocityY: Float
+            ): Boolean {
+                if (canSwipeGallery && !isZoomedIn() && e1 != null) {
+                    val dx = e2.x - e1.x
+                    val dy = e2.y - e1.y
+                    if (kotlin.math.abs(dx) > 48f * density &&
+                        kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.25f &&
+                        kotlin.math.abs(velocityX) > 380f * density
+                    ) {
+                        isHorizontalSwiping = false
+                        swipeDragX = 0f
+                        invalidate()
+                        onHorizontalSwipe?.invoke(if (dx < 0f) +1 else -1)
+                        return true
+                    }
+                }
+                return false
             }
 
             override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
@@ -260,7 +303,18 @@ class ZoomImageView(context: Context) : View(context) {
             gestureDetector.onTouchEvent(event)
         }
         if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
-            scheduleViewportDetailUpdate()
+            if (isHorizontalSwiping) {
+                val threshold = (width * 0.22f).coerceAtLeast(72f * density)
+                val drag = swipeDragX
+                isHorizontalSwiping = false
+                swipeDragX = 0f
+                invalidate()
+                if (event.actionMasked == MotionEvent.ACTION_UP && kotlin.math.abs(drag) >= threshold) {
+                    onHorizontalSwipe?.invoke(if (drag < 0f) +1 else -1)
+                }
+            } else {
+                scheduleViewportDetailUpdate()
+            }
         }
         return true
     }
@@ -268,6 +322,11 @@ class ZoomImageView(context: Context) : View(context) {
     override fun onDraw(canvas: Canvas) {
         canvas.drawColor(0xFF06080C.toInt())
         val base = baseBitmap ?: return
+        val saveCount = if (swipeDragX != 0f) {
+            canvas.save().also { canvas.translate(swipeDragX, 0f) }
+        } else {
+            -1
+        }
         if (!base.isRecycled) {
             canvas.drawBitmap(base, drawMatrix, paint)
         }
@@ -278,6 +337,9 @@ class ZoomImageView(context: Context) : View(context) {
             detailMatrix.setRectToRect(detailSrcRect, detailBaseRect, Matrix.ScaleToFit.FILL)
             detailMatrix.postConcat(drawMatrix)
             canvas.drawBitmap(detail, detailMatrix, paint)
+        }
+        if (saveCount >= 0) {
+            canvas.restoreToCount(saveCount)
         }
     }
 

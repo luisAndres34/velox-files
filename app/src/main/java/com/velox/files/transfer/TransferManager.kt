@@ -41,7 +41,8 @@ sealed class TransferOp {
         val stripPrefix: String,
         override val destDir: String,
         val deleteFromZipAfter: Boolean = false,
-        val openDestAfter: Boolean = false
+        val openDestAfter: Boolean = false,
+        val password: String = ""
     ) : TransferOp() {
         override val label: String
             get() = if (deleteFromZipAfter) {
@@ -55,7 +56,8 @@ sealed class TransferOp {
         val srcPaths: List<String>,
         val destPath: String,
         val format: Int,
-        val level: Int
+        val level: Int,
+        val password: String = ""
     ) : TransferOp() {
         override val destDir: String get() = File(destPath).parent ?: ""
         override val label: String get() = "Comprimiendo ${File(destPath).name}"
@@ -83,7 +85,9 @@ data class TransferCompletion(
     val success: Boolean,
     val cancelled: Boolean,
     val affectedDir: String,
-    val openDirAfter: Boolean = false
+    val openDirAfter: Boolean = false,
+    val passwordRequired: Boolean = false,
+    val retryExtractOp: TransferOp.ExtractArchive? = null
 )
 
 /**
@@ -197,14 +201,14 @@ object TransferManager {
                     }
                 }
                 is TransferOp.ExtractArchive -> {
-                    val entries = VeloxNative.listZipEntries(op.archivePath)
-                    if (entries != null) {
+                    val entries = VeloxNative.listArchiveEntriesWithPassword(op.archivePath, op.password)
+                    if (entries != null && !(entries.size == 1 && entries[0] == VeloxNative.ARCHIVE_SENTINEL_PASSWORD_REQUIRED)) {
                         val normPrefixes = op.innerPrefixes.map { it.trimEnd('/') }
                         for (raw in entries) {
-                            val parts = raw.split('|', limit = 4)
-                            if (parts.size < 4) continue
+                            val parts = raw.split('|', limit = 5)
+                            if (parts.size < 5) continue
                             if (parts[0] == "1") continue
-                            val name = parts[3].trimEnd('/')
+                            val name = parts[4].trimEnd('/')
                             val matches = normPrefixes.isEmpty() || normPrefixes.any { p ->
                                 p.isEmpty() || name == p || name.startsWith("$p/")
                             }
@@ -368,12 +372,13 @@ object TransferManager {
     }
 
     private fun runExtract(taskId: Long, op: TransferOp.ExtractArchive): TransferCompletion {
-        val res = VeloxNative.extractArchiveWithTask(
+        val res = VeloxNative.extractArchiveWithTaskPassword(
             taskId,
             op.archivePath,
             op.innerPrefixes.toTypedArray(),
             op.stripPrefix,
-            op.destDir
+            op.destDir,
+            op.password
         )
         val wasCancelled = activeCancelling.get()
         if (wasCancelled) {
@@ -383,6 +388,21 @@ object TransferManager {
                 success = false,
                 cancelled = true,
                 affectedDir = op.destDir
+            )
+        }
+        if (res != null && res.size >= 2 && res[0] == VeloxNative.ARCHIVE_ERR_PASSWORD_REQUIRED) {
+            return TransferCompletion(
+                title = op.label,
+                message = if (op.password.isEmpty()) {
+                    "Este archivo requiere contraseña"
+                } else {
+                    "Contraseña incorrecta para ${File(op.archivePath).name}"
+                },
+                success = false,
+                cancelled = false,
+                affectedDir = op.destDir,
+                passwordRequired = true,
+                retryExtractOp = op
             )
         }
         if (res != null && res.size >= 2) {
@@ -409,12 +429,13 @@ object TransferManager {
     }
 
     private fun runCompress(taskId: Long, op: TransferOp.CompressArchive): TransferCompletion {
-        val res = VeloxNative.compressPathsWithTask(
+        val res = VeloxNative.compressPathsWithTaskPassword(
             taskId,
             op.srcPaths.toTypedArray(),
             op.destPath,
             op.format,
-            op.level
+            op.level,
+            op.password
         )
         val wasCancelled = activeCancelling.get()
         if (wasCancelled) {

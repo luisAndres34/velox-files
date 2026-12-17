@@ -26,6 +26,7 @@ import com.velox.files.ui.FloatingTopBar
 import com.velox.files.ui.setFloatingVisible
 import com.velox.files.util.Formatters
 import com.velox.files.util.OpenedSource
+import com.velox.files.util.TrashManager
 import com.velox.files.util.UriOpener
 import com.velox.files.util.VeloxPrefs
 import kotlinx.coroutines.Dispatchers
@@ -99,9 +100,39 @@ class ImageViewerActivity : AppCompatActivity() {
             )
             onViewportSettled = { req -> onImageViewportSettled(req) }
             onSingleTap = { toggleChrome() }
+            onHorizontalSwipe = { delta -> stepGallery(delta) }
         }
         root.addView(zoomView)
 
+        val animSwipeDetector = android.view.GestureDetector(
+            this,
+            object : android.view.GestureDetector.SimpleOnGestureListener() {
+                override fun onDown(e: android.view.MotionEvent): Boolean = true
+                override fun onSingleTapConfirmed(e: android.view.MotionEvent): Boolean {
+                    toggleChrome()
+                    return true
+                }
+                override fun onFling(
+                    e1: android.view.MotionEvent?,
+                    e2: android.view.MotionEvent,
+                    velocityX: Float,
+                    velocityY: Float
+                ): Boolean {
+                    if (e1 != null && galleryPaths.size > 1) {
+                        val dx = e2.x - e1.x
+                        val dy = e2.y - e1.y
+                        if (kotlin.math.abs(dx) > 48f * dp &&
+                            kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.25f &&
+                            kotlin.math.abs(velocityX) > 350f * dp
+                        ) {
+                            stepGallery(if (dx < 0f) +1 else -1)
+                            return true
+                        }
+                    }
+                    return false
+                }
+            }
+        )
         animatedView = android.widget.ImageView(this).apply {
             scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
             visibility = View.GONE
@@ -109,7 +140,7 @@ class ImageViewerActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
-            setOnClickListener { toggleChrome() }
+            setOnTouchListener { _, ev -> animSwipeDetector.onTouchEvent(ev) }
         }
         root.addView(animatedView)
 
@@ -156,6 +187,7 @@ class ImageViewerActivity : AppCompatActivity() {
             withContext(Dispatchers.Main) {
                 galleryPaths = siblings
                 galleryIndex = idx
+                zoomView.canSwipeGallery = siblings.size > 1
                 if (siblings.size > 1 && idx >= 0) {
                     floatingTopBar.setSubtitle("${idx + 1} / ${siblings.size} • ${origWidth}×${origHeight}")
                     scheduleNextPrefetch()
@@ -261,25 +293,74 @@ class ImageViewerActivity : AppCompatActivity() {
             context = this,
             title = "Detalles de imagen",
             message = sb.toString().trim(),
-            extraActionLabel = if (src.path != null) "Eliminar" else null,
+            extraActionLabel = if (src.path != null) {
+                if (VeloxPrefs.useTrash(this)) "Papelera" else "Eliminar"
+            } else null,
             onExtraAction = if (src.path != null) {
                 {
+                    val useTrash = VeloxPrefs.useTrash(this)
                     FloatingMenuKit.showFloatingConfirm(
                         context = this,
-                        title = "¿Eliminar imagen?",
-                        message = "Se eliminará ${src.displayName}.",
-                        positiveLabel = "Eliminar",
-                        danger = true
+                        title = if (useTrash) "¿Mover a papelera?" else "¿Eliminar imagen?",
+                        message = if (useTrash) {
+                            "${src.displayName} se moverá a la papelera y podrás restaurarla luego."
+                        } else {
+                            "Se eliminará permanentemente ${src.displayName}."
+                        },
+                        positiveLabel = if (useTrash) "Papelera" else "Eliminar",
+                        danger = !useTrash
                     ) {
-                        if (VeloxNative.deleteEntry(src.path)) {
-                            VeloxNative.indexRemovePath(src.path)
-                            Toast.makeText(this, "Imagen eliminada", Toast.LENGTH_SHORT).show()
-                            finish()
+                        val ok = if (useTrash) {
+                            TrashManager.moveToTrash(listOf(src.path)) > 0
+                        } else {
+                            VeloxNative.deleteEntry(src.path).also {
+                                if (it) VeloxNative.indexRemovePath(src.path)
+                            }
+                        }
+                        if (ok) {
+                            Toast.makeText(
+                                this,
+                                if (useTrash) "Imagen movida a la papelera" else "Imagen eliminada",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            val remaining = galleryPaths.filter { it != src.path }
+                            if (remaining.isNotEmpty()) {
+                                galleryPaths = remaining
+                                zoomView.canSwipeGallery = remaining.size > 1
+                                val nextIdx = galleryIndex.coerceIn(0, remaining.lastIndex)
+                                galleryIndex = -1
+                                stepGalleryTo(nextIdx)
+                            } else {
+                                FloatingMenuKit.finishViewer(this)
+                            }
                         }
                     }
                 }
             } else null
         )
+    }
+
+    private fun stepGalleryTo(targetIdx: Int) {
+        if (galleryPaths.isEmpty()) return
+        val nextIdx = targetIdx.coerceIn(0, galleryPaths.lastIndex)
+        galleryIndex = nextIdx
+        val nextPath = galleryPaths[nextIdx]
+        detailJob?.cancel()
+        regionDecoder?.recycle()
+        regionDecoder = null
+        lastDetailRect = null
+        lastDetailSample = -1
+        source?.close()
+        source = OpenedSource(
+            displayName = File(nextPath).name,
+            path = nextPath,
+            uri = null,
+            pfd = null,
+            stagedToken = 0L
+        )
+        floatingTopBar.setTitle(File(nextPath).name)
+        floatingTopBar.setSubtitle("${galleryIndex + 1} / ${galleryPaths.size}")
+        decodeBaseAndInitRegionDecoder()
     }
 
     private fun decodeBaseAndInitRegionDecoder() {

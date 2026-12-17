@@ -42,7 +42,7 @@ lz4_flex = "0.14"
 tantivy = { version = "0.27", default-features = false, features = ["mmap", "lz4-compression"] }
 
 # Archive browsing/extraction/compression (ZIP, TAR.GZ, 7z), file hashing & text encoding
-zip = { version = "9", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate", "aes-crypto"] }
 flate2 = "1.1"
 tar = "0.4"
 sevenz-rust2 = { version = "0.28", default-features = false, features = ["compress", "util", "aes256", "deflate", "lz4"] }

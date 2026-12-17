@@ -336,4 +336,95 @@ mod tests {
         assert_eq!(zip_bytes.load(Ordering::Relaxed), 6144);
         assert_eq!(zip_files.load(Ordering::Relaxed), 2);
     }
+
+    #[test]
+    fn test_fase_b_encrypted_zip_and_7z_and_single_entry_extract() {
+        use std::sync::atomic::AtomicBool;
+
+        let dir = tempdir().unwrap();
+        let secret_file = dir.path().join("secret.txt");
+        let payload = b"VeloxFiles AES-256 encrypted archive round-trip payload!";
+        fs::write(&secret_file, payload).unwrap();
+        let cancel = AtomicBool::new(false);
+
+        // 1. Encrypted AES-256 ZIP
+        let enc_zip = dir.path().join("locked.zip");
+        crate::archive_ops::compress_paths_with_password(
+            &[secret_file.to_string_lossy().into_owned()],
+            enc_zip.to_str().unwrap(),
+            crate::archive_ops::FMT_ZIP,
+            crate::archive_ops::LEVEL_NORMAL,
+            "velox-pass-123",
+            &cancel,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let entries =
+            crate::archive_ops::list_archive_entries_with_password(enc_zip.to_str().unwrap(), "")
+                .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].encrypted, "ZIP entry must be flagged as encrypted");
+
+        let single_out = dir.path().join("preview_zip.txt");
+        // Missing password -> PermissionDenied
+        let err_missing = crate::archive_ops::extract_single_entry_to_file(
+            enc_zip.to_str().unwrap(),
+            "secret.txt",
+            single_out.to_str().unwrap(),
+            "",
+            &cancel,
+        )
+        .unwrap_err();
+        assert_eq!(err_missing.kind(), std::io::ErrorKind::PermissionDenied);
+
+        // Correct password -> extracts exact bytes
+        let written = crate::archive_ops::extract_single_entry_to_file(
+            enc_zip.to_str().unwrap(),
+            "secret.txt",
+            single_out.to_str().unwrap(),
+            "velox-pass-123",
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(written as usize, payload.len());
+        assert_eq!(fs::read(&single_out).unwrap(), payload);
+
+        // 2. Encrypted AES-256 7z
+        let enc_7z = dir.path().join("locked.7z");
+        crate::archive_ops::compress_paths_with_password(
+            &[secret_file.to_string_lossy().into_owned()],
+            enc_7z.to_str().unwrap(),
+            crate::archive_ops::FMT_SEVEN_Z,
+            crate::archive_ops::LEVEL_NORMAL,
+            "seven-pass-456",
+            &cancel,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let single_7z_out = dir.path().join("preview_7z.txt");
+        let err_7z = crate::archive_ops::extract_single_entry_to_file(
+            enc_7z.to_str().unwrap(),
+            "secret.txt",
+            single_7z_out.to_str().unwrap(),
+            "",
+            &cancel,
+        )
+        .unwrap_err();
+        assert_eq!(err_7z.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let w7z = crate::archive_ops::extract_single_entry_to_file(
+            enc_7z.to_str().unwrap(),
+            "secret.txt",
+            single_7z_out.to_str().unwrap(),
+            "seven-pass-456",
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(w7z as usize, payload.len());
+        assert_eq!(fs::read(&single_7z_out).unwrap(), payload);
+    }
 }
