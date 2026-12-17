@@ -164,7 +164,7 @@ class FastFileGridCardView(context: Context) : View(context) {
         ellipsizedTitle = if (titlePaint.measureText(rawTitle) <= avail) {
             rawTitle
         } else {
-            TextUtils.ellipsize(rawTitle, titlePaint, avail, TextUtils.TruncateAt.MIDDLE)
+            TextUtils.ellipsize(rawTitle, titlePaint, avail, TextUtils.TruncateAt.END)
         }
         lastW = w
     }

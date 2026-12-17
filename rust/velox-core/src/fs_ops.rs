@@ -1230,35 +1230,105 @@ pub fn grep_folder_content(
     } else {
         query.to_lowercase()
     };
+    let needle_is_ascii = needle.is_ascii();
+    let needle_bytes = needle.as_bytes();
 
-    // Stage 1: Collect candidate text/code files <= 16 MB
+    // Stage 1: Collect candidate text/code files <= 16 MB (RawDir on Android/Linux for fast getdents64)
     const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
     const MAX_FILES: usize = 30_000;
     let mut candidates: Vec<String> = Vec::new();
     let mut stack = vec![Path::new(root).to_path_buf()];
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    let mut raw_buf: Vec<std::mem::MaybeUninit<u8>> =
+        vec![std::mem::MaybeUninit::uninit(); 64 * 1024];
+
     while let Some(dir) = stack.pop() {
         if candidates.len() >= MAX_FILES {
             break;
         }
-        let Ok(rd) = fs::read_dir(&dir) else { continue };
-        for item in rd.flatten() {
-            let Ok(ft) = item.file_type() else { continue };
-            if ft.is_symlink() {
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        {
+            use rustix::fd::AsFd;
+            use rustix::fs::{open, statat, AtFlags, FileType, Mode, OFlags, RawDir};
+            let Ok(fd) = open(
+                &dir,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) else {
                 continue;
-            }
-            let p = item.path();
-            let fname = item.file_name();
-            let nb = fname.to_string_lossy();
-            if ft.is_dir() {
-                if !should_skip_category_dir(nb.as_bytes(), &p.to_string_lossy()) && nb != ".git" {
-                    stack.push(p);
+            };
+            let dir_str = dir.to_string_lossy();
+            let dir_base = dir_str.trim_end_matches('/');
+            let mut raw_dir = RawDir::new(fd.as_fd(), &mut raw_buf);
+            while let Some(entry_res) = raw_dir.next() {
+                if candidates.len() >= MAX_FILES {
+                    break;
                 }
-            } else if ft.is_file() {
-                let cat = crate::soa::classify_category(nb.as_bytes(), crate::soa::FTYPE_FILE);
-                if cat == crate::soa::CAT_TEXT || nb.ends_with(".csv") || nb.ends_with(".tsv") {
-                    if let Ok(m) = item.metadata() {
-                        if m.len() > 0 && m.len() <= MAX_FILE_BYTES {
-                            candidates.push(p.to_string_lossy().into_owned());
+                let Ok(entry) = entry_res else { break };
+                let nb = entry.file_name().to_bytes();
+                if nb.is_empty() || nb == b"." || nb == b".." || nb == b".git" {
+                    continue;
+                }
+                let ft = entry.file_type();
+                if ft == FileType::Symlink {
+                    continue;
+                }
+                let name_str = String::from_utf8_lossy(nb);
+                let mut p_str = String::with_capacity(dir_base.len() + 1 + name_str.len());
+                p_str.push_str(dir_base);
+                p_str.push('/');
+                p_str.push_str(&name_str);
+                if ft == FileType::Directory {
+                    if !should_skip_category_dir(nb, &p_str) {
+                        stack.push(std::path::PathBuf::from(p_str));
+                    }
+                } else if ft == FileType::RegularFile || ft == FileType::Unknown {
+                    let cat = crate::soa::classify_category(nb, crate::soa::FTYPE_FILE);
+                    if cat == crate::soa::CAT_TEXT
+                        || nb.ends_with(b".csv")
+                        || nb.ends_with(b".tsv")
+                    {
+                        if let Ok(c_name) = std::ffi::CString::new(nb) {
+                            if let Ok(st) =
+                                statat(fd.as_fd(), c_name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW)
+                            {
+                                let sz = st.st_size as u64;
+                                if sz > 0 && sz <= MAX_FILE_BYTES {
+                                    candidates.push(p_str);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "android", target_os = "linux")))]
+        {
+            let Ok(rd) = fs::read_dir(&dir) else { continue };
+            for item in rd.flatten() {
+                if candidates.len() >= MAX_FILES {
+                    break;
+                }
+                let Ok(ft) = item.file_type() else { continue };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let p = item.path();
+                let fname = item.file_name();
+                let nb = fname.to_string_lossy();
+                if ft.is_dir() {
+                    if !should_skip_category_dir(nb.as_bytes(), &p.to_string_lossy())
+                        && nb != ".git"
+                    {
+                        stack.push(p);
+                    }
+                } else if ft.is_file() {
+                    let cat = crate::soa::classify_category(nb.as_bytes(), crate::soa::FTYPE_FILE);
+                    if cat == crate::soa::CAT_TEXT || nb.ends_with(".csv") || nb.ends_with(".tsv") {
+                        if let Ok(m) = item.metadata() {
+                            if m.len() > 0 && m.len() <= MAX_FILE_BYTES {
+                                candidates.push(p.to_string_lossy().into_owned());
+                            }
                         }
                     }
                 }
@@ -1266,7 +1336,7 @@ pub fn grep_folder_content(
         }
     }
 
-    // Stage 2: Parallel scan with Rayon + early exit once `max_results` reached
+    // Stage 2: Parallel scan with Rayon + zero-alloc SIMD ASCII search + early exit
     let limit = max_results.clamp(10, 1000);
     let found_total = AtomicUsize::new(0);
     let results: Vec<Vec<(u64, String, String)>> = candidates
@@ -1298,13 +1368,17 @@ pub fn grep_folder_content(
                 if line_no == 1 && crate::simd::is_likely_binary(&line_buf) {
                     break;
                 }
-                let text = String::from_utf8_lossy(&line_buf);
                 let matched = if case_sensitive {
-                    memchr::memmem::find(text.as_bytes(), needle.as_bytes()).is_some()
+                    memchr::memmem::find(&line_buf, needle_bytes).is_some()
+                } else if needle_is_ascii && line_buf.is_ascii() {
+                    crate::simd::ascii_contains_ignore_case(&line_buf, needle_bytes)
                 } else {
-                    text.to_lowercase().contains(&needle)
+                    String::from_utf8_lossy(&line_buf)
+                        .to_lowercase()
+                        .contains(&needle)
                 };
                 if matched {
+                    let text = String::from_utf8_lossy(&line_buf);
                     let clean: String = text
                         .trim()
                         .replace(['\r', '\n', '|'], " ")
@@ -1331,15 +1405,28 @@ pub fn diff_text_files(
     path_b: &str,
     max_lines: usize,
 ) -> io::Result<Vec<(char, usize, usize, String)>> {
+    use std::io::{BufRead, BufReader};
     let cap = max_lines.clamp(50, 3000);
+    const MAX_BYTES_PER_FILE: usize = 8 * 1024 * 1024;
     let read_lines = |p: &str| -> io::Result<Vec<String>> {
-        let raw = fs::read(p)?;
-        let text = String::from_utf8_lossy(&raw);
-        Ok(text
-            .lines()
-            .take(cap)
-            .map(|l| l.trim_end_matches('\r').to_string())
-            .collect())
+        let f = File::open(p)?;
+        let mut reader = BufReader::with_capacity(32 * 1024, f);
+        let mut out = Vec::with_capacity(cap.min(512));
+        let mut buf = Vec::with_capacity(256);
+        let mut total_bytes = 0usize;
+        while out.len() < cap && total_bytes < MAX_BYTES_PER_FILE {
+            buf.clear();
+            let n = reader.read_until(b'\n', &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            total_bytes += n;
+            while buf.last().copied() == Some(b'\n') || buf.last().copied() == Some(b'\r') {
+                buf.pop();
+            }
+            out.push(String::from_utf8_lossy(&buf).into_owned());
+        }
+        Ok(out)
     };
     let a = read_lines(path_a)?;
     let b = read_lines(path_b)?;
@@ -1467,6 +1554,8 @@ pub fn diff_directories(dir_a: &str, dir_b: &str, use_sha256: bool) -> io::Resul
 
     let mut same_count = 0u64;
     let mut rows = Vec::new();
+    let mut sha_pairs: Vec<(&str, u64, &str, &str)> = Vec::new();
+
     for (rel, (sz_a, full_a)) in &map_a {
         match map_b.get(rel) {
             None => rows.push(format!("ONLY_A|{sz_a}|{rel}")),
@@ -1474,19 +1563,30 @@ pub fn diff_directories(dir_a: &str, dir_b: &str, use_sha256: bool) -> io::Resul
                 if sz_a != sz_b {
                     rows.push(format!("MOD|{sz_a}|{sz_b}|{rel}"));
                 } else if use_sha256 {
-                    let ha = compute_sha256_only(full_a).ok();
-                    let hb = compute_sha256_only(full_b).ok();
-                    if ha.is_some() && ha == hb {
-                        same_count += 1;
-                    } else {
-                        rows.push(format!("MOD|{sz_a}|{sz_b}|{rel}"));
-                    }
+                    sha_pairs.push((rel.as_str(), *sz_a, full_a.as_str(), full_b.as_str()));
                 } else {
                     same_count += 1;
                 }
             }
         }
     }
+
+    if !sha_pairs.is_empty() {
+        let hash_matches = crate::pool::UFS_IO_POOL.scope_batch(sha_pairs.len(), |i| {
+            let (_, _, fa, fb) = sha_pairs[i];
+            let ha = compute_sha256_only(fa).ok();
+            let hb = compute_sha256_only(fb).ok();
+            ha.is_some() && ha == hb
+        });
+        for ((rel, sz, _, _), matched) in sha_pairs.into_iter().zip(hash_matches) {
+            if matched {
+                same_count += 1;
+            } else {
+                rows.push(format!("MOD|{sz}|{sz}|{rel}"));
+            }
+        }
+    }
+
     for (rel, (sz_b, _)) in &map_b {
         if !map_a.contains_key(rel) {
             rows.push(format!("ONLY_B|{sz_b}|{rel}"));

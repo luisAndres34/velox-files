@@ -662,7 +662,7 @@ class FloatingTopBar(
             setTypeface(null, Typeface.BOLD)
             setTextColor(FloatingPalette.TEXT_PRIMARY)
             maxLines = 1
-            ellipsize = TextUtils.TruncateAt.MIDDLE
+            ellipsize = TextUtils.TruncateAt.END
         }
         subtitleTv = TextView(context).apply {
             text = subtitle

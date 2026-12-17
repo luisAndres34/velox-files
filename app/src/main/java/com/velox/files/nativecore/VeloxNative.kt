@@ -460,6 +460,7 @@ object VeloxNative {
     external fun diffTextFiles(pathA: String, pathB: String, maxLines: Int): Array<String>?
     external fun diffDirectories(dirA: String, dirB: String, useSha256: Boolean): Array<String>?
     external fun addPathsToZip(zipPath: String, srcPaths: Array<String>, innerPrefix: String, level: Int): LongArray?
+    external fun addPathsToZipWithTask(taskId: Long, zipPath: String, srcPaths: Array<String>, innerPrefix: String, level: Int): LongArray?
     external fun renameZipEntry(zipPath: String, oldInner: String, newInner: String): Long
     external fun vaultEncryptFile(srcPath: String, dstPath: String, password: String): Long
     external fun vaultDecryptFile(srcPath: String, dstPath: String, password: String): Long

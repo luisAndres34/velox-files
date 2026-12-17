@@ -662,34 +662,33 @@ class NetworkBrowserActivity : AppCompatActivity() {
         }
     }
 
-    private inner class ServerListAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+    private inner class ServerVH(
+        val row: LinearLayout,
+        val badge: TextView,
+        val nameTv: TextView,
+        val hostTv: TextView
+    ) : RecyclerView.ViewHolder(row)
+
+    private inner class ServerListAdapter : RecyclerView.Adapter<ServerVH>() {
         override fun getItemCount(): Int = servers.size
-        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): ServerVH {
             val row = LinearLayout(this@NetworkBrowserActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(14.dpPx(), 12.dpPx(), 14.dpPx(), 12.dpPx())
+                background = FloatingMenuKit.createInteractivePillDrawable(
+                    this@NetworkBrowserActivity,
+                    FloatingPalette.SURFACE,
+                    FloatingPalette.DOCK_BORDER,
+                    radiusDp = 16f,
+                    strokeDp = 1f
+                )
                 layoutParams = RecyclerView.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { bottomMargin = 8.dpPx() }
             }
-            return object : RecyclerView.ViewHolder(row) {}
-        }
-
-        override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
-            val p = servers[position]
-            val row = holder.itemView as LinearLayout
-            row.removeAllViews()
-            row.background = FloatingMenuKit.createInteractivePillDrawable(
-                this@NetworkBrowserActivity,
-                FloatingPalette.SURFACE,
-                FloatingPalette.DOCK_BORDER,
-                radiusDp = 16f,
-                strokeDp = 1f
-            )
             val badge = TextView(this@NetworkBrowserActivity).apply {
-                text = p.protocol.name
                 setTextColor(0xFF04131D.toInt())
                 textSize = 11f
                 typeface = Typeface.DEFAULT_BOLD
@@ -710,23 +709,33 @@ class NetworkBrowserActivity : AppCompatActivity() {
                 orientation = LinearLayout.VERTICAL
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
-            col.addView(TextView(this@NetworkBrowserActivity).apply {
-                text = p.name
+            val nameTv = TextView(this@NetworkBrowserActivity).apply {
                 setTextColor(FloatingPalette.TEXT_PRIMARY)
                 textSize = 15f
                 typeface = Typeface.DEFAULT_BOLD
-            })
-            val sharePart = if (p.shareOrRoot.isNotEmpty()) "/${p.shareOrRoot.trimStart('/')}" else ""
-            col.addView(TextView(this@NetworkBrowserActivity).apply {
-                text = "${p.host}:${p.port}$sharePart"
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            val hostTv = TextView(this@NetworkBrowserActivity).apply {
                 setTextColor(FloatingPalette.TEXT_SECONDARY)
                 textSize = 12f
                 maxLines = 1
-                ellipsize = TextUtils.TruncateAt.MIDDLE
-            })
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            col.addView(nameTv)
+            col.addView(hostTv)
             row.addView(col)
-            row.setOnClickListener { connectToServer(p) }
-            row.setOnLongClickListener {
+            return ServerVH(row, badge, nameTv, hostTv)
+        }
+
+        override fun onBindViewHolder(holder: ServerVH, position: Int) {
+            val p = servers[position]
+            holder.badge.text = p.protocol.name
+            holder.nameTv.text = p.name
+            val sharePart = if (p.shareOrRoot.isNotEmpty()) "/${p.shareOrRoot.trimStart('/')}" else ""
+            holder.hostTv.text = "${p.host}:${p.port}$sharePart"
+            holder.row.setOnClickListener { connectToServer(p) }
+            holder.row.setOnLongClickListener {
                 FloatingMenuKit.showFloatingActionMenu(
                     this@NetworkBrowserActivity,
                     p.name,
@@ -765,62 +774,70 @@ class NetworkBrowserActivity : AppCompatActivity() {
         }
     }
 
-    private inner class RemoteEntriesAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+    private inner class RemoteVH(
+        val row: LinearLayout,
+        val badge: RemoteBadge,
+        val nameTv: TextView,
+        val subTv: TextView
+    ) : RecyclerView.ViewHolder(row)
+
+    private inner class RemoteEntriesAdapter : RecyclerView.Adapter<RemoteVH>() {
         override fun getItemCount(): Int = remoteEntries.size
-        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RemoteVH {
             val row = LinearLayout(this@NetworkBrowserActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(12.dpPx(), 9.dpPx(), 12.dpPx(), 9.dpPx())
+                background = FloatingMenuKit.createInteractivePillDrawable(
+                    this@NetworkBrowserActivity,
+                    FloatingPalette.SURFACE,
+                    FloatingPalette.DOCK_BORDER,
+                    radiusDp = 15f,
+                    strokeDp = 1f
+                )
                 layoutParams = RecyclerView.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { bottomMargin = 6.dpPx() }
             }
-            return object : RecyclerView.ViewHolder(row) {}
-        }
-
-        override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
-            val e = remoteEntries[position]
-            val row = holder.itemView as LinearLayout
-            row.removeAllViews()
-            row.background = FloatingMenuKit.createInteractivePillDrawable(
-                this@NetworkBrowserActivity,
-                FloatingPalette.SURFACE,
-                FloatingPalette.DOCK_BORDER,
-                radiusDp = 15f,
-                strokeDp = 1f
-            )
-            val cat = if (e.isDir) VeloxNative.CAT_DIR else VeloxFileOpener.inferCategory(e.name)
-            row.addView(RemoteBadge(this@NetworkBrowserActivity).apply {
-                isDir = e.isDir
-                category = cat
-            }, LinearLayout.LayoutParams(40.dpPx(), 40.dpPx()).apply { marginEnd = 10.dpPx() })
+            val badge = RemoteBadge(this@NetworkBrowserActivity)
+            row.addView(badge, LinearLayout.LayoutParams(40.dpPx(), 40.dpPx()).apply { marginEnd = 10.dpPx() })
 
             val col = LinearLayout(this@NetworkBrowserActivity).apply {
                 orientation = LinearLayout.VERTICAL
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
-            col.addView(TextView(this@NetworkBrowserActivity).apply {
-                text = e.name
+            val nameTv = TextView(this@NetworkBrowserActivity).apply {
                 setTextColor(FloatingPalette.TEXT_PRIMARY)
                 textSize = 14.5f
                 typeface = Typeface.DEFAULT_BOLD
                 maxLines = 1
-                ellipsize = TextUtils.TruncateAt.MIDDLE
-            })
-            val sub = if (e.isDir) "Carpeta remota" else Formatters.formatBytes(e.size)
-            col.addView(TextView(this@NetworkBrowserActivity).apply {
-                text = sub
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            val subTv = TextView(this@NetworkBrowserActivity).apply {
                 setTextColor(FloatingPalette.TEXT_SECONDARY)
                 textSize = 11.5f
-            })
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            col.addView(nameTv)
+            col.addView(subTv)
             row.addView(col)
+            return RemoteVH(row, badge, nameTv, subTv)
+        }
 
-            row.setOnClickListener {
+        override fun onBindViewHolder(holder: RemoteVH, position: Int) {
+            val e = remoteEntries[position]
+            val cat = if (e.isDir) VeloxNative.CAT_DIR else VeloxFileOpener.inferCategory(e.name)
+            holder.badge.isDir = e.isDir
+            holder.badge.category = cat
+            holder.badge.invalidate()
+            holder.nameTv.text = e.name
+            holder.subTv.text = if (e.isDir) "Carpeta remota" else Formatters.formatBytes(e.size)
+            holder.row.setOnClickListener {
                 if (e.isDir) loadRemoteDir(e.path) else openRemoteFileInViewer(e)
             }
-            row.setOnLongClickListener {
+            holder.row.setOnLongClickListener {
                 showRemoteEntryActions(e)
                 true
             }

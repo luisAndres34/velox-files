@@ -4229,6 +4229,43 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_addPathsToZip
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_addPathsToZipWithTask<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    task_id: jlong,
+    zip_path: JString<'local>,
+    src_paths: JObjectArray<'local, JString<'local>>,
+    inner_prefix: JString<'local>,
+    level: jint,
+) -> jlongArray {
+    with_env_safe(unowned_env, |env| {
+        let Some(zp) = get_string(env, &zip_path) else {
+            return std::ptr::null_mut();
+        };
+        let pref = get_string(env, &inner_prefix).unwrap_or_default();
+        let srcs = read_string_array(env, &src_paths);
+        let state = REGISTRY.tasks.read().get(&task_id).cloned();
+        let fallback_cancel = AtomicBool::new(false);
+        let (cancel_ref, bytes_ref, files_ref) = match state.as_deref() {
+            Some(st) => (&st.cancel, Some(&st.bytes_done), Some(&st.files_done)),
+            None => (&fallback_cancel, None, None),
+        };
+        match crate::archive_ops::add_paths_to_zip_with_progress(
+            &zp,
+            &srcs,
+            &pref,
+            level.clamp(0, 3) as u8,
+            cancel_ref,
+            bytes_ref,
+            files_ref,
+        ) {
+            Ok((files, bytes)) => make_long_array(env, &[files as jlong, bytes as jlong]),
+            Err(_) => std::ptr::null_mut(),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_renameZipEntry<'local>(
     unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,

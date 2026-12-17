@@ -52,6 +52,7 @@ class TextViewerActivity : AppCompatActivity() {
         const val EXTRA_PATH = "extra_path"
         const val EXTRA_HEX_MODE = "extra_hex_mode"
         const val EXTRA_START_IN_EDIT = "extra_start_in_edit"
+        const val EXTRA_INITIAL_LINE = "extra_initial_line"
     }
 
     private lateinit var canvasView: FastTextCanvasView
@@ -75,8 +76,10 @@ class TextViewerActivity : AppCompatActivity() {
     private var topBarHeightEstimatePx = 0
     private var isMarkdownFile: Boolean = false
     private var markdownPreviewActive: Boolean = false
+    private var charsetReaderActive: Boolean = false
     private var isInlineEditing: Boolean = false
     private var startInEditMode: Boolean = false
+    private var initialLineOneBased: Long = 0L
     private var selectedCharset: java.nio.charset.Charset = Charsets.UTF_8
     private var selectedCharsetLabel: String = "UTF-8"
 
@@ -111,6 +114,7 @@ class TextViewerActivity : AppCompatActivity() {
         }
         val startHex = intent.getBooleanExtra(EXTRA_HEX_MODE, false)
         startInEditMode = intent.getBooleanExtra(EXTRA_START_IN_EDIT, false)
+        initialLineOneBased = intent.getLongExtra(EXTRA_INITIAL_LINE, 0L)
         val dispLower = source?.displayName?.lowercase().orEmpty()
         isMarkdownFile = !startHex && (dispLower.endsWith(".md") || dispLower.endsWith(".markdown"))
 
@@ -471,10 +475,17 @@ class TextViewerActivity : AppCompatActivity() {
             scrubberView.setScrubEnabled(true)
             updateSubtitle(info)
 
+            if (initialLineOneBased > 1L && !useHex) {
+                val targetZero = (initialLineOneBased - 1L).coerceAtLeast(0L)
+                initialLineOneBased = 0L
+                canvasView.post { canvasView.jumpToLine(targetZero) }
+            }
+
             if (startInEditMode && source?.path != null) {
                 startInEditMode = false
                 enterDirectFullScreenEdit()
             } else if (isMarkdownFile && !useHex && fileSize <= 2 * 1024 * 1024L &&
+                intent.getLongExtra(EXTRA_INITIAL_LINE, 0L) <= 0L &&
                 VeloxPrefs.renderMarkdownByDefault(this@TextViewerActivity)
             ) {
                 loadAndShowMarkdownPreview()
@@ -661,15 +672,19 @@ class TextViewerActivity : AppCompatActivity() {
     private fun loadAndShowMarkdownPreview() {
         val id = docId
         val path = source?.path
+        val cs = selectedCharset
         lifecycleScope.launch {
             val rendered = withContext(Dispatchers.IO) {
                 val raw = if (path != null) {
-                    try { java.io.File(path).readText(Charsets.UTF_8) } catch (_: Throwable) { null }
+                    try { java.io.File(path).readText(cs) } catch (_: Throwable) { null }
                 } else if (id != 0L) {
                     VeloxNative.readTextLines(id, 0, 4000, 262_144)?.joinToString("\n")
                 } else null
                 raw?.let { MarkdownRenderer.render(it) }
             } ?: return@launch
+            charsetReaderActive = false
+            markdownTextView.typeface = Typeface.DEFAULT
+            markdownTextView.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15f)
             markdownTextView.text = rendered
             markdownPreviewActive = true
             canvasView.visibility = View.GONE
@@ -677,15 +692,44 @@ class TextViewerActivity : AppCompatActivity() {
             markdownScrollView.visibility = View.VISIBLE
             mdDockBtn?.setLabel("Código")
             mdDockBtn?.setActive(true)
+            lastInfo?.let { updateSubtitle(it) }
+        }
+    }
+
+    private fun loadCharsetReadOnlyView() {
+        val path = source?.path ?: return
+        val cs = selectedCharset
+        lifecycleScope.launch {
+            val text = withContext(Dispatchers.IO) {
+                try { java.io.File(path).readText(cs) } catch (_: Throwable) { null }
+            }
+            if (text == null) {
+                Toast.makeText(this@TextViewerActivity, "No se pudo leer con $selectedCharsetLabel", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            markdownPreviewActive = false
+            charsetReaderActive = true
+            markdownTextView.typeface = Typeface.MONOSPACE
+            markdownTextView.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            markdownTextView.text = text
+            canvasView.visibility = View.GONE
+            scrubberView.visibility = View.GONE
+            markdownScrollView.visibility = View.VISIBLE
+            lastInfo?.let { updateSubtitle(it) }
         }
     }
 
     private fun toggleMarkdownPreview() {
         if (markdownPreviewActive) {
             markdownPreviewActive = false
-            markdownScrollView.visibility = View.GONE
-            canvasView.visibility = View.VISIBLE
-            scrubberView.visibility = if (chromeVisible) View.VISIBLE else View.GONE
+            if (selectedCharset != Charsets.UTF_8 && source?.path != null) {
+                loadCharsetReadOnlyView()
+            } else {
+                charsetReaderActive = false
+                markdownScrollView.visibility = View.GONE
+                canvasView.visibility = View.VISIBLE
+                scrubberView.visibility = if (chromeVisible) View.VISIBLE else View.GONE
+            }
             mdDockBtn?.setLabel("MD")
             mdDockBtn?.setActive(false)
         } else {
@@ -727,6 +771,7 @@ class TextViewerActivity : AppCompatActivity() {
     }
 
     private fun showCharsetPickerDialog() {
+        val path = source?.path ?: return
         val options = listOf(
             "UTF-8" to Charsets.UTF_8,
             "Windows-1252" to java.nio.charset.Charset.forName("windows-1252"),
@@ -738,22 +783,35 @@ class TextViewerActivity : AppCompatActivity() {
         FloatingMenuKit.showFloatingChoices(
             context = this,
             title = "Codificación de texto",
-            subtitle = "Se usará al recargar en editor/vista y al guardar.",
+            subtitle = "Se aplicará al leer y guardar el archivo.",
             items = options.map { it.first },
             selectedIndex = curIdx
         ) { which ->
-            selectedCharsetLabel = options[which].first.substringBefore(" ")
-            selectedCharset = options[which].second
+            val chosenCs = options[which].second
+            val chosenLbl = options[which].first.substringBefore(" ")
+            val f = java.io.File(path)
+            if (chosenCs != Charsets.UTF_8 && f.length() > 2 * 1024 * 1024L) {
+                Toast.makeText(
+                    this,
+                    "El selector manual de codificación está limitado a archivos de hasta 2 MB",
+                    Toast.LENGTH_LONG
+                ).show()
+                return@showFloatingChoices
+            }
+            selectedCharsetLabel = chosenLbl
+            selectedCharset = chosenCs
             Toast.makeText(this, "Codificación: $selectedCharsetLabel", Toast.LENGTH_SHORT).show()
-            if (isInlineEditing) {
-                enterDirectFullScreenEdit()
-            } else if (markdownPreviewActive) {
-                loadAndShowMarkdownPreview()
-            } else if (source?.path != null && selectedCharset != Charsets.UTF_8) {
-                // Reload in full-screen editor/reader with chosen non-UTF-8 encoding
-                enterDirectFullScreenEdit()
-            } else {
-                lastInfo?.let { updateSubtitle(it) }
+            when {
+                isInlineEditing -> enterDirectFullScreenEdit()
+                markdownPreviewActive -> loadAndShowMarkdownPreview()
+                chosenCs != Charsets.UTF_8 -> loadCharsetReadOnlyView()
+                else -> {
+                    charsetReaderActive = false
+                    markdownScrollView.visibility = View.GONE
+                    canvasView.visibility = View.VISIBLE
+                    scrubberView.visibility = if (chromeVisible) View.VISIBLE else View.GONE
+                    lastInfo?.let { updateSubtitle(it) }
+                }
             }
         }
     }
@@ -901,7 +959,36 @@ class TextViewerActivity : AppCompatActivity() {
             }
             if (ok) {
                 Toast.makeText(this@TextViewerActivity, "Guardado atómicamente ($selectedCharsetLabel)", Toast.LENGTH_SHORT).show()
-                recreate()
+                isInlineEditing = false
+                inlineEditorScroll.visibility = View.GONE
+                editorActionBar.visibility = View.GONE
+                floatingDock.visibility = View.VISIBLE
+                // Re-open Rust mmap handle in-place so selectedCharset & state are preserved without recreate()
+                if (docId != 0L) {
+                    VeloxNative.closeTextDocument(docId)
+                    docId = 0L
+                }
+                val (newHandle, newInfo) = withContext(Dispatchers.IO) {
+                    val h = VeloxNative.openTextDocument(path)
+                    val inf = if (h != 0L) VeloxNative.getTextDocumentInfo(h) else null
+                    h to inf
+                }
+                if (newHandle != 0L && newInfo != null) {
+                    docId = newHandle
+                    lastInfo = newInfo
+                    canvasView.bindDocument(docId, newInfo[0], newInfo[1], canvasView.isHexMode())
+                }
+                when {
+                    markdownPreviewActive -> loadAndShowMarkdownPreview()
+                    selectedCharset != Charsets.UTF_8 -> loadCharsetReadOnlyView()
+                    else -> {
+                        charsetReaderActive = false
+                        markdownScrollView.visibility = View.GONE
+                        canvasView.visibility = View.VISIBLE
+                        scrubberView.visibility = if (chromeVisible) View.VISIBLE else View.GONE
+                        lastInfo?.let { updateSubtitle(it) }
+                    }
+                }
             } else {
                 Toast.makeText(this@TextViewerActivity, "Error al guardar cambios", Toast.LENGTH_SHORT).show()
             }

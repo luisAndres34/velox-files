@@ -65,6 +65,7 @@ class DiffActivity : AppCompatActivity() {
     // Dir diff state
     private data class DirDiffRow(val status: Char, val sizeA: Long, val sizeB: Long, val relPath: String)
     private var allDirRows: List<DirDiffRow> = emptyList()
+    private var dirSameCount: Long = 0L
     private var dirFilter: Char = '*' // '*', 'M', 'A', 'B'
     private var useSha256: Boolean = false
 
@@ -107,7 +108,7 @@ class DiffActivity : AppCompatActivity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setPadding(16.dpPx(), 4.dpPx(), 16.dpPx(), 6.dpPx())
             maxLines = 2
-            ellipsize = TextUtils.TruncateAt.MIDDLE
+            ellipsize = TextUtils.TruncateAt.END
         }
         col.addView(summaryTv)
 
@@ -235,19 +236,45 @@ class DiffActivity : AppCompatActivity() {
                 allTextRows = rows
                 renderTextDiff()
             } else {
+                var sameCount = 0L
                 val rows = withContext(Dispatchers.IO) {
                     VeloxNative.diffDirectories(pathA, pathB, useSha256)?.mapNotNull { raw ->
                         val p = raw.split('|', limit = 4)
-                        if (p.size < 4) return@mapNotNull null
-                        DirDiffRow(
-                            status = p[0].firstOrNull() ?: 'M',
-                            sizeA = p[1].toLongOrNull() ?: 0L,
-                            sizeB = p[2].toLongOrNull() ?: 0L,
-                            relPath = p[3]
-                        )
+                        when (p.firstOrNull()) {
+                            "SAME" -> {
+                                sameCount = p.getOrNull(1)?.toLongOrNull() ?: 0L
+                                null
+                            }
+                            "MOD" -> {
+                                if (p.size < 4) null else DirDiffRow(
+                                    status = 'M',
+                                    sizeA = p[1].toLongOrNull() ?: 0L,
+                                    sizeB = p[2].toLongOrNull() ?: 0L,
+                                    relPath = p[3]
+                                )
+                            }
+                            "ONLY_A" -> {
+                                if (p.size < 3) null else DirDiffRow(
+                                    status = 'A',
+                                    sizeA = p[1].toLongOrNull() ?: 0L,
+                                    sizeB = 0L,
+                                    relPath = p[2]
+                                )
+                            }
+                            "ONLY_B" -> {
+                                if (p.size < 3) null else DirDiffRow(
+                                    status = 'B',
+                                    sizeA = 0L,
+                                    sizeB = p[1].toLongOrNull() ?: 0L,
+                                    relPath = p[2]
+                                )
+                            }
+                            else -> null
+                        }
                     } ?: emptyList()
                 }
                 loadingBar.visibility = View.GONE
+                dirSameCount = sameCount
                 allDirRows = rows
                 renderDirDiff()
             }
@@ -273,9 +300,9 @@ class DiffActivity : AppCompatActivity() {
         val onlyB = allDirRows.count { it.status == 'B' }
         val modeLabel = if (useSha256) "SHA-256" else "tamaño"
         summaryTv.text = if (allDirRows.isEmpty()) {
-            "Las carpetas coinciden completamente (por $modeLabel)"
+            "Las carpetas coinciden completamente ($dirSameCount iguales por $modeLabel)"
         } else {
-            "$mod modificados • $onlyA solo en A • $onlyB solo en B ($modeLabel)"
+            "$mod modificados • $onlyA solo en A • $onlyB solo en B • $dirSameCount iguales ($modeLabel)"
         }
         val filtered = if (dirFilter == '*') allDirRows else allDirRows.filter { it.status == dirFilter }
         emptyTv.visibility = if (filtered.isEmpty()) View.VISIBLE else View.GONE
@@ -355,78 +382,87 @@ class DiffActivity : AppCompatActivity() {
         }
     }
 
+    private inner class DirDiffHolder(
+        val card: LinearLayout,
+        val badgeTv: TextView,
+        val pathTv: TextView,
+        val metaTv: TextView
+    ) : RecyclerView.ViewHolder(card)
+
     private inner class DirDiffAdapter(private val rows: List<DirDiffRow>) :
-        RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+        RecyclerView.Adapter<DirDiffHolder>() {
 
         override fun getItemCount(): Int = rows.size
 
-        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): DirDiffHolder {
             val card = LinearLayout(this@DiffActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(12.dpPx(), 10.dpPx(), 12.dpPx(), 10.dpPx())
+                background = FloatingMenuKit.createInteractivePillDrawable(
+                    this@DiffActivity,
+                    FloatingPalette.SURFACE,
+                    FloatingPalette.DOCK_BORDER,
+                    radiusDp = 14f,
+                    strokeDp = 1f
+                )
                 layoutParams = RecyclerView.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { bottomMargin = 6.dpPx() }
             }
-            return object : RecyclerView.ViewHolder(card) {}
-        }
-
-        override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
-            val r = rows[position]
-            val card = holder.itemView as LinearLayout
-            card.removeAllViews()
-            card.background = FloatingMenuKit.createInteractivePillDrawable(
-                this@DiffActivity,
-                FloatingPalette.SURFACE,
-                FloatingPalette.DOCK_BORDER,
-                radiusDp = 14f,
-                strokeDp = 1f
-            )
-
-            val (badgeText, badgeBg, badgeFg) = when (r.status) {
-                'M' -> Triple("MOD", 0x33F59E0B, 0xFFF59E0B.toInt())
-                'A' -> Triple("A", 0x3338BDF8, 0xFF38BDF8.toInt())
-                else -> Triple("B", 0x333FB950, 0xFF3FB950.toInt())
-            }
-            card.addView(TextView(this@DiffActivity).apply {
-                text = badgeText
-                setTextColor(badgeFg)
+            val badgeTv = TextView(this@DiffActivity).apply {
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 typeface = Typeface.DEFAULT_BOLD
                 gravity = Gravity.CENTER
                 setPadding(8.dpPx(), 4.dpPx(), 8.dpPx(), 4.dpPx())
-                background = FloatingMenuKit.createCapsuleBackground(
-                    this@DiffActivity, badgeBg, Color.TRANSPARENT, radiusDp = 8f, strokeDp = 0f
-                )
-            }, LinearLayout.LayoutParams(48.dpPx(), ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = 10.dpPx() })
+            }
+            card.addView(badgeTv, LinearLayout.LayoutParams(48.dpPx(), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = 10.dpPx()
+            })
 
             val col = LinearLayout(this@DiffActivity).apply {
                 orientation = LinearLayout.VERTICAL
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
-            col.addView(TextView(this@DiffActivity).apply {
-                text = r.relPath
+            val pathTv = TextView(this@DiffActivity).apply {
                 setTextColor(FloatingPalette.TEXT_PRIMARY)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
                 typeface = Typeface.DEFAULT_BOLD
                 maxLines = 2
-                ellipsize = TextUtils.TruncateAt.MIDDLE
-            })
-            val meta = when (r.status) {
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            val metaTv = TextView(this@DiffActivity).apply {
+                setTextColor(FloatingPalette.TEXT_SECONDARY)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            col.addView(pathTv)
+            col.addView(metaTv)
+            card.addView(col)
+            return DirDiffHolder(card, badgeTv, pathTv, metaTv)
+        }
+
+        override fun onBindViewHolder(holder: DirDiffHolder, position: Int) {
+            val r = rows[position]
+            val (badgeText, badgeBg, badgeFg) = when (r.status) {
+                'M' -> Triple("MOD", 0x33F59E0B, 0xFFF59E0B.toInt())
+                'A' -> Triple("A", 0x3338BDF8, 0xFF38BDF8.toInt())
+                else -> Triple("B", 0x333FB950, 0xFF3FB950.toInt())
+            }
+            holder.badgeTv.text = badgeText
+            holder.badgeTv.setTextColor(badgeFg)
+            holder.badgeTv.background = FloatingMenuKit.createCapsuleBackground(
+                this@DiffActivity, badgeBg, Color.TRANSPARENT, radiusDp = 8f, strokeDp = 0f
+            )
+            holder.pathTv.text = r.relPath
+            holder.metaTv.text = when (r.status) {
                 'M' -> "A: ${Formatters.formatBytes(r.sizeA)}  →  B: ${Formatters.formatBytes(r.sizeB)}"
                 'A' -> "Solo en A • ${Formatters.formatBytes(r.sizeA)}"
                 else -> "Solo en B • ${Formatters.formatBytes(r.sizeB)}"
             }
-            col.addView(TextView(this@DiffActivity).apply {
-                text = meta
-                setTextColor(FloatingPalette.TEXT_SECONDARY)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            })
-            card.addView(col)
-
-            card.setOnClickListener {
+            holder.card.setOnClickListener {
                 val fa = File(pathA, r.relPath)
                 val fb = File(pathB, r.relPath)
                 when (r.status) {

@@ -150,7 +150,7 @@ class StorageAnalyzerActivity : AppCompatActivity() {
             setTextColor(FloatingPalette.TEXT_SECONDARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             maxLines = 2
-            ellipsize = TextUtils.TruncateAt.MIDDLE
+            ellipsize = TextUtils.TruncateAt.END
         }
         barChartView = ProportionalBarView(this)
         summaryCard.addView(summaryHeadline)
@@ -572,6 +572,7 @@ class StorageAnalyzerActivity : AppCompatActivity() {
     private inner class ProportionalBarView(context: android.content.Context) : View(context) {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val rect = RectF()
+        private val clipPath = android.graphics.Path()
         private var segments: List<Pair<Long, Int>> = emptyList()
 
         fun setSegments(segs: List<Pair<Long, Int>>) {
@@ -591,8 +592,9 @@ class StorageAnalyzerActivity : AppCompatActivity() {
             if (total <= 0L) return
 
             val save = canvas.save()
-            val clip = android.graphics.Path().apply { addRoundRect(rect, r, r, android.graphics.Path.Direction.CW) }
-            canvas.clipPath(clip)
+            clipPath.reset()
+            clipPath.addRoundRect(rect, r, r, android.graphics.Path.Direction.CW)
+            canvas.clipPath(clipPath)
             var x = 0f
             val gap = 2f * dp
             segments.forEachIndexed { idx, (sz, col) ->
@@ -624,6 +626,35 @@ class StorageAnalyzerActivity : AppCompatActivity() {
         }
     }
 
+    private inner class BannerVH(
+        val root: LinearLayout,
+        val titleTv: TextView,
+        val subTv: TextView,
+        val btn: TextView
+    ) : RecyclerView.ViewHolder(root)
+
+    private inner class FolderVH(
+        val root: LinearLayout,
+        val dot: View,
+        val nameTv: TextView,
+        val sizeTv: TextView,
+        val bar: View,
+        val spacer: View
+    ) : RecyclerView.ViewHolder(root)
+
+    private inner class DupHeaderVH(
+        val root: LinearLayout,
+        val textTv: TextView
+    ) : RecyclerView.ViewHolder(root)
+
+    private inner class FileRowVH(
+        val root: LinearLayout,
+        val badge: SimpleBadge,
+        val nameTv: TextView,
+        val tagTv: TextView,
+        val subTv: TextView
+    ) : RecyclerView.ViewHolder(root)
+
     private inner class AnalyzerAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
 
         override fun getItemViewType(position: Int): Int = when (visibleRows[position]) {
@@ -636,254 +667,268 @@ class StorageAnalyzerActivity : AppCompatActivity() {
         override fun getItemCount(): Int = visibleRows.size
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
-            val container = LinearLayout(this@StorageAnalyzerActivity).apply {
-                layoutParams = RecyclerView.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                )
+            return when (viewType) {
+                0 -> {
+                    val root = LinearLayout(this@StorageAnalyzerActivity).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(14.dpPx(), 12.dpPx(), 14.dpPx(), 12.dpPx())
+                        background = FloatingMenuKit.createCapsuleBackground(
+                            this@StorageAnalyzerActivity,
+                            FloatingPalette.DOCK_ELEVATED,
+                            FloatingPalette.DOCK_BORDER,
+                            radiusDp = 16f,
+                            strokeDp = 1f
+                        )
+                        layoutParams = RecyclerView.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply { bottomMargin = 10.dpPx() }
+                    }
+                    val titleTv = TextView(this@StorageAnalyzerActivity).apply {
+                        setTextColor(FloatingPalette.TEXT_PRIMARY)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                        typeface = Typeface.DEFAULT_BOLD
+                    }
+                    val subTv = TextView(this@StorageAnalyzerActivity).apply {
+                        setTextColor(FloatingPalette.TEXT_SECONDARY)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    }
+                    val btn = TextView(this@StorageAnalyzerActivity).apply {
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                        typeface = Typeface.DEFAULT_BOLD
+                        gravity = Gravity.CENTER
+                        setPadding(14.dpPx(), 8.dpPx(), 14.dpPx(), 8.dpPx())
+                    }
+                    root.addView(titleTv)
+                    root.addView(subTv)
+                    root.addView(btn, LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = 8.dpPx() })
+                    BannerVH(root, titleTv, subTv, btn)
+                }
+                1 -> {
+                    val root = LinearLayout(this@StorageAnalyzerActivity).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(14.dpPx(), 11.dpPx(), 14.dpPx(), 11.dpPx())
+                        background = FloatingMenuKit.createInteractivePillDrawable(
+                            this@StorageAnalyzerActivity,
+                            FloatingPalette.SURFACE,
+                            FloatingPalette.DOCK_BORDER,
+                            radiusDp = 16f,
+                            strokeDp = 1f
+                        )
+                        layoutParams = RecyclerView.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply { bottomMargin = 6.dpPx() }
+                    }
+                    val topLine = LinearLayout(this@StorageAnalyzerActivity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                    }
+                    val dot = View(this@StorageAnalyzerActivity)
+                    topLine.addView(dot, LinearLayout.LayoutParams(10.dpPx(), 10.dpPx()).apply { marginEnd = 10.dpPx() })
+                    val nameTv = TextView(this@StorageAnalyzerActivity).apply {
+                        setTextColor(FloatingPalette.TEXT_PRIMARY)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                        typeface = Typeface.DEFAULT_BOLD
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+                    val sizeTv = TextView(this@StorageAnalyzerActivity).apply {
+                        setTextColor(FloatingPalette.ACCENT)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                        typeface = Typeface.DEFAULT_BOLD
+                    }
+                    topLine.addView(nameTv)
+                    topLine.addView(sizeTv)
+                    root.addView(topLine)
+
+                    val track = FrameLayout(this@StorageAnalyzerActivity).apply {
+                        background = FloatingMenuKit.createCapsuleBackground(
+                            this@StorageAnalyzerActivity,
+                            FloatingPalette.CHIP_BG,
+                            Color.TRANSPARENT,
+                            radiusDp = 4f,
+                            strokeDp = 0f
+                        )
+                    }
+                    val fillRow = LinearLayout(this@StorageAnalyzerActivity).apply { orientation = LinearLayout.HORIZONTAL }
+                    val bar = View(this@StorageAnalyzerActivity)
+                    val spacer = View(this@StorageAnalyzerActivity)
+                    fillRow.addView(bar, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.5f))
+                    fillRow.addView(spacer, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.5f))
+                    track.addView(fillRow, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                    root.addView(track, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 6.dpPx()).apply {
+                        topMargin = 8.dpPx()
+                    })
+                    FolderVH(root, dot, nameTv, sizeTv, bar, spacer)
+                }
+                2 -> {
+                    val root = LinearLayout(this@StorageAnalyzerActivity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        setPadding(6.dpPx(), 10.dpPx(), 6.dpPx(), 4.dpPx())
+                        layoutParams = RecyclerView.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply { bottomMargin = 2.dpPx() }
+                    }
+                    val textTv = TextView(this@StorageAnalyzerActivity).apply {
+                        setTextColor(FloatingPalette.ACCENT)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                        typeface = Typeface.DEFAULT_BOLD
+                    }
+                    root.addView(textTv)
+                    DupHeaderVH(root, textTv)
+                }
+                else -> {
+                    val root = LinearLayout(this@StorageAnalyzerActivity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(12.dpPx(), 9.dpPx(), 12.dpPx(), 9.dpPx())
+                        layoutParams = RecyclerView.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply { bottomMargin = 6.dpPx() }
+                    }
+                    val badge = SimpleBadge(this@StorageAnalyzerActivity)
+                    root.addView(badge, LinearLayout.LayoutParams(40.dpPx(), 40.dpPx()).apply { marginEnd = 10.dpPx() })
+
+                    val col = LinearLayout(this@StorageAnalyzerActivity).apply {
+                        orientation = LinearLayout.VERTICAL
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+                    val titleRow = LinearLayout(this@StorageAnalyzerActivity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                    }
+                    val nameTv = TextView(this@StorageAnalyzerActivity).apply {
+                        setTextColor(FloatingPalette.TEXT_PRIMARY)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                        typeface = Typeface.DEFAULT_BOLD
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+                    val tagTv = TextView(this@StorageAnalyzerActivity).apply {
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                        typeface = Typeface.DEFAULT_BOLD
+                        setPadding(7.dpPx(), 2.dpPx(), 7.dpPx(), 2.dpPx())
+                    }
+                    titleRow.addView(nameTv)
+                    titleRow.addView(tagTv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        marginStart = 6.dpPx()
+                    })
+                    val subTv = TextView(this@StorageAnalyzerActivity).apply {
+                        setTextColor(FloatingPalette.TEXT_SECONDARY)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.START
+                    }
+                    col.addView(titleRow)
+                    col.addView(subTv)
+                    root.addView(col)
+                    FileRowVH(root, badge, nameTv, tagTv, subTv)
+                }
             }
-            return object : RecyclerView.ViewHolder(container) {}
         }
 
         override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
-            val root = holder.itemView as LinearLayout
-            root.removeAllViews()
             when (val row = visibleRows[position]) {
-                is ListRow.BannerAction -> bindBanner(root, row)
-                is ListRow.FolderRow -> bindFolder(root, row)
-                is ListRow.DupHeader -> bindDupHeader(root, row)
-                is ListRow.FileRow -> bindFileRow(root, row, position)
-            }
-        }
-
-        private fun bindBanner(root: LinearLayout, row: ListRow.BannerAction) {
-            root.orientation = LinearLayout.VERTICAL
-            root.setPadding(14.dpPx(), 12.dpPx(), 14.dpPx(), 12.dpPx())
-            (root.layoutParams as RecyclerView.LayoutParams).bottomMargin = 10.dpPx()
-            root.background = FloatingMenuKit.createCapsuleBackground(
-                this@StorageAnalyzerActivity,
-                FloatingPalette.DOCK_ELEVATED,
-                FloatingPalette.DOCK_BORDER,
-                radiusDp = 16f,
-                strokeDp = 1f
-            )
-            root.addView(TextView(this@StorageAnalyzerActivity).apply {
-                text = row.title
-                setTextColor(FloatingPalette.TEXT_PRIMARY)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                typeface = Typeface.DEFAULT_BOLD
-            })
-            root.addView(TextView(this@StorageAnalyzerActivity).apply {
-                text = row.subtitle
-                setTextColor(FloatingPalette.TEXT_SECONDARY)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            })
-            val btn = TextView(this@StorageAnalyzerActivity).apply {
-                text = row.buttonLabel
-                val fill = if (row.danger) FloatingPalette.DANGER else FloatingPalette.ACCENT
-                val txt = if (row.danger) Color.WHITE else 0xFF04131D.toInt()
-                setTextColor(txt)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                typeface = Typeface.DEFAULT_BOLD
-                gravity = Gravity.CENTER
-                setPadding(14.dpPx(), 8.dpPx(), 14.dpPx(), 8.dpPx())
-                background = FloatingMenuKit.createInteractivePillDrawable(
-                    this@StorageAnalyzerActivity,
-                    fill,
-                    Color.TRANSPARENT,
-                    radiusDp = 14f,
-                    strokeDp = 0f
-                )
-                setOnClickListener { row.onClick() }
-            }
-            root.addView(btn, LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = 8.dpPx() })
-        }
-
-        private fun bindFolder(root: LinearLayout, row: ListRow.FolderRow) {
-            root.orientation = LinearLayout.VERTICAL
-            root.setPadding(14.dpPx(), 11.dpPx(), 14.dpPx(), 11.dpPx())
-            (root.layoutParams as RecyclerView.LayoutParams).bottomMargin = 6.dpPx()
-            root.background = FloatingMenuKit.createInteractivePillDrawable(
-                this@StorageAnalyzerActivity,
-                FloatingPalette.SURFACE,
-                FloatingPalette.DOCK_BORDER,
-                radiusDp = 16f,
-                strokeDp = 1f
-            )
-            val topLine = LinearLayout(this@StorageAnalyzerActivity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            val dot = View(this@StorageAnalyzerActivity).apply {
-                background = FloatingMenuKit.createCapsuleBackground(
-                    this@StorageAnalyzerActivity,
-                    row.item.color,
-                    Color.TRANSPARENT,
-                    radiusDp = 5f,
-                    strokeDp = 0f
-                )
-            }
-            topLine.addView(dot, LinearLayout.LayoutParams(10.dpPx(), 10.dpPx()).apply { marginEnd = 10.dpPx() })
-            topLine.addView(TextView(this@StorageAnalyzerActivity).apply {
-                text = File(row.item.path).name.ifEmpty { row.item.path }
-                setTextColor(FloatingPalette.TEXT_PRIMARY)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
-                typeface = Typeface.DEFAULT_BOLD
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.MIDDLE
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            })
-            val pct = (row.share * 100f).toInt()
-            topLine.addView(TextView(this@StorageAnalyzerActivity).apply {
-                text = "${Formatters.formatBytes(row.item.size)} ($pct%)"
-                setTextColor(FloatingPalette.ACCENT)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                typeface = Typeface.DEFAULT_BOLD
-            })
-            root.addView(topLine)
-
-            val track = FrameLayout(this@StorageAnalyzerActivity).apply {
-                background = FloatingMenuKit.createCapsuleBackground(
-                    this@StorageAnalyzerActivity,
-                    FloatingPalette.CHIP_BG,
-                    Color.TRANSPARENT,
-                    radiusDp = 4f,
-                    strokeDp = 0f
-                )
-            }
-            val bar = View(this@StorageAnalyzerActivity).apply {
-                background = FloatingMenuKit.createCapsuleBackground(
-                    this@StorageAnalyzerActivity,
-                    row.item.color,
-                    Color.TRANSPARENT,
-                    radiusDp = 4f,
-                    strokeDp = 0f
-                )
-            }
-            val fillRow = LinearLayout(this@StorageAnalyzerActivity).apply {
-                orientation = LinearLayout.HORIZONTAL
-            }
-            fillRow.addView(bar, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, row.share.coerceAtLeast(0.02f)))
-            fillRow.addView(View(this@StorageAnalyzerActivity), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, (1f - row.share).coerceAtLeast(0f)))
-            track.addView(fillRow, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-            root.addView(track, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 6.dpPx()).apply {
-                topMargin = 8.dpPx()
-            })
-
-            root.setOnClickListener { openFolderInMain(row.item.path) }
-        }
-
-        private fun bindDupHeader(root: LinearLayout, row: ListRow.DupHeader) {
-            root.orientation = LinearLayout.HORIZONTAL
-            root.setPadding(6.dpPx(), 10.dpPx(), 6.dpPx(), 4.dpPx())
-            (root.layoutParams as RecyclerView.LayoutParams).bottomMargin = 2.dpPx()
-            root.background = null
-            val wasted = row.fileSize * (row.count - 1).coerceAtLeast(0)
-            root.addView(TextView(this@StorageAnalyzerActivity).apply {
-                text = "${row.count}× ${Formatters.formatBytes(row.fileSize)}  •  ${Formatters.formatBytes(wasted)} recuperables"
-                setTextColor(FloatingPalette.ACCENT)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                typeface = Typeface.DEFAULT_BOLD
-            })
-        }
-
-        private fun bindFileRow(root: LinearLayout, row: ListRow.FileRow, position: Int) {
-            val isSel = selectedPaths.containsKey(row.path)
-            root.orientation = LinearLayout.HORIZONTAL
-            root.gravity = Gravity.CENTER_VERTICAL
-            root.setPadding(12.dpPx(), 9.dpPx(), 12.dpPx(), 9.dpPx())
-            (root.layoutParams as RecyclerView.LayoutParams).bottomMargin = 6.dpPx()
-            root.background = FloatingMenuKit.createInteractivePillDrawable(
-                this@StorageAnalyzerActivity,
-                if (isSel) FloatingPalette.DOCK_ACTIVE_BG else FloatingPalette.SURFACE,
-                if (isSel) FloatingPalette.ACCENT else FloatingPalette.DOCK_BORDER,
-                radiusDp = 15f,
-                strokeDp = 1f
-            )
-
-            val cat = if (row.isDir) VeloxNative.CAT_DIR else VeloxFileOpener.inferCategory(row.path)
-            val badge = SimpleBadge(this@StorageAnalyzerActivity).apply {
-                isDir = row.isDir
-                category = cat
-                accentColor = VeloxFileOpener.categoryTint(cat)
-                isSelectedBadge = isSel
-            }
-            root.addView(badge, LinearLayout.LayoutParams(40.dpPx(), 40.dpPx()).apply { marginEnd = 10.dpPx() })
-
-            val col = LinearLayout(this@StorageAnalyzerActivity).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            }
-            val f = File(row.path)
-            val titleRow = LinearLayout(this@StorageAnalyzerActivity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            titleRow.addView(TextView(this@StorageAnalyzerActivity).apply {
-                text = f.name.ifEmpty { row.path }
-                setTextColor(FloatingPalette.TEXT_PRIMARY)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                typeface = Typeface.DEFAULT_BOLD
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.MIDDLE
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            })
-            if (row.badgeTag != null) {
-                titleRow.addView(TextView(this@StorageAnalyzerActivity).apply {
-                    text = row.badgeTag
-                    val isCopy = row.badgeTag == "Copia"
-                    setTextColor(if (isCopy) FloatingPalette.DANGER else FloatingPalette.SUCCESS)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-                    typeface = Typeface.DEFAULT_BOLD
-                    setPadding(7.dpPx(), 2.dpPx(), 7.dpPx(), 2.dpPx())
-                    background = FloatingMenuKit.createCapsuleBackground(
-                        this@StorageAnalyzerActivity,
-                        if (isCopy) 0x22F85149 else 0x223FB950,
-                        Color.TRANSPARENT,
-                        radiusDp = 8f,
-                        strokeDp = 0f
+                is ListRow.BannerAction -> {
+                    val h = holder as BannerVH
+                    h.titleTv.text = row.title
+                    h.subTv.text = row.subtitle
+                    h.btn.text = row.buttonLabel
+                    val fill = if (row.danger) FloatingPalette.DANGER else FloatingPalette.ACCENT
+                    h.btn.setTextColor(if (row.danger) Color.WHITE else 0xFF04131D.toInt())
+                    h.btn.background = FloatingMenuKit.createInteractivePillDrawable(
+                        this@StorageAnalyzerActivity, fill, Color.TRANSPARENT, radiusDp = 14f, strokeDp = 0f
                     )
-                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    marginStart = 6.dpPx()
-                })
-            }
-            col.addView(titleRow)
-            col.addView(TextView(this@StorageAnalyzerActivity).apply {
-                val szPrefix = if (row.isDir) "Carpeta vacía • " else "${Formatters.formatBytes(row.size)} • "
-                text = "$szPrefix${f.parent ?: ""}"
-                setTextColor(FloatingPalette.TEXT_SECONDARY)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.START
-            })
-            root.addView(col)
+                    h.btn.setOnClickListener { row.onClick() }
+                }
+                is ListRow.FolderRow -> {
+                    val h = holder as FolderVH
+                    h.dot.background = FloatingMenuKit.createCapsuleBackground(
+                        this@StorageAnalyzerActivity, row.item.color, Color.TRANSPARENT, radiusDp = 5f, strokeDp = 0f
+                    )
+                    h.nameTv.text = File(row.item.path).name.ifEmpty { row.item.path }
+                    val pct = (row.share * 100f).toInt()
+                    h.sizeTv.text = "${Formatters.formatBytes(row.item.size)} ($pct%)"
+                    h.bar.background = FloatingMenuKit.createCapsuleBackground(
+                        this@StorageAnalyzerActivity, row.item.color, Color.TRANSPARENT, radiusDp = 4f, strokeDp = 0f
+                    )
+                    (h.bar.layoutParams as LinearLayout.LayoutParams).weight = row.share.coerceAtLeast(0.02f)
+                    (h.spacer.layoutParams as LinearLayout.LayoutParams).weight = (1f - row.share).coerceAtLeast(0f)
+                    h.bar.requestLayout()
+                    h.root.setOnClickListener { openFolderInMain(row.item.path) }
+                }
+                is ListRow.DupHeader -> {
+                    val h = holder as DupHeaderVH
+                    val wasted = row.fileSize * (row.count - 1).coerceAtLeast(0)
+                    h.textTv.text = "${row.count}× ${Formatters.formatBytes(row.fileSize)}  •  ${Formatters.formatBytes(wasted)} recuperables"
+                }
+                is ListRow.FileRow -> {
+                    val h = holder as FileRowVH
+                    val isSel = selectedPaths.containsKey(row.path)
+                    h.root.background = FloatingMenuKit.createInteractivePillDrawable(
+                        this@StorageAnalyzerActivity,
+                        if (isSel) FloatingPalette.DOCK_ACTIVE_BG else FloatingPalette.SURFACE,
+                        if (isSel) FloatingPalette.ACCENT else FloatingPalette.DOCK_BORDER,
+                        radiusDp = 15f,
+                        strokeDp = 1f
+                    )
+                    val cat = if (row.isDir) VeloxNative.CAT_DIR else VeloxFileOpener.inferCategory(row.path)
+                    h.badge.isDir = row.isDir
+                    h.badge.category = cat
+                    h.badge.accentColor = VeloxFileOpener.categoryTint(cat)
+                    h.badge.isSelectedBadge = isSel
+                    h.badge.invalidate()
 
-            fun toggle() {
-                if (selectedPaths.remove(row.path) == null) {
-                    selectedPaths[row.path] = row.size
-                }
-                updateSelectionUi()
-                notifyItemChanged(position)
-            }
+                    val f = File(row.path)
+                    h.nameTv.text = f.name.ifEmpty { row.path }
+                    if (row.badgeTag != null) {
+                        h.tagTv.visibility = View.VISIBLE
+                        h.tagTv.text = row.badgeTag
+                        val isCopy = row.badgeTag == "Copia"
+                        h.tagTv.setTextColor(if (isCopy) FloatingPalette.DANGER else FloatingPalette.SUCCESS)
+                        h.tagTv.background = FloatingMenuKit.createCapsuleBackground(
+                            this@StorageAnalyzerActivity,
+                            if (isCopy) 0x22F85149 else 0x223FB950,
+                            Color.TRANSPARENT, radiusDp = 8f, strokeDp = 0f
+                        )
+                    } else {
+                        h.tagTv.visibility = View.GONE
+                    }
+                    val szPrefix = if (row.isDir) "Carpeta vacía • " else "${Formatters.formatBytes(row.size)} • "
+                    h.subTv.text = "$szPrefix${f.parent ?: ""}"
 
-            badge.setOnClickListener { toggle() }
-            root.setOnClickListener {
-                if (selectedPaths.isNotEmpty() || row.isDir || activeTab == TAB_DUPLICATES) {
-                    toggle()
-                } else {
-                    VeloxFileOpener.openFile(this@StorageAnalyzerActivity, row.path, cat)
+                    fun toggle() {
+                        if (selectedPaths.remove(row.path) == null) {
+                            selectedPaths[row.path] = row.size
+                        }
+                        updateSelectionUi()
+                        notifyItemChanged(position)
+                    }
+                    h.badge.setOnClickListener { toggle() }
+                    h.root.setOnClickListener {
+                        if (selectedPaths.isNotEmpty() || row.isDir || activeTab == TAB_DUPLICATES) {
+                            toggle()
+                        } else {
+                            VeloxFileOpener.openFile(this@StorageAnalyzerActivity, row.path, cat)
+                        }
+                    }
+                    h.root.setOnLongClickListener {
+                        if (row.isDir) {
+                            openFolderInMain(f.parent ?: rootPath)
+                        } else {
+                            toggle()
+                        }
+                        true
+                    }
                 }
-            }
-            root.setOnLongClickListener {
-                if (row.isDir) {
-                    openFolderInMain(f.parent ?: rootPath)
-                } else {
-                    toggle()
-                }
-                true
             }
         }
     }

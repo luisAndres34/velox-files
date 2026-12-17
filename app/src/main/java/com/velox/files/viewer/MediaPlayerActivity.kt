@@ -17,6 +17,7 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.SeekBar
@@ -79,6 +80,9 @@ class MediaPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var player: MediaPlayer? = null
     private var usingBackgroundService: Boolean = false
     private var isPrepared: Boolean = false
+
+    private fun currentPlayer(): MediaPlayer? =
+        if (usingBackgroundService) VeloxAudioService.activePlayer else player
     private var isLooping: Boolean = false
     private var chromeVisible: Boolean = true
     private var userDraggingSeek: Boolean = false
@@ -120,13 +124,19 @@ class MediaPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         if (attachBackground && VeloxAudioService.activePlayer != null) {
             usingBackgroundService = true
-            player = VeloxAudioService.activePlayer
+            player = null
             isPrepared = true
+            isLooping = VeloxAudioService.isLoopingAudio
+            val curSp = VeloxAudioService.currentSpeed
+            speedIdx = speeds.indices.minByOrNull { kotlin.math.abs(speeds[it] - curSp) } ?: 2
+            speedBtn.text = "${speeds[speedIdx]}×"
             startTicker()
             syncUiState()
         } else if (isAudioOnly) {
             VeloxAudioService.stopService(this)
             prepareLocalPlayer(null)
+        } else {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }
 
@@ -266,18 +276,22 @@ class MediaPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
                     if (fromUser && isPrepared) {
-                        val mp = player ?: return
-                        val target = (mp.duration.toLong() * progress / 1000L).toInt()
-                        curTimeTv.text = formatMs(target)
+                        val mp = currentPlayer() ?: return
+                        runCatching {
+                            val target = (mp.duration.toLong() * progress / 1000L).toInt()
+                            curTimeTv.text = formatMs(target)
+                        }
                     }
                 }
                 override fun onStartTrackingTouch(sb: SeekBar?) { userDraggingSeek = true }
                 override fun onStopTrackingTouch(sb: SeekBar?) {
                     userDraggingSeek = false
                     if (isPrepared) {
-                        val mp = player ?: return
-                        val target = (mp.duration.toLong() * (sb?.progress ?: 0) / 1000L).toInt()
-                        mp.seekTo(target)
+                        val mp = currentPlayer() ?: return
+                        runCatching {
+                            val target = (mp.duration.toLong() * (sb?.progress ?: 0) / 1000L).toInt()
+                            mp.seekTo(target)
+                        }
                     }
                 }
             })
@@ -507,38 +521,51 @@ class MediaPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     private fun togglePlayPause() {
-        val mp = player ?: return
+        val mp = currentPlayer() ?: run {
+            if (usingBackgroundService) {
+                Toast.makeText(this, "Reproducción detenida", Toast.LENGTH_SHORT).show()
+                finish()
+            }
+            return
+        }
         if (!isPrepared) return
-        if (mp.isPlaying) mp.pause() else mp.start()
+        runCatching {
+            if (mp.isPlaying) mp.pause() else mp.start()
+        }
+        if (usingBackgroundService) VeloxAudioService.syncNotification(this)
         syncUiState()
     }
 
     private fun seekBy(deltaMs: Int) {
-        val mp = player ?: return
+        val mp = currentPlayer() ?: return
         if (!isPrepared) return
-        val target = (mp.currentPosition + deltaMs).coerceIn(0, mp.duration.coerceAtLeast(0))
-        mp.seekTo(target)
-        curTimeTv.text = formatMs(target)
-        showHud(if (deltaMs > 0) "+${deltaMs / 1000}s" else "${deltaMs / 1000}s")
+        runCatching {
+            val target = (mp.currentPosition + deltaMs).coerceIn(0, mp.duration.coerceAtLeast(0))
+            mp.seekTo(target)
+            curTimeTv.text = formatMs(target)
+            showHud(if (deltaMs > 0) "+${deltaMs / 1000}s" else "${deltaMs / 1000}s")
+        }
     }
 
     private fun cycleSpeed() {
-        val mp = player ?: return
+        val mp = currentPlayer() ?: return
         if (!isPrepared) return
         speedIdx = (speedIdx + 1) % speeds.size
         val sp = speeds[speedIdx]
-        val wasPlaying = mp.isPlaying
         runCatching {
+            val wasPlaying = mp.isPlaying
             mp.playbackParams = PlaybackParams().setSpeed(sp)
             if (!wasPlaying) mp.pause()
         }
         speedBtn.text = "${sp}×"
+        VeloxAudioService.currentSpeed = sp
+        if (usingBackgroundService) VeloxAudioService.syncNotification(this)
         showHud("Velocidad ${sp}×")
     }
 
     private fun toggleLoop() {
         isLooping = !isLooping
-        player?.isLooping = isLooping
+        runCatching { currentPlayer()?.isLooping = isLooping }
         VeloxAudioService.isLoopingAudio = isLooping
         loopBtn.setTextColor(if (isLooping) 0xFF04131D.toInt() else FloatingPalette.TEXT_PRIMARY)
         loopBtn.background = FloatingMenuKit.createInteractivePillDrawable(
@@ -553,13 +580,17 @@ class MediaPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private fun handoffToBackgroundService() {
         if (!isAudioOnly) return
+        if (usingBackgroundService && VeloxAudioService.activePlayer != null) {
+            VeloxAudioService.syncNotification(this)
+            Toast.makeText(this, "Continuando reproducción en segundo plano", Toast.LENGTH_SHORT).show()
+            finish()
+            return
+        }
         val pos = runCatching { player?.currentPosition ?: 0 }.getOrDefault(0)
         val sp = speeds[speedIdx]
-        if (!usingBackgroundService) {
-            runCatching { player?.stop() }
-            runCatching { player?.release() }
-            player = null
-        }
+        runCatching { player?.stop() }
+        runCatching { player?.release() }
+        player = null
         VeloxAudioService.startBackgroundAudio(
             context = this,
             path = mediaPath,
@@ -577,7 +608,12 @@ class MediaPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
         tickerJob?.cancel()
         tickerJob = lifecycleScope.launch {
             while (isActive) {
-                val mp = if (usingBackgroundService) VeloxAudioService.activePlayer else player
+                val mp = currentPlayer()
+                if (usingBackgroundService && mp == null) {
+                    Toast.makeText(this@MediaPlayerActivity, "Reproducción detenida", Toast.LENGTH_SHORT).show()
+                    finish()
+                    break
+                }
                 if (mp != null && isPrepared && !userDraggingSeek) {
                     runCatching {
                         val pos = mp.currentPosition
@@ -594,7 +630,7 @@ class MediaPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     private fun syncUiState() {
-        val playing = runCatching { player?.isPlaying == true }.getOrDefault(false)
+        val playing = runCatching { currentPlayer()?.isPlaying == true }.getOrDefault(false)
         playPauseBtn.text = if (playing) "Pausa" else "Play"
     }
 
@@ -615,6 +651,7 @@ class MediaPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     override fun onDestroy() {
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         tickerJob?.cancel()
         hudHideJob?.cancel()
         if (!usingBackgroundService) {

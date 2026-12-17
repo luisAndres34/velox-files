@@ -795,6 +795,9 @@ class ImageViewerActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         detailJob?.cancel()
+        prefetchJob?.cancel()
+        prefetchedOutcome = null
+        prefetchedPath = null
         zoomView.clearDetailOverlay()
         baseBitmap = null
         runCatching { regionDecoder?.recycle() }

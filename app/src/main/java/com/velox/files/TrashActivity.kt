@@ -346,7 +346,7 @@ class TrashActivity : AppCompatActivity() {
             nameText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
             nameText.typeface = Typeface.DEFAULT_BOLD
             nameText.maxLines = 1
-            nameText.ellipsize = TextUtils.TruncateAt.MIDDLE
+            nameText.ellipsize = TextUtils.TruncateAt.END
 
             originText.setTextColor(FloatingPalette.TEXT_SECONDARY)
             originText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)

@@ -418,22 +418,18 @@ class PptxViewerActivity : AppCompatActivity() {
     }
 
     private fun showJumpSlideDialog() {
-        val input = EditText(this).apply {
-            hint = "Diapositiva 1..$slideCount"
-            inputType = InputType.TYPE_CLASS_NUMBER
-            setSingleLine(true)
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Ir a diapositiva")
-            .setView(input)
-            .setPositiveButton("Ir") { _, _ ->
-                val p = input.text.toString().trim().toIntOrNull()
-                if (p != null && p in 1..slideCount) {
-                    jumpToSlide(p - 1)
-                }
+        FloatingMenuKit.showFloatingInput(
+            context = this,
+            title = "Ir a diapositiva",
+            hint = "Diapositiva 1..$slideCount",
+            inputType = InputType.TYPE_CLASS_NUMBER,
+            positiveLabel = "Ir"
+        ) { raw ->
+            val p = raw.trim().toIntOrNull()
+            if (p != null && p in 1..slideCount) {
+                jumpToSlide(p - 1)
             }
-            .setNegativeButton("Cancelar", null)
-            .show()
+        }
     }
 
     private fun openPptxAsync(password: String) {

@@ -66,6 +66,17 @@ sealed class TransferOp {
         override val label: String get() = "Comprimiendo ${File(destPath).name}"
     }
 
+    data class AddToZip(
+        val zipPath: String,
+        val srcPaths: List<String>,
+        val innerPrefix: String,
+        val level: Int = 2,
+        val deleteSourcesAfter: Boolean = false
+    ) : TransferOp() {
+        override val destDir: String get() = File(zipPath).parent ?: ""
+        override val label: String get() = "Añadiendo ${srcPaths.size} elemento(s) a ${File(zipPath).name}"
+    }
+
     data class NetworkDownload(
         val profile: NetworkServerProfile,
         val remotePath: String,
@@ -111,7 +122,9 @@ data class TransferCompletion(
     val affectedDir: String,
     val openDirAfter: Boolean = false,
     val passwordRequired: Boolean = false,
-    val retryExtractOp: TransferOp.ExtractArchive? = null
+    val retryExtractOp: TransferOp.ExtractArchive? = null,
+    val movedPairs: List<Pair<String, String>> = emptyList(),
+    val modifiedArchivePath: String? = null
 )
 
 /**
@@ -232,6 +245,13 @@ object TransferManager {
                         totalBytes = m[1]
                     }
                 }
+                is TransferOp.AddToZip -> {
+                    val m = VeloxNative.measurePathsBytes(op.srcPaths.toTypedArray(), taskId)
+                    if (m != null && m.size >= 2) {
+                        totalFiles = m[0]
+                        totalBytes = m[1]
+                    }
+                }
                 is TransferOp.NetworkDownload -> {
                     totalFiles = 1L
                     totalBytes = op.totalBytes.coerceAtLeast(0L)
@@ -241,20 +261,28 @@ object TransferManager {
                     totalBytes = File(op.localFilePath).length().coerceAtLeast(0L)
                 }
                 is TransferOp.ExtractArchive -> {
-                    val entries = VeloxNative.listArchiveEntriesWithPassword(op.archivePath, op.password)
-                    if (entries != null && !(entries.size == 1 && entries[0] == VeloxNative.ARCHIVE_SENTINEL_PASSWORD_REQUIRED)) {
-                        val normPrefixes = op.innerPrefixes.map { it.trimEnd('/') }
-                        for (raw in entries) {
-                            val parts = raw.split('|', limit = 5)
-                            if (parts.size < 5) continue
-                            if (parts[0] == "1") continue
-                            val name = parts[4].trimEnd('/')
-                            val matches = normPrefixes.isEmpty() || normPrefixes.any { p ->
-                                p.isEmpty() || name == p || name.startsWith("$p/")
-                            }
-                            if (matches) {
-                                totalFiles++
-                                totalBytes += parts[1].toLongOrNull() ?: 0L
+                    // Skip central-dir pre-measurement on compressed tarballs so they are NEVER decompressed twice!
+                    val low = op.archivePath.lowercase()
+                    val isSequentialTar = low.endsWith(".tar") || low.endsWith(".tar.gz") || low.endsWith(".tgz") ||
+                        low.endsWith(".tar.xz") || low.endsWith(".txz") ||
+                        low.endsWith(".tar.bz2") || low.endsWith(".tbz2") ||
+                        low.endsWith(".tar.zst") || low.endsWith(".tzst")
+                    if (!isSequentialTar) {
+                        val entries = VeloxNative.listArchiveEntriesWithPassword(op.archivePath, op.password)
+                        if (entries != null && !(entries.size == 1 && entries[0] == VeloxNative.ARCHIVE_SENTINEL_PASSWORD_REQUIRED)) {
+                            val normPrefixes = op.innerPrefixes.map { it.trimEnd('/') }
+                            for (raw in entries) {
+                                val parts = raw.split('|', limit = 5)
+                                if (parts.size < 5) continue
+                                if (parts[0] == "1") continue
+                                val name = parts[4].trimEnd('/')
+                                val matches = normPrefixes.isEmpty() || normPrefixes.any { p ->
+                                    p.isEmpty() || name == p || name.startsWith("$p/")
+                                }
+                                if (matches) {
+                                    totalFiles++
+                                    totalBytes += parts[1].toLongOrNull() ?: 0L
+                                }
                             }
                         }
                     }
@@ -336,6 +364,7 @@ object TransferManager {
                 is TransferOp.CopyMove -> runCopyMove(taskId, op, startedNs)
                 is TransferOp.ExtractArchive -> runExtract(taskId, op)
                 is TransferOp.CompressArchive -> runCompress(taskId, op)
+                is TransferOp.AddToZip -> runAddToZip(taskId, op)
                 is TransferOp.NetworkDownload -> runNetworkDownload(op, startedNs)
                 is TransferOp.NetworkUpload -> runNetworkUpload(op, startedNs)
             }
@@ -362,6 +391,7 @@ object TransferManager {
         var cancelled = false
         val removed = ArrayList<String>(op.sources.size)
         val upserted = ArrayList<String>(op.sources.size)
+        val movedPairs = ArrayList<Pair<String, String>>(op.sources.size)
 
         for (src in op.sources) {
             if (activeCancelling.get()) {
@@ -371,8 +401,9 @@ object TransferManager {
             val name = File(src).name
             val dst = if (op.destDir.endsWith('/')) "${op.destDir}$name" else "${op.destDir}/$name"
             if (src == dst) continue
+            val existedBefore = File(dst).exists()
 
-            val success = if (op.isMove && (op.conflictMode == 0 || !File(dst).exists())) {
+            val success = if (op.isMove && (op.conflictMode == 0 || !existedBefore)) {
                 VeloxNative.moveEntry(src, dst)
             } else {
                 val res = VeloxNative.copyEntryWithTask(taskId, src, dst, op.conflictMode)
@@ -389,7 +420,10 @@ object TransferManager {
             }
             if (success) {
                 okCount++
-                if (op.isMove) removed.add(src)
+                if (op.isMove) {
+                    removed.add(src)
+                    if (!existedBefore && File(dst).exists()) movedPairs.add(src to dst)
+                }
                 upserted.add(dst)
             }
         }
@@ -418,7 +452,8 @@ object TransferManager {
                 message = "$verb $okCount/${op.sources.size}$speedStr",
                 success = okCount > 0,
                 cancelled = false,
-                affectedDir = op.destDir
+                affectedDir = op.destDir,
+                movedPairs = movedPairs
             )
         }
     }
@@ -512,6 +547,55 @@ object TransferManager {
         return TransferCompletion(
             title = op.label,
             message = "Error al comprimir",
+            success = false,
+            cancelled = false,
+            affectedDir = op.destDir
+        )
+    }
+
+    private fun runAddToZip(taskId: Long, op: TransferOp.AddToZip): TransferCompletion {
+        val res = VeloxNative.addPathsToZipWithTask(
+            taskId,
+            op.zipPath,
+            op.srcPaths.toTypedArray(),
+            op.innerPrefix,
+            op.level
+        )
+        val wasCancelled = activeCancelling.get()
+        if (wasCancelled) {
+            return TransferCompletion(
+                title = op.label,
+                message = "Operación en ZIP cancelada",
+                success = false,
+                cancelled = true,
+                affectedDir = op.destDir
+            )
+        }
+        if (res != null && res.size >= 2) {
+            if (op.deleteSourcesAfter) {
+                val canonZip = runCatching { File(op.zipPath).canonicalPath }.getOrDefault(op.zipPath)
+                val removed = ArrayList<String>(op.srcPaths.size)
+                for (p in op.srcPaths) {
+                    val canonP = runCatching { File(p).canonicalPath }.getOrDefault(p)
+                    if (canonP == canonZip || canonZip.startsWith("$canonP/")) continue
+                    if (VeloxNative.deleteEntry(p)) removed.add(p)
+                }
+                if (removed.isNotEmpty()) {
+                    VeloxNative.indexBatchUpdate(removed.toTypedArray(), emptyArray())
+                }
+            }
+            return TransferCompletion(
+                title = op.label,
+                message = "Añadidos ${res[0]} archivo(s) al ZIP (${Formatters.formatBytes(res[1])})",
+                success = true,
+                cancelled = false,
+                affectedDir = op.destDir,
+                modifiedArchivePath = op.zipPath
+            )
+        }
+        return TransferCompletion(
+            title = op.label,
+            message = "No se pudieron añadir archivos al ZIP",
             success = false,
             cancelled = false,
             affectedDir = op.destDir

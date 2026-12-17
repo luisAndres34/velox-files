@@ -1,8 +1,10 @@
 package com.velox.files.util
 
 import android.content.Context
+import android.os.Build
 import android.os.Environment
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import com.velox.files.nativecore.VeloxNative
@@ -34,10 +36,10 @@ data class VaultItem(
  * Security design:
  * - Encrypted `.vlxv` blobs live exclusively in private app storage (`filesDir/velox_vault`).
  * - Master passphrase is NEVER passed in `Intent` extras; it lives only in volatile memory
- *   while unlocked, and optionally wrapped with an Android Keystore AES-256-GCM key for
- *   biometric unlock (`BiometricPrompt`).
- * - Decrypted previews are written only to private `cacheDir/velox_vault_preview` and wiped
- *   when leaving the vault.
+ *   while unlocked, and optionally wrapped with a hardware-backed Android Keystore AES-256-GCM
+ *   key bound to `setUserAuthenticationRequired(true)` + `BiometricPrompt.CryptoObject`.
+ * - Decrypted previews (and any `cacheDir/shared` copies spawned from vault previews) are wiped
+ *   immediately when locking the vault.
  */
 object VeloxVaultManager {
 
@@ -47,8 +49,9 @@ object VeloxVaultManager {
     private const val KEY_BIO_ENABLED = "bio_unlock_enabled"
     private const val KEY_BIO_CT = "bio_wrapped_ct"
     private const val KEY_BIO_IV = "bio_wrapped_iv"
-    private const val KEYSTORE_ALIAS = "velox_vault_bio_key_v1"
+    private const val KEYSTORE_ALIAS = "velox_vault_bio_key_v2"
     private const val INDEX_FILE = ".vault_index.json"
+    private const val VAULT_PREVIEW_PREFIX = "vlxv_prv_"
 
     private val lock = Any()
 
@@ -75,6 +78,15 @@ object VeloxVaultManager {
         val dir = File(context.cacheDir, "velox_vault_preview")
         if (dir.exists()) {
             dir.listFiles()?.forEach { runCatching { it.delete() } }
+        }
+        // Also wipe any Vault-originated files staged into FileProvider cacheDir/shared/
+        val sharedDir = File(context.cacheDir, "shared")
+        if (sharedDir.exists()) {
+            sharedDir.listFiles()?.forEach { f ->
+                if (f.name.contains(VAULT_PREVIEW_PREFIX)) {
+                    runCatching { f.delete() }
+                }
+            }
         }
     }
 
@@ -109,14 +121,46 @@ object VeloxVaultManager {
             !prefs.getString(KEY_BIO_IV, null).isNullOrEmpty()
     }
 
-    fun enableBiometricForCurrentSession(context: Context): Boolean {
+    /** Creates an ENCRYPT-mode Cipher backed by a biometric-bound Android Keystore key for `CryptoObject`. */
+    fun createBiometricEncryptCipher(): Cipher? {
+        return try {
+            val key = getOrCreateKeystoreKey(recreate = false)
+            Cipher.getInstance("AES/GCM/NoPadding").apply {
+                init(Cipher.ENCRYPT_MODE, key)
+            }
+        } catch (_: KeyPermanentlyInvalidatedException) {
+            runCatching {
+                val key = getOrCreateKeystoreKey(recreate = true)
+                Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key) }
+            }.getOrNull()
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /** Creates a DECRYPT-mode Cipher backed by the biometric-bound Keystore key for `CryptoObject`. */
+    fun createBiometricDecryptCipher(context: Context): Cipher? {
+        return try {
+            val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            val ivB64 = prefs.getString(KEY_BIO_IV, null) ?: return null
+            val key = getOrCreateKeystoreKey(recreate = false)
+            Cipher.getInstance("AES/GCM/NoPadding").apply {
+                init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, Base64.decode(ivB64, Base64.NO_WRAP)))
+            }
+        } catch (_: KeyPermanentlyInvalidatedException) {
+            disableBiometric(context)
+            null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /** Completes biometric enrollment using the authenticated `CryptoObject` cipher from `BiometricPrompt`. */
+    fun finishBiometricEnrollment(context: Context, authenticatedCipher: Cipher): Boolean {
         val pw = unlockedPassword ?: return false
         return try {
-            val key = getOrCreateKeystoreKey()
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.ENCRYPT_MODE, key)
-            val ct = cipher.doFinal(pw.toByteArray(Charsets.UTF_8))
-            val iv = cipher.iv
+            val ct = authenticatedCipher.doFinal(pw.toByteArray(Charsets.UTF_8))
+            val iv = authenticatedCipher.iv
             context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit()
                 .putBoolean(KEY_BIO_ENABLED, true)
                 .putString(KEY_BIO_CT, Base64.encodeToString(ct, Base64.NO_WRAP))
@@ -136,20 +180,12 @@ object VeloxVaultManager {
             .apply()
     }
 
-    /** Called strictly after `BiometricPrompt` succeeds. */
-    fun unlockFromBiometric(context: Context): Boolean {
+    /** Completes biometric unlock using the authenticated `CryptoObject` cipher from `BiometricPrompt`. */
+    fun unlockWithAuthenticatedCipher(context: Context, authenticatedCipher: Cipher): Boolean {
         return try {
             val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             val ctB64 = prefs.getString(KEY_BIO_CT, null) ?: return false
-            val ivB64 = prefs.getString(KEY_BIO_IV, null) ?: return false
-            val key = getOrCreateKeystoreKey()
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(
-                Cipher.DECRYPT_MODE,
-                key,
-                GCMParameterSpec(128, Base64.decode(ivB64, Base64.NO_WRAP))
-            )
-            val pwBytes = cipher.doFinal(Base64.decode(ctB64, Base64.NO_WRAP))
+            val pwBytes = authenticatedCipher.doFinal(Base64.decode(ctB64, Base64.NO_WRAP))
             val pw = String(pwBytes, Charsets.UTF_8)
             unlockWithPassword(context, pw)
         } catch (_: Throwable) {
@@ -157,31 +193,43 @@ object VeloxVaultManager {
         }
     }
 
-    private fun getOrCreateKeystoreKey(): SecretKey {
+    private fun getOrCreateKeystoreKey(recreate: Boolean): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (ks.getKey(KEYSTORE_ALIAS, null) as? SecretKey)?.let { return it }
+        if (recreate && ks.containsAlias(KEYSTORE_ALIAS)) {
+            ks.deleteEntry(KEYSTORE_ALIAS)
+        }
+        if (!recreate) {
+            (ks.getKey(KEYSTORE_ALIAS, null) as? SecretKey)?.let { return it }
+        }
         val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-        gen.init(
-            KeyGenParameterSpec.Builder(
-                KEYSTORE_ALIAS,
-                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
-            )
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .setKeySize(256)
-                .build()
+        val builder = KeyGenParameterSpec.Builder(
+            KEYSTORE_ALIAS,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
         )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .setUserAuthenticationRequired(true)
+            .setInvalidatedByBiometricEnrollment(true)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            builder.setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)
+        } else {
+            @Suppress("DEPRECATION")
+            builder.setUserAuthenticationValidityDurationSeconds(-1)
+        }
+        gen.init(builder.build())
         return gen.generateKey()
     }
 
+    /** Reuses a single `MessageDigest` instance (`reset()`) — zero per-iteration JCA provider lookup overhead. */
     private fun computeVerifier(password: String, salt: ByteArray): ByteArray {
-        var acc = MessageDigest.getInstance("SHA-256").run {
-            update(salt)
-            update(password.toByteArray(Charsets.UTF_8))
-            digest()
-        }
+        val md = MessageDigest.getInstance("SHA-256")
+        md.update(salt)
+        md.update(password.toByteArray(Charsets.UTF_8))
+        var acc = md.digest()
         repeat(15_000) {
-            val md = MessageDigest.getInstance("SHA-256")
+            md.reset()
             md.update(acc)
             md.update(salt)
             acc = md.digest()
@@ -272,7 +320,7 @@ object VeloxVaultManager {
         val src = File(vaultDir(context), item.vaultFileName)
         if (!src.isFile) return null
         val safeName = item.originalName.replace(Regex("[^A-Za-z0-9._-]"), "_")
-        val dst = File(previewDir(context), "${item.id.take(8)}_$safeName")
+        val dst = File(previewDir(context), "${VAULT_PREVIEW_PREFIX}${item.id.take(8)}_$safeName")
         val res = VeloxNative.vaultDecryptFile(src.absolutePath, dst.absolutePath, pw)
         return if (res >= 0L && dst.isFile) dst else null
     }

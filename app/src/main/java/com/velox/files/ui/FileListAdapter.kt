@@ -254,7 +254,7 @@ class FileListAdapter(
             }
         }
         view.setOnLongClickListener {
-            if (holder.boundIsGlobal || holder.boundFullPath.isEmpty()) return@setOnLongClickListener false
+            if (holder.boundFullPath.isEmpty()) return@setOnLongClickListener false
             callbacks.onEntryLongClick(holder.boundEntryId, holder.boundFullPath)
             true
         }

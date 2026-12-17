@@ -86,7 +86,7 @@ object PrivilegedAccessHelper {
         val cmd = "cd $safeDir && for f in .* *; do " +
             "[ \"\$f\" = \".\" ] || [ \"\$f\" = \"..\" ] || [ ! -e \"\$f\" ] && continue; " +
             "if [ -d \"\$f\" ]; then printf 'D|0|%s\\n' \"\$f\"; " +
-            "else sz=\$(stat -c '%s' \"\$f\" 2>/dev/null || wc -c < \"\$f\" 2>/dev/null || echo 0); " +
+            "else sz=\$(stat -c '%s' \"\$f\" 2>/dev/null || echo 0); " +
             "printf 'F|%s|%s\\n' \"\$sz\" \"\$f\"; fi; done"
         return try {
             val proc = ProcessBuilder("su", "-c", cmd).redirectErrorStream(false).start()

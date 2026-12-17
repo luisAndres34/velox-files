@@ -247,6 +247,8 @@ pub fn vault_decrypt_file(src_path: &str, dst_path: &str, password: &str) -> io:
         let mut prev_ct = iv;
         let mut written = 0u64;
         let mut rem_ct = ct_len;
+        let total_blocks = ct_len / 16;
+        let mut block_idx = 0u64;
 
         while rem_ct > 0 {
             // Read multiples of 16 bytes
@@ -263,7 +265,8 @@ pub fn vault_decrypt_file(src_path: &str, dst_path: &str, password: &str) -> io:
                 xor_block(&mut pt_block, &prev_ct);
                 prev_ct = ct_block;
 
-                let is_last_block = rem_ct == 0 && written + 16 >= expected_plain_len;
+                let is_last_block = block_idx + 1 == total_blocks;
+                block_idx += 1;
                 if is_last_block {
                     let pad = pt_block[15] as usize;
                     if pad == 0 || pad > 16 || !pt_block[16 - pad..].iter().all(|&b| b == pad as u8)
@@ -285,6 +288,12 @@ pub fn vault_decrypt_file(src_path: &str, dst_path: &str, password: &str) -> io:
             }
         }
         writer.flush()?;
+        if written != expected_plain_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Decrypted length mismatch",
+            ));
+        }
         Ok(written)
     })();
 

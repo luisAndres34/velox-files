@@ -997,10 +997,16 @@ class PdfViewerActivity : AppCompatActivity() {
                 runCatching {
                     val targetW = 2000
                     val bmp: Bitmap = if (useRustHayro && rustPdfId != 0L) {
-                        val geom = VeloxNative.getPdfGeometry(rustPdfId)
-                        val pw = geom?.getOrNull(pageIdx * 2)?.takeIf { it > 1f } ?: 595f
-                        val ph = geom?.getOrNull(pageIdx * 2 + 1)?.takeIf { it > 1f } ?: 842f
-                        val targetH = ((targetW.toFloat() * ph / pw).toInt()).coerceIn(200, 4200)
+                        val sz = VeloxNative.getPdfPageSize(rustPdfId, pageIdx)
+                        val geom = if (sz == null) VeloxNative.getPdfGeometry(rustPdfId) else null
+                        val pw = sz?.getOrNull(0)?.takeIf { it > 1f }
+                            ?: geom?.getOrNull(pageIdx * 3)?.takeIf { it > 1f }
+                            ?: 595f
+                        val ph = sz?.getOrNull(1)?.takeIf { it > 1f }
+                            ?: geom?.getOrNull(pageIdx * 3 + 1)?.takeIf { it > 1f }
+                            ?: 842f
+                        val scale = targetW.toFloat() / pw
+                        val targetH = (ph * scale).toInt().coerceIn(200, 4200)
                         val b = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
                         val ok = VeloxNative.renderPdfFullPageIntoBitmap(rustPdfId, pageIdx, targetW, true, 0L, b)
                         if (!ok) {

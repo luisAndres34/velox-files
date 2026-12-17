@@ -408,7 +408,23 @@ class SftpRemoteClient(profile: NetworkServerProfile, password: String) : Remote
 
     override fun delete(remotePath: String, isDir: Boolean) {
         val p = resolvePath(remotePath)
-        if (isDir) sftp.rmdir(p) else sftp.rm(p)
+        if (!isDir) {
+            sftp.rm(p)
+            return
+        }
+        deleteDirRecursive(p)
+    }
+
+    private fun deleteDirRecursive(absDir: String) {
+        @Suppress("UNCHECKED_CAST")
+        val vec = sftp.ls(absDir) as java.util.Vector<ChannelSftp.LsEntry>
+        for (e in vec) {
+            val name = e.filename ?: continue
+            if (name == "." || name == "..") continue
+            val child = if (absDir == "/") "/$name" else "$absDir/$name"
+            if (e.attrs.isDir) deleteDirRecursive(child) else sftp.rm(child)
+        }
+        sftp.rmdir(absDir)
     }
 
     override fun close() {
@@ -491,7 +507,8 @@ class FtpRemoteClient(private val profile: NetworkServerProfile, password: Strin
         val open = resp.indexOf('(')
         val close = resp.indexOf(')', open + 1)
         if (open < 0 || close < 0) throw IllegalStateException("PASV no soportado: $resp")
-        val nums = resp.substring(open + 1, close).split(',').map { it.trim().toInt() }
+        val nums = resp.substring(open + 1, close).split(',').mapNotNull { it.trim().toIntOrNull() }
+        if (nums.size < 6) throw IllegalStateException("Respuesta PASV inválida: $resp")
         val port = nums[4] * 256 + nums[5]
         val s = Socket()
         s.connect(InetSocketAddress(profile.host, port), 12_000)
@@ -524,9 +541,21 @@ class FtpRemoteClient(private val profile: NetworkServerProfile, password: Strin
         readReply() // 226 transfer complete
 
         val out = ArrayList<RemoteEntry>(lines.size)
+        val dosRegex = Regex("""^\d{2}-\d{2}-\d{2,4}\s+\d{2}:\d{2}(?:AM|PM)?\s+(<DIR>|\d+)\s+(.+)$""", RegexOption.IGNORE_CASE)
         for (line in lines) {
             val trimmed = line.trim()
             if (trimmed.isEmpty() || trimmed.startsWith("total ")) continue
+            val dosMatch = dosRegex.matchEntire(trimmed)
+            if (dosMatch != null) {
+                val sizeOrDir = dosMatch.groupValues[1]
+                val name = dosMatch.groupValues[2].trim()
+                if (name.isEmpty() || name == "." || name == "..") continue
+                val isDir = sizeOrDir.equals("<DIR>", ignoreCase = true)
+                val size = if (isDir) 0L else (sizeOrDir.toLongOrNull() ?: 0L)
+                val childRel = if (remoteDir.trim('/').isEmpty()) name else "${remoteDir.trim('/')}/$name"
+                out.add(RemoteEntry(name, childRel, isDir, size))
+                continue
+            }
             val parts = trimmed.split(Regex("\\s+"), limit = 9)
             if (parts.size >= 9) {
                 val perms = parts[0]
@@ -601,8 +630,15 @@ class FtpRemoteClient(private val profile: NetworkServerProfile, password: Strin
     }
 
     override fun delete(remotePath: String, isDir: Boolean) {
-        val p = resolvePath(remotePath)
-        sendCmd(if (isDir) "RMD $p" else "DELE $p")
+        if (!isDir) {
+            sendCmd("DELE ${resolvePath(remotePath)}")
+            return
+        }
+        val children = runCatching { list(remotePath) }.getOrDefault(emptyList())
+        for (c in children) {
+            delete(c.path, c.isDir)
+        }
+        sendCmd("RMD ${resolvePath(remotePath)}")
     }
 
     override fun close() {
@@ -647,22 +683,148 @@ class WebDavRemoteClient(private val profile: NetworkServerProfile, password: St
         return conn
     }
 
+    /**
+     * Raw HTTP/1.1 client over Socket/SSLSocket for WebDAV extension verbs (`PROPFIND`, `MKCOL`)
+     * because Android's `HttpURLConnection.setRequestMethod` rejects non-standard HTTP verbs with
+     * `ProtocolException`.
+     */
+    private fun sendRawWebDavRequest(
+        method: String,
+        targetUrl: String,
+        extraHeaders: Map<String, String> = emptyMap(),
+        bodyBytes: ByteArray = ByteArray(0),
+        redirectsLeft: Int = 5
+    ): Pair<Int, String> {
+        val u = URL(targetUrl)
+        val isHttps = u.protocol.equals("https", ignoreCase = true)
+        val host = u.host
+        val port = if (u.port > 0) u.port else if (isHttps) 443 else 80
+        val reqTarget = u.file.ifEmpty { "/" }
+        val hostHeader = if ((isHttps && port == 443) || (!isHttps && port == 80)) host else "$host:$port"
+
+        val rawSock = Socket()
+        rawSock.connect(InetSocketAddress(host, port), 12_000)
+        rawSock.soTimeout = 25_000
+        val sock: Socket = if (isHttps) {
+            ((SSLSocketFactory.getDefault() as SSLSocketFactory).createSocket(rawSock, host, port, true) as SSLSocket).apply {
+                startHandshake()
+            }
+        } else rawSock
+
+        var redirectLocation: String? = null
+        val (code, bodyStr) = sock.use { s ->
+            val out = BufferedOutputStream(s.getOutputStream(), 16 * 1024)
+            val sb = StringBuilder(256)
+            sb.append(method).append(' ').append(reqTarget).append(" HTTP/1.1\r\n")
+            sb.append("Host: ").append(hostHeader).append("\r\n")
+            sb.append("Connection: close\r\n")
+            authHeader?.let { sb.append("Authorization: ").append(it).append("\r\n") }
+            for ((k, v) in extraHeaders) {
+                sb.append(k).append(": ").append(v).append("\r\n")
+            }
+            if (bodyBytes.isNotEmpty()) {
+                sb.append("Content-Length: ").append(bodyBytes.size).append("\r\n")
+            }
+            sb.append("\r\n")
+            out.write(sb.toString().toByteArray(Charsets.ISO_8859_1))
+            if (bodyBytes.isNotEmpty()) out.write(bodyBytes)
+            out.flush()
+
+            val inp = BufferedInputStream(s.getInputStream(), 32 * 1024)
+            val headerBytes = java.io.ByteArrayOutputStream()
+            var state = 0
+            while (true) {
+                val b = inp.read()
+                if (b < 0) break
+                headerBytes.write(b)
+                state = when {
+                    state == 0 && b == '\r'.code -> 1
+                    state == 1 && b == '\n'.code -> 2
+                    state == 2 && b == '\r'.code -> 3
+                    state == 3 && b == '\n'.code -> 4
+                    b == '\r'.code -> 1
+                    else -> 0
+                }
+                if (state == 4) break
+            }
+            val hdrLines = headerBytes.toString(Charsets.ISO_8859_1.name()).split("\r\n")
+            val statusLine = hdrLines.firstOrNull().orEmpty()
+            val statusCode = statusLine.split(' ').getOrNull(1)?.toIntOrNull() ?: 500
+            var isChunked = false
+            var contentLen = -1L
+            for (hl in hdrLines.drop(1)) {
+                val colon = hl.indexOf(':')
+                if (colon <= 0) continue
+                val k = hl.substring(0, colon).trim().lowercase()
+                val v = hl.substring(colon + 1).trim()
+                if (k == "transfer-encoding" && v.lowercase().contains("chunked")) isChunked = true
+                if (k == "content-length") contentLen = v.toLongOrNull() ?: -1L
+                if (k == "location" && v.isNotEmpty()) redirectLocation = v
+            }
+
+            if (statusCode in setOf(301, 302, 307, 308) && redirectLocation != null && redirectsLeft > 0) {
+                return@use statusCode to ""
+            }
+
+            val bodyOut = java.io.ByteArrayOutputStream()
+            if (isChunked) {
+                val lineBuf = StringBuilder()
+                while (true) {
+                    lineBuf.setLength(0)
+                    while (true) {
+                        val c = inp.read()
+                        if (c < 0 || c == '\n'.code) break
+                        if (c != '\r'.code) lineBuf.append(c.toChar())
+                    }
+                    val sizeHex = lineBuf.toString().trim().substringBefore(';')
+                    val chunkSize = sizeHex.toIntOrNull(16) ?: break
+                    if (chunkSize <= 0) break
+                    var rem = chunkSize
+                    val tmp = ByteArray(minOf(chunkSize, 16 * 1024))
+                    while (rem > 0) {
+                        val n = inp.read(tmp, 0, minOf(rem, tmp.size))
+                        if (n <= 0) break
+                        bodyOut.write(tmp, 0, n)
+                        rem -= n
+                    }
+                    inp.read(); inp.read()
+                }
+            } else if (contentLen >= 0L) {
+                var rem = contentLen
+                val tmp = ByteArray(16 * 1024)
+                while (rem > 0L) {
+                    val n = inp.read(tmp, 0, minOf(rem, tmp.size.toLong()).toInt())
+                    if (n <= 0) break
+                    bodyOut.write(tmp, 0, n)
+                    rem -= n.toLong()
+                }
+            } else {
+                inp.copyTo(bodyOut, 16 * 1024)
+            }
+            statusCode to bodyOut.toString(Charsets.UTF_8.name())
+        }
+        if (code in setOf(301, 302, 307, 308) && redirectLocation != null && redirectsLeft > 0) {
+            val nextUrl = URL(u, redirectLocation!!).toString()
+            return sendRawWebDavRequest(method, nextUrl, extraHeaders, bodyBytes, redirectsLeft - 1)
+        }
+        return code to bodyStr
+    }
+
     override fun list(remoteDir: String): List<RemoteEntry> {
         val targetUrl = buildTargetUrl(remoteDir, trailingSlash = true)
-        val conn = openConn(targetUrl, "PROPFIND")
-        conn.setRequestProperty("Depth", "1")
-        conn.setRequestProperty("Content-Type", "application/xml; charset=utf-8")
-        conn.doOutput = true
         val body = """<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/></d:prop></d:propfind>"""
-        conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-
-        val code = conn.responseCode
+        val (code, xml) = sendRawWebDavRequest(
+            method = "PROPFIND",
+            targetUrl = targetUrl,
+            extraHeaders = mapOf(
+                "Depth" to "1",
+                "Content-Type" to "application/xml; charset=utf-8"
+            ),
+            bodyBytes = body.toByteArray(Charsets.UTF_8)
+        )
         if (code !in 200..299) {
-            conn.disconnect()
             throw IllegalStateException("WebDAV PROPFIND error HTTP $code")
         }
-        val xml = conn.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
-        conn.disconnect()
 
         val reqPath = URL(targetUrl).path.trimEnd('/')
         val out = ArrayList<RemoteEntry>()
@@ -701,7 +863,7 @@ class WebDavRemoteClient(private val profile: NetworkServerProfile, password: St
                         inResponse = false
                         val decodedPath = runCatching {
                             val rawPath = if (href.startsWith("http")) URL(href).path else href
-                            URLDecoder.decode(rawPath, "UTF-8").trimEnd('/')
+                            URLDecoder.decode(rawPath.replace("+", "%2B"), "UTF-8").trimEnd('/')
                         }.getOrDefault("")
                         if (decodedPath.isNotEmpty() && decodedPath != reqPath) {
                             val name = decodedPath.substringAfterLast('/')
@@ -774,13 +936,12 @@ class WebDavRemoteClient(private val profile: NetworkServerProfile, password: St
 
     override fun mkdir(remoteDir: String, name: String) {
         val childRel = if (remoteDir.trim('/').isEmpty()) name else "${remoteDir.trim('/')}/$name"
-        val conn = openConn(buildTargetUrl(childRel, trailingSlash = true), "MKCOL")
-        try {
-            if (conn.responseCode !in 200..299 && conn.responseCode != 405) {
-                throw IllegalStateException("WebDAV MKCOL error HTTP ${conn.responseCode}")
-            }
-        } finally {
-            conn.disconnect()
+        val (code, _) = sendRawWebDavRequest(
+            method = "MKCOL",
+            targetUrl = buildTargetUrl(childRel, trailingSlash = true)
+        )
+        if (code !in 200..299 && code != 405) {
+            throw IllegalStateException("WebDAV MKCOL error HTTP $code")
         }
     }
 

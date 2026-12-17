@@ -5,10 +5,14 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.PlaybackParams
 import android.net.Uri
@@ -21,7 +25,9 @@ import java.io.File
 
 /**
  * Lightweight background audio playback ForegroundService (`mediaPlayback`) for Velox Media Player.
- * Keeps audio playing when the user switches apps or locks the screen, with Play/Pause & Stop actions.
+ * - Calls `startForeground()` immediately on `ACTION_PLAY_PATH` before async preparation (Android 12+ safe)
+ * - Uses `prepareAsync()` to avoid Main Thread ANRs
+ * - Manages `AudioFocusRequest` and `ACTION_AUDIO_BECOMING_NOISY` (headphone unplug)
  */
 class VeloxAudioService : Service() {
 
@@ -30,6 +36,7 @@ class VeloxAudioService : Service() {
         private const val NOTIF_ID = 4109
         const val ACTION_PLAY_PATH = "com.velox.files.AUDIO_PLAY_PATH"
         const val ACTION_TOGGLE = "com.velox.files.AUDIO_TOGGLE"
+        const val ACTION_SYNC_NOTIF = "com.velox.files.AUDIO_SYNC_NOTIF"
         const val ACTION_STOP = "com.velox.files.AUDIO_STOP"
         const val EXTRA_PATH = "extra_audio_path"
         const val EXTRA_URI = "extra_audio_uri"
@@ -44,7 +51,6 @@ class VeloxAudioService : Service() {
         @Volatile var currentPath: String? = null
             private set
         @Volatile var currentSpeed: Float = 1.0f
-            private set
         @Volatile var isLoopingAudio: Boolean = false
 
         fun startBackgroundAudio(
@@ -66,10 +72,61 @@ class VeloxAudioService : Service() {
             ContextCompat.startForegroundService(context, intent)
         }
 
+        fun syncNotification(context: Context) {
+            val intent = Intent(context, VeloxAudioService::class.java).apply { action = ACTION_SYNC_NOTIF }
+            runCatching { context.startService(intent) }
+        }
+
         fun stopService(context: Context) {
             val intent = Intent(context, VeloxAudioService::class.java).apply { action = ACTION_STOP }
             runCatching { context.startService(intent) }
         }
+    }
+
+    private var audioManager: AudioManager? = null
+    private var focusRequest: AudioFocusRequest? = null
+    private var noisyRegistered: Boolean = false
+
+    private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { change ->
+        val mp = activePlayer ?: return@OnAudioFocusChangeListener
+        when (change) {
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                if (mp.isPlaying) {
+                    mp.pause()
+                    postNotification(false)
+                }
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                if (mp.isPlaying) {
+                    mp.pause()
+                    postNotification(false)
+                }
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                runCatching { mp.setVolume(0.25f, 0.25f) }
+            }
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                runCatching { mp.setVolume(1.0f, 1.0f) }
+            }
+        }
+    }
+
+    private val becomingNoisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+                activePlayer?.let { mp ->
+                    if (mp.isPlaying) {
+                        mp.pause()
+                        postNotification(false)
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -85,9 +142,18 @@ class VeloxAudioService : Service() {
             }
             ACTION_TOGGLE -> {
                 activePlayer?.let { mp ->
-                    if (mp.isPlaying) mp.pause() else mp.start()
+                    if (mp.isPlaying) {
+                        mp.pause()
+                    } else {
+                        requestFocus()
+                        mp.start()
+                    }
                     postNotification(mp.isPlaying)
                 }
+                return START_STICKY
+            }
+            ACTION_SYNC_NOTIF -> {
+                activePlayer?.let { mp -> postNotification(runCatching { mp.isPlaying }.getOrDefault(false)) }
                 return START_STICKY
             }
             ACTION_PLAY_PATH -> {
@@ -98,18 +164,59 @@ class VeloxAudioService : Service() {
                 }
                 val seekMs = intent.getIntExtra(EXTRA_SEEK_MS, 0)
                 val speed = intent.getFloatExtra(EXTRA_SPEED, 1.0f)
-                startPlayback(path, uriStr, title, seekMs, speed)
+                currentTitle = title
+                currentPath = path
+                currentSpeed = speed
+                // Mandatory Android 12+ foreground promotion BEFORE any async or fallible work
+                startFg(buildNotification(false))
+                startPlaybackAsync(path, uriStr, seekMs, speed)
             }
         }
         return START_STICKY
     }
 
-    private fun startPlayback(path: String?, uriStr: String?, title: String, seekMs: Int, speed: Float) {
-        releasePlayer()
-        currentTitle = title
-        currentPath = path
-        currentSpeed = speed
+    private fun requestFocus() {
+        val am = audioManager ?: return
+        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+            )
+            .setOnAudioFocusChangeListener(focusChangeListener)
+            .build()
+        focusRequest = req
+        am.requestAudioFocus(req)
+    }
 
+    private fun abandonFocus() {
+        val am = audioManager ?: return
+        focusRequest?.let { am.abandonAudioFocusRequest(it) }
+        focusRequest = null
+    }
+
+    private fun registerNoisy() {
+        if (!noisyRegistered) {
+            ContextCompat.registerReceiver(
+                this,
+                becomingNoisyReceiver,
+                IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            noisyRegistered = true
+        }
+    }
+
+    private fun unregisterNoisy() {
+        if (noisyRegistered) {
+            runCatching { unregisterReceiver(becomingNoisyReceiver) }
+            noisyRegistered = false
+        }
+    }
+
+    private fun startPlaybackAsync(path: String?, uriStr: String?, seekMs: Int, speed: Float) {
+        releasePlayer()
         val mp = MediaPlayer().apply {
             setAudioAttributes(
                 AudioAttributes.Builder()
@@ -118,10 +225,28 @@ class VeloxAudioService : Service() {
                     .build()
             )
             isLooping = isLoopingAudio
+            setOnPreparedListener { ready ->
+                if (activePlayer !== ready) {
+                    runCatching { ready.release() }
+                    return@setOnPreparedListener
+                }
+                if (seekMs > 0 && seekMs < ready.duration) ready.seekTo(seekMs)
+                runCatching { ready.playbackParams = PlaybackParams().setSpeed(speed) }
+                requestFocus()
+                registerNoisy()
+                ready.start()
+                postNotification(true)
+            }
             setOnCompletionListener {
                 if (!isLooping) {
                     postNotification(false)
                 }
+            }
+            setOnErrorListener { _, _, _ ->
+                releasePlayer()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                true
             }
         }
         try {
@@ -131,24 +256,23 @@ class VeloxAudioService : Service() {
                 mp.setDataSource(this, Uri.parse(uriStr))
             } else {
                 mp.release()
+                stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return
             }
-            mp.prepare()
-            if (seekMs > 0 && seekMs < mp.duration) mp.seekTo(seekMs)
-            runCatching {
-                mp.playbackParams = PlaybackParams().setSpeed(speed)
-            }
-            mp.start()
             activePlayer = mp
-            startFg(buildNotification(true))
+            mp.prepareAsync()
         } catch (_: Throwable) {
             runCatching { mp.release() }
+            activePlayer = null
+            stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
     }
 
     private fun releasePlayer() {
+        unregisterNoisy()
+        abandonFocus()
         val mp = activePlayer
         activePlayer = null
         if (mp != null) {
@@ -210,7 +334,7 @@ class VeloxAudioService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(if (isPlaying) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause)
             .setContentTitle(currentTitle.ifEmpty { "Velox Audio" })
             .setContentText(if (isPlaying) "Reproduciendo en segundo plano (${currentSpeed}×)" else "En pausa")
             .setOngoing(isPlaying)

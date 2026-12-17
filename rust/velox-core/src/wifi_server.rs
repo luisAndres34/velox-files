@@ -12,12 +12,13 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 const MAX_UPLOAD_BYTES: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB
+const MAX_CONCURRENT_CONNS: usize = 24;
 
 pub struct WifiServerHandle {
     pub port: u16,
@@ -62,6 +63,14 @@ struct ServerConfig {
     requests_served: Arc<AtomicU64>,
     bytes_sent: Arc<AtomicU64>,
     bytes_received: Arc<AtomicU64>,
+    active_conns: Arc<AtomicUsize>,
+}
+
+struct ConnGuard(Arc<AtomicUsize>);
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Generates an ISO/IEC 18004 QR Code matrix for `content`.
@@ -125,6 +134,7 @@ pub fn start_wifi_server(
         requests_served: Arc::clone(&requests_served),
         bytes_sent: Arc::clone(&bytes_sent),
         bytes_received: Arc::clone(&bytes_received),
+        active_conns: Arc::new(AtomicUsize::new(0)),
     });
 
     thread::Builder::new()
@@ -132,16 +142,32 @@ pub fn start_wifi_server(
         .spawn(move || {
             while !cfg.stop.load(Ordering::Acquire) {
                 match listener.accept() {
-                    Ok((stream, _addr)) => {
+                    Ok((mut stream, _addr)) => {
                         if cfg.stop.load(Ordering::Acquire) {
                             break;
                         }
+                        if cfg.active_conns.load(Ordering::Acquire) >= MAX_CONCURRENT_CONNS {
+                            let _ = send_simple_response(
+                                &mut stream,
+                                "503 Service Unavailable",
+                                "text/plain",
+                                "",
+                                b"Too many concurrent connections",
+                            );
+                            continue;
+                        }
+                        cfg.active_conns.fetch_add(1, Ordering::AcqRel);
                         let c = Arc::clone(&cfg);
-                        let _ = thread::Builder::new()
+                        if thread::Builder::new()
                             .name("velox-wifi-conn".to_string())
                             .spawn(move || {
+                                let _guard = ConnGuard(Arc::clone(&c.active_conns));
                                 let _ = handle_connection(stream, &c);
-                            });
+                            })
+                            .is_err()
+                        {
+                            cfg.active_conns.fetch_sub(1, Ordering::AcqRel);
+                        }
                     }
                     Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(45));
@@ -163,7 +189,7 @@ pub fn start_wifi_server(
     })
 }
 
-fn percent_decode(s: &str) -> String {
+fn percent_decode_impl(s: &str, plus_as_space: bool) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -176,7 +202,7 @@ fn percent_decode(s: &str) -> String {
                 i += 3;
                 continue;
             }
-        } else if bytes[i] == b'+' {
+        } else if plus_as_space && bytes[i] == b'+' {
             out.push(b' ');
             i += 1;
             continue;
@@ -185,6 +211,16 @@ fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Decodes percent-encoded URL path segments WITHOUT turning `+` into space (`C++.pdf` stays intact).
+fn percent_decode_path(s: &str) -> String {
+    percent_decode_impl(s, false)
+}
+
+/// Decodes query string parameters (where `+` represents space).
+fn percent_decode_query(s: &str) -> String {
+    percent_decode_impl(s, true)
 }
 
 fn percent_encode_path(s: &str) -> String {
@@ -227,8 +263,7 @@ fn sanitize_single_name(raw: &str) -> Option<String> {
     }
 }
 
-fn resolve_safe_path(canon_root: &Path, rel_raw: &str) -> Result<PathBuf, &'static str> {
-    let decoded = percent_decode(rel_raw);
+fn resolve_safe_decoded_path(canon_root: &Path, decoded: &str) -> Result<PathBuf, &'static str> {
     if decoded.contains('\0') {
         return Err("Null byte rejected");
     }
@@ -249,11 +284,27 @@ fn resolve_safe_path(canon_root: &Path, rel_raw: &str) -> Result<PathBuf, &'stat
     Ok(canon)
 }
 
+fn resolve_safe_path(canon_root: &Path, rel_raw: &str) -> Result<PathBuf, &'static str> {
+    let decoded = percent_decode_path(rel_raw);
+    resolve_safe_decoded_path(canon_root, &decoded)
+}
+
 fn parse_query_param(query: &str, key: &str) -> Option<String> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
             if k == key {
-                return Some(percent_decode(v));
+                return Some(percent_decode_query(v));
+            }
+        }
+    }
+    None
+}
+
+fn parse_query_path_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(percent_decode_path(v));
             }
         }
     }
@@ -561,8 +612,8 @@ fn handle_connection(stream: TcpStream, cfg: &ServerConfig) -> io::Result<()> {
                 return send_simple_response(&mut out, "200 OK", "text/html; charset=utf-8", "", body);
             }
             if let Some(rel) = path_part.strip_prefix("/browse/") {
-                let decoded_rel = percent_decode(rel);
-                match resolve_safe_path(&cfg.canon_root, rel) {
+                let decoded_rel = percent_decode_path(rel);
+                match resolve_safe_decoded_path(&cfg.canon_root, &decoded_rel) {
                     Ok(dir) if dir.is_dir() => {
                         let clean_rel = decoded_rel.trim_matches('/');
                         let html = render_directory_html(&dir, clean_rel, cfg.read_only)?;
@@ -639,6 +690,9 @@ fn handle_connection(stream: TcpStream, cfg: &ServerConfig) -> io::Result<()> {
                 let mut buf = vec![0u8; 64 * 1024];
                 let mut rem = send_len;
                 while rem > 0 {
+                    if cfg.stop.load(Ordering::Acquire) {
+                        break;
+                    }
                     let want = (rem as usize).min(buf.len());
                     let n = f.read(&mut buf[..want])?;
                     if n == 0 {
@@ -657,11 +711,11 @@ fn handle_connection(stream: TcpStream, cfg: &ServerConfig) -> io::Result<()> {
                 return send_simple_response(&mut out, "403 Forbidden", "text/plain", "", b"Read-only mode");
             }
             if path_part == "/mkdir" {
-                let dir_rel = parse_query_param(query_part, "dir").unwrap_or_default();
-                let Some(folder_name) = parse_query_param(query_part, "name").and_then(|n| sanitize_single_name(&n)) else {
+                let dir_rel = parse_query_path_param(query_part, "dir").unwrap_or_default();
+                let Some(folder_name) = parse_query_path_param(query_part, "name").and_then(|n| sanitize_single_name(&n)) else {
                     return send_simple_response(&mut out, "400 Bad Request", "text/plain", "", b"Invalid folder name");
                 };
-                let parent = match resolve_safe_path(&cfg.canon_root, &dir_rel) {
+                let parent = match resolve_safe_decoded_path(&cfg.canon_root, &dir_rel) {
                     Ok(p) if p.is_dir() => p,
                     _ => return send_simple_response(&mut out, "403 Forbidden", "text/plain", "", b"Invalid parent"),
                 };
@@ -676,11 +730,11 @@ fn handle_connection(stream: TcpStream, cfg: &ServerConfig) -> io::Result<()> {
                 if content_length > MAX_UPLOAD_BYTES {
                     return send_simple_response(&mut out, "413 Payload Too Large", "text/plain", "", b"Too large");
                 }
-                let dir_rel = parse_query_param(query_part, "dir").unwrap_or_default();
-                let Some(file_name) = parse_query_param(query_part, "name").and_then(|n| sanitize_single_name(&n)) else {
+                let dir_rel = parse_query_path_param(query_part, "dir").unwrap_or_default();
+                let Some(file_name) = parse_query_path_param(query_part, "name").and_then(|n| sanitize_single_name(&n)) else {
                     return send_simple_response(&mut out, "400 Bad Request", "text/plain", "", b"Invalid file name");
                 };
-                let parent = match resolve_safe_path(&cfg.canon_root, &dir_rel) {
+                let parent = match resolve_safe_decoded_path(&cfg.canon_root, &dir_rel) {
                     Ok(p) if p.is_dir() => p,
                     _ => return send_simple_response(&mut out, "403 Forbidden", "text/plain", "", b"Invalid parent"),
                 };
@@ -689,21 +743,33 @@ fn handle_connection(stream: TcpStream, cfg: &ServerConfig) -> io::Result<()> {
                 if !target.starts_with(&cfg.canon_root) {
                     return send_simple_response(&mut out, "403 Forbidden", "text/plain", "", b"Forbidden");
                 }
-                let mut f = BufWriter::with_capacity(64 * 1024, File::create(&target)?);
-                let mut buf = vec![0u8; 64 * 1024];
-                let mut rem = content_length;
-                while rem > 0 {
-                    let want = (rem as usize).min(buf.len());
-                    let n = reader.read(&mut buf[..want])?;
-                    if n == 0 {
-                        break;
+                let upload_ok: io::Result<bool> = (|| {
+                    let mut f = BufWriter::with_capacity(64 * 1024, File::create(&target)?);
+                    let mut buf = vec![0u8; 64 * 1024];
+                    let mut rem = content_length;
+                    while rem > 0 {
+                        if cfg.stop.load(Ordering::Acquire) {
+                            return Ok(false);
+                        }
+                        let want = (rem as usize).min(buf.len());
+                        let n = reader.read(&mut buf[..want])?;
+                        if n == 0 {
+                            return Ok(false);
+                        }
+                        f.write_all(&buf[..n])?;
+                        rem -= n as u64;
+                        cfg.bytes_received.fetch_add(n as u64, Ordering::Relaxed);
                     }
-                    f.write_all(&buf[..n])?;
-                    rem -= n as u64;
-                    cfg.bytes_received.fetch_add(n as u64, Ordering::Relaxed);
+                    f.flush()?;
+                    Ok(true)
+                })();
+                match upload_ok {
+                    Ok(true) => return send_simple_response(&mut out, "200 OK", "text/plain", "", b"Uploaded"),
+                    _ => {
+                        let _ = fs::remove_file(&target);
+                        return send_simple_response(&mut out, "400 Bad Request", "text/plain", "", b"Upload incomplete");
+                    }
                 }
-                f.flush()?;
-                return send_simple_response(&mut out, "200 OK", "text/plain", "", b"Uploaded");
             }
             send_simple_response(&mut out, "404 Not Found", "text/plain", "", b"Not Found")
         }

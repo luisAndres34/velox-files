@@ -455,7 +455,7 @@ class AppManagerActivity : AppCompatActivity() {
             pkgTv.setTextColor(FloatingPalette.TEXT_SECONDARY)
             pkgTv.textSize = 11.5f
             pkgTv.maxLines = 1
-            pkgTv.ellipsize = TextUtils.TruncateAt.MIDDLE
+            pkgTv.ellipsize = TextUtils.TruncateAt.END
 
             metaTv.setTextColor(FloatingPalette.ACCENT)
             metaTv.textSize = 11.5f

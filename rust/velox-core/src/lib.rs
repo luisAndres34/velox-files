@@ -548,12 +548,21 @@ mod tests {
         assert!(entries.iter().any(|e| e.name == "sub/renamed_a.txt"));
 
         // 4. Velox Vault AES-256-CBC + HMAC-SHA256 streaming round-trip + tamper/wrong-pw rejection
-        let v_enc = dir.path().join("secret.vlxv");
-        let v_dec = dir.path().join("secret_dec.rs");
-        crate::vault_ops::vault_encrypt_file(fa.to_str().unwrap(), v_enc.to_str().unwrap(), "vault-master-99").unwrap();
-        let bad = crate::vault_ops::vault_decrypt_file(v_enc.to_str().unwrap(), v_dec.to_str().unwrap(), "wrong-pass").unwrap_err();
-        assert_eq!(bad.kind(), std::io::ErrorKind::PermissionDenied);
-        crate::vault_ops::vault_decrypt_file(v_enc.to_str().unwrap(), v_dec.to_str().unwrap(), "vault-master-99").unwrap();
-        assert_eq!(fs::read(&fa).unwrap(), fs::read(&v_dec).unwrap());
+        //    Including exact multiples of 16 bytes (0, 16, 32, 65536) to guarantee PKCS#7 last-block correctness!
+        for sz in [0usize, 1, 15, 16, 32, 65536] {
+            let src = dir.path().join(format!("vault_in_{sz}.bin"));
+            let enc = dir.path().join(format!("vault_enc_{sz}.vlxv"));
+            let dec = dir.path().join(format!("vault_out_{sz}.bin"));
+            let payload: Vec<u8> = (0..sz).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+            fs::write(&src, &payload).unwrap();
+            crate::vault_ops::vault_encrypt_file(src.to_str().unwrap(), enc.to_str().unwrap(), "vault-master-99").unwrap();
+            if sz == 32 {
+                let bad = crate::vault_ops::vault_decrypt_file(enc.to_str().unwrap(), dec.to_str().unwrap(), "wrong-pass").unwrap_err();
+                assert_eq!(bad.kind(), std::io::ErrorKind::PermissionDenied);
+            }
+            let out_len = crate::vault_ops::vault_decrypt_file(enc.to_str().unwrap(), dec.to_str().unwrap(), "vault-master-99").unwrap();
+            assert_eq!(out_len as usize, sz);
+            assert_eq!(fs::read(&dec).unwrap(), payload);
+        }
     }
 }

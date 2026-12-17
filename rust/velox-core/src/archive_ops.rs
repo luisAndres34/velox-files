@@ -976,6 +976,19 @@ pub fn add_paths_to_zip(
     level: u8,
     cancel: &AtomicBool,
 ) -> io::Result<(u64, u64)> {
+    add_paths_to_zip_with_progress(zip_path, src_paths, inner_prefix, level, cancel, None, None)
+}
+
+/// Atomically adds/pastes local files or directories INTO an existing `.zip` with live atomic progress.
+pub fn add_paths_to_zip_with_progress(
+    zip_path: &str,
+    src_paths: &[String],
+    inner_prefix: &str,
+    level: u8,
+    cancel: &AtomicBool,
+    bytes_done: Option<&AtomicU64>,
+    files_done: Option<&AtomicU64>,
+) -> io::Result<(u64, u64)> {
     if src_paths.is_empty() {
         return Ok((0, 0));
     }
@@ -989,6 +1002,25 @@ pub fn add_paths_to_zip(
     };
     if !prefix_dir.is_empty() {
         let _ = validate_entry_path(&prefix_dir)?;
+    }
+
+    let canon_zip = fs::canonicalize(zip_path).ok();
+    let filtered_srcs: Vec<String> = src_paths
+        .iter()
+        .filter(|sp| {
+            let Some(ref cz) = canon_zip else { return true };
+            match fs::canonicalize(sp) {
+                Ok(cs) => cs != *cz && !cz.starts_with(&cs),
+                Err(_) => true,
+            }
+        })
+        .cloned()
+        .collect();
+    if filtered_srcs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Cannot add an archive into itself",
+        ));
     }
 
     let src_file = BufReader::with_capacity(64 * 1024, File::open(zip_path)?);
@@ -1015,8 +1047,8 @@ pub fn add_paths_to_zip(
     let mut buf = vec![0u8; 64 * 1024];
 
     // Collect top-level names being added so we avoid duplicate entries
-    let mut incoming_prefixes: Vec<String> = Vec::with_capacity(src_paths.len());
-    for sp in src_paths {
+    let mut incoming_prefixes: Vec<String> = Vec::with_capacity(filtered_srcs.len());
+    for sp in &filtered_srcs {
         if let Some(bn) = Path::new(sp).file_name().and_then(|s| s.to_str()) {
             incoming_prefixes.push(format!("{prefix_dir}{bn}"));
         }
@@ -1028,6 +1060,8 @@ pub fn add_paths_to_zip(
         path: &Path,
         entry_name: &str,
         cancel: &AtomicBool,
+        bytes_done: Option<&AtomicU64>,
+        files_done: Option<&AtomicU64>,
         buf: &mut [u8],
         files_added: &mut u64,
         bytes_added: &mut u64,
@@ -1047,7 +1081,10 @@ pub fn add_paths_to_zip(
                 let item = item?;
                 let child = item.path();
                 let nm = item.file_name().to_string_lossy().into_owned();
-                add_rec(zw, opts, &child, &format!("{d}{nm}"), cancel, buf, files_added, bytes_added)?;
+                add_rec(
+                    zw, opts, &child, &format!("{d}{nm}"), cancel, bytes_done, files_done, buf,
+                    files_added, bytes_added,
+                )?;
             }
         } else {
             zw.start_file(entry_name, opts)
@@ -1063,8 +1100,14 @@ pub fn add_paths_to_zip(
                 }
                 zw.write_all(&buf[..n])?;
                 *bytes_added = bytes_added.saturating_add(n as u64);
+                if let Some(bd) = bytes_done {
+                    bd.fetch_add(n as u64, Ordering::Relaxed);
+                }
             }
             *files_added += 1;
+            if let Some(fd) = files_done {
+                fd.fetch_add(1, Ordering::Relaxed);
+            }
         }
         Ok(())
     }
@@ -1086,7 +1129,7 @@ pub fn add_paths_to_zip(
             zw.raw_copy_file(entry)
                 .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
         }
-        for sp in src_paths {
+        for sp in &filtered_srcs {
             let p = Path::new(sp);
             if !p.exists() {
                 continue;
@@ -1094,7 +1137,10 @@ pub fn add_paths_to_zip(
             let base = p.file_name().and_then(|s| s.to_str()).unwrap_or("file");
             let entry_name = format!("{prefix_dir}{base}");
             let _ = validate_entry_path(&entry_name)?;
-            add_rec(&mut zw, opts, p, &entry_name, cancel, &mut buf, &mut files_added, &mut bytes_added)?;
+            add_rec(
+                &mut zw, opts, p, &entry_name, cancel, bytes_done, files_done, &mut buf,
+                &mut files_added, &mut bytes_added,
+            )?;
         }
         let mut inner = zw
             .finish()

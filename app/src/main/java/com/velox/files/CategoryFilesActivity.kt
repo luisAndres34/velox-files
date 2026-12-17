@@ -378,6 +378,7 @@ class CategoryFilesActivity : AppCompatActivity() {
         private val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
         private val rect = RectF()
         private val srcRect = Rect()
+        private val clipPath = android.graphics.Path()
         var boundPath: String = ""
         var category: Int = VeloxNative.CAT_BINARY
         var isSelectedBadge: Boolean = false
@@ -389,7 +390,8 @@ class CategoryFilesActivity : AppCompatActivity() {
             val bmp = thumb
             if (bmp != null && !bmp.isRecycled && !isSelectedBadge) {
                 val save = canvas.save()
-                val clipPath = android.graphics.Path().apply { addRoundRect(rect, r, r, android.graphics.Path.Direction.CW) }
+                clipPath.reset()
+                clipPath.addRoundRect(rect, r, r, android.graphics.Path.Direction.CW)
                 canvas.clipPath(clipPath)
                 srcRect.set(0, 0, bmp.width, bmp.height)
                 canvas.drawBitmap(bmp, srcRect, rect, bmpPaint)
@@ -429,7 +431,7 @@ class CategoryFilesActivity : AppCompatActivity() {
             nameTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
             nameTv.typeface = Typeface.DEFAULT_BOLD
             nameTv.maxLines = 1
-            nameTv.ellipsize = TextUtils.TruncateAt.MIDDLE
+            nameTv.ellipsize = TextUtils.TruncateAt.END
 
             metaTv.setTextColor(FloatingPalette.TEXT_SECONDARY)
             metaTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)

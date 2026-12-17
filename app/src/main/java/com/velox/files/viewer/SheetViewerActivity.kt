@@ -424,26 +424,18 @@ class SheetViewerActivity : AppCompatActivity() {
     }
 
     private fun promptPasswordDialog(isRetry: Boolean) {
-        val input = EditText(this).apply {
-            hint = "Contraseña del libro"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            setSingleLine(true)
+        FloatingMenuKit.showFloatingInput(
+            context = this,
+            title = if (isRetry) "Contraseña incorrecta" else "Libro protegido",
+            subtitle = "Ingresa la contraseña para abrir ${source?.displayName ?: "el archivo"}",
+            hint = "Contraseña del libro",
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+            positiveLabel = "Abrir",
+            cancelable = false,
+            onCancel = { finish() }
+        ) { entered ->
+            openWorkbookAsync(entered)
         }
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(18.dpPx(), 8.dpPx(), 18.dpPx(), 0)
-            addView(input)
-        }
-        AlertDialog.Builder(this)
-            .setTitle(if (isRetry) "Contraseña incorrecta" else "Libro protegido")
-            .setMessage("Ingresa la contraseña para abrir ${source?.displayName ?: "el archivo"}")
-            .setView(box)
-            .setCancelable(false)
-            .setNegativeButton("Cancelar") { _, _ -> finish() }
-            .setPositiveButton("Abrir") { _, _ ->
-                openWorkbookAsync(input.text?.toString() ?: "")
-            }
-            .show()
     }
 
     private fun rebuildSheetTabs() {
@@ -699,28 +691,6 @@ class SheetViewerActivity : AppCompatActivity() {
         )
         setPadding(10.dpPx(), 5.dpPx(), 10.dpPx(), 5.dpPx())
         setOnClickListener { onClick() }
-    }
-
-    private fun makeToggleChip(label: String, active: Boolean, onClick: () -> Unit): TextView =
-        TextView(this).apply {
-            textSize = 11.5f
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(9.dpPx(), 5.dpPx(), 9.dpPx(), 5.dpPx())
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { marginEnd = 6.dpPx() }
-            styleToggleChip(this, label, active)
-            setOnClickListener { onClick() }
-        }
-
-    private fun styleToggleChip(tv: TextView, label: String, active: Boolean) {
-        tv.text = label
-        tv.setTextColor(if (active) 0xFF0A1929.toInt() else 0xFF8B949E.toInt())
-        tv.background = GradientDrawable().apply {
-            setColor(if (active) 0xFF38BDF8.toInt() else 0xFF21262D.toInt())
-            cornerRadius = 7f * dp
-        }
     }
 
     override fun onDestroy() {

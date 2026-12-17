@@ -58,6 +58,7 @@ class VaultActivity : AppCompatActivity() {
     private fun Int.dpPx(): Int = (this * dp).toInt()
 
     private lateinit var topBar: FloatingTopBar
+    private lateinit var lockScroll: android.widget.ScrollView
     private lateinit var lockPanel: LinearLayout
     private lateinit var vaultContentFrame: FrameLayout
     private lateinit var recyclerView: RecyclerView
@@ -102,13 +103,23 @@ class VaultActivity : AppCompatActivity() {
     private fun buildUi() {
         val root = FrameLayout(this).apply { setBackgroundColor(FloatingPalette.BG) }
 
-        // 1. Lock / Setup Panel
+        // 1. Lock / Setup Panel (inside ScrollView so IME never obscures action buttons)
         lockPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             setPadding(24.dpPx(), 96.dpPx(), 24.dpPx(), 48.dpPx())
         }
-        root.addView(lockPanel, FrameLayout.LayoutParams(
+        lockScroll = android.widget.ScrollView(this).apply {
+            isFillViewport = true
+            addView(
+                lockPanel,
+                ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+        root.addView(lockScroll, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT
         ))
@@ -168,18 +179,19 @@ class VaultActivity : AppCompatActivity() {
 
         setContentView(root)
 
-        FloatingMenuKit.applySystemAndImeInsets(root) { top, bottom, _ ->
+        FloatingMenuKit.applySystemAndImeInsets(root) { top, bottom, imeBottom ->
             (topBar.layoutParams as FrameLayout.LayoutParams).topMargin = top + 10.dpPx()
             topBar.requestLayout()
             (bottomDock.layoutParams as FrameLayout.LayoutParams).bottomMargin = bottom + 14.dpPx()
             bottomDock.requestLayout()
+            lockPanel.setPadding(24.dpPx(), top + 84.dpPx(), 24.dpPx(), imeBottom + 36.dpPx())
             recyclerView.setPadding(12.dpPx(), top + 76.dpPx(), 12.dpPx(), bottom + 94.dpPx())
         }
     }
 
     private fun showLockScreen() {
         vaultContentFrame.visibility = View.GONE
-        lockPanel.visibility = View.VISIBLE
+        lockScroll.visibility = View.VISIBLE
         lockPanel.removeAllViews()
         topBar.setSubtitle("Bloqueada • AES-256")
 
@@ -267,9 +279,19 @@ class VaultActivity : AppCompatActivity() {
                         Toast.makeText(this@VaultActivity, "Las contraseñas no coinciden", Toast.LENGTH_SHORT).show()
                         return@setOnClickListener
                     }
-                    VeloxVaultManager.setupMasterPassword(this@VaultActivity, pw)
-                    showUnlockedVault()
-                    consumePendingImport()
+                    loadingBar.visibility = View.VISIBLE
+                    lifecycleScope.launch {
+                        val ok = withContext(Dispatchers.IO) {
+                            VeloxVaultManager.setupMasterPassword(this@VaultActivity, pw)
+                        }
+                        loadingBar.visibility = View.GONE
+                        if (ok) {
+                            showUnlockedVault()
+                            consumePendingImport()
+                        } else {
+                            Toast.makeText(this@VaultActivity, "No se pudo crear la Bóveda", Toast.LENGTH_SHORT).show()
+                        }
+                    }
                 } else {
                     loadingBar.visibility = View.VISIBLE
                     lifecycleScope.launch {
@@ -312,26 +334,37 @@ class VaultActivity : AppCompatActivity() {
 
     private fun launchBiometricUnlock() {
         val mgr = BiometricManager.from(this)
-        val canAuth = mgr.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.BIOMETRIC_WEAK)
-        if (canAuth != BiometricManager.BIOMETRIC_SUCCESS) return
-
+        if (mgr.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) != BiometricManager.BIOMETRIC_SUCCESS) return
+        val decryptCipher = VeloxVaultManager.createBiometricDecryptCipher(this) ?: run {
+            Toast.makeText(this, "Vuelve a activar la biometría con tu contraseña maestra", Toast.LENGTH_SHORT).show()
+            return
+        }
         val executor = ContextCompat.getMainExecutor(this)
         val prompt = BiometricPrompt(this, executor, object : BiometricPrompt.AuthenticationCallback() {
             override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                if (VeloxVaultManager.unlockFromBiometric(this@VaultActivity)) {
-                    showUnlockedVault()
-                    consumePendingImport()
-                } else {
-                    Toast.makeText(this@VaultActivity, "Usa tu contraseña maestra", Toast.LENGTH_SHORT).show()
+                val authCipher = result.cryptoObject?.cipher ?: return
+                loadingBar.visibility = View.VISIBLE
+                lifecycleScope.launch {
+                    val ok = withContext(Dispatchers.IO) {
+                        VeloxVaultManager.unlockWithAuthenticatedCipher(this@VaultActivity, authCipher)
+                    }
+                    loadingBar.visibility = View.GONE
+                    if (ok) {
+                        showUnlockedVault()
+                        consumePendingImport()
+                    } else {
+                        Toast.makeText(this@VaultActivity, "Usa tu contraseña maestra", Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
         })
         val info = BiometricPrompt.PromptInfo.Builder()
             .setTitle("Desbloquear Bóveda Velox")
-            .setSubtitle("Verifica tu identidad para abrir tus archivos cifrados")
+            .setSubtitle("Desbloqueo criptográfico protegido por hardware")
             .setNegativeButtonText("Usar contraseña")
+            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
             .build()
-        prompt.authenticate(info)
+        prompt.authenticate(info, BiometricPrompt.CryptoObject(decryptCipher))
     }
 
     private fun toggleBiometricSetting() {
@@ -341,21 +374,37 @@ class VaultActivity : AppCompatActivity() {
             return
         }
         val mgr = BiometricManager.from(this)
-        val canAuth = mgr.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.BIOMETRIC_WEAK)
-        if (canAuth != BiometricManager.BIOMETRIC_SUCCESS) {
-            Toast.makeText(this, "No hay biometría configurada en este dispositivo", Toast.LENGTH_LONG).show()
+        if (mgr.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) != BiometricManager.BIOMETRIC_SUCCESS) {
+            Toast.makeText(this, "Se requiere biometría fuerte (Clase 3) configurada en el dispositivo", Toast.LENGTH_LONG).show()
             return
         }
-        val ok = VeloxVaultManager.enableBiometricForCurrentSession(this)
-        Toast.makeText(
-            this,
-            if (ok) "Desbloqueo biométrico activado" else "No se pudo activar la biometría",
-            Toast.LENGTH_SHORT
-        ).show()
+        val encCipher = VeloxVaultManager.createBiometricEncryptCipher() ?: run {
+            Toast.makeText(this, "No se pudo inicializar la clave en Android Keystore", Toast.LENGTH_LONG).show()
+            return
+        }
+        val executor = ContextCompat.getMainExecutor(this)
+        val prompt = BiometricPrompt(this, executor, object : BiometricPrompt.AuthenticationCallback() {
+            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                val authCipher = result.cryptoObject?.cipher ?: return
+                val ok = VeloxVaultManager.finishBiometricEnrollment(this@VaultActivity, authCipher)
+                Toast.makeText(
+                    this@VaultActivity,
+                    if (ok) "Desbloqueo biométrico en hardware activado" else "No se pudo activar la biometría",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        })
+        val info = BiometricPrompt.PromptInfo.Builder()
+            .setTitle("Activar biometría para Bóveda")
+            .setSubtitle("Confirma tu huella para vincular la clave en Android Keystore")
+            .setNegativeButtonText("Cancelar")
+            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+            .build()
+        prompt.authenticate(info, BiometricPrompt.CryptoObject(encCipher))
     }
 
     private fun showUnlockedVault() {
-        lockPanel.visibility = View.GONE
+        lockScroll.visibility = View.GONE
         vaultContentFrame.visibility = View.VISIBLE
         reloadVaultList()
     }
@@ -500,55 +549,66 @@ class VaultActivity : AppCompatActivity() {
         }
     }
 
-    private inner class VaultAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+    private inner class VaultViewHolder(
+        val row: LinearLayout,
+        val badge: BadgeView,
+        val titleTv: TextView,
+        val subTv: TextView
+    ) : RecyclerView.ViewHolder(row)
+
+    private inner class VaultAdapter : RecyclerView.Adapter<VaultViewHolder>() {
         override fun getItemCount(): Int = items.size
-        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VaultViewHolder {
             val row = LinearLayout(this@VaultActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(12.dpPx(), 10.dpPx(), 12.dpPx(), 10.dpPx())
+                background = FloatingMenuKit.createInteractivePillDrawable(
+                    this@VaultActivity,
+                    FloatingPalette.SURFACE,
+                    FloatingPalette.DOCK_BORDER,
+                    radiusDp = 15f,
+                    strokeDp = 1f
+                )
                 layoutParams = RecyclerView.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { bottomMargin = 6.dpPx() }
             }
-            return object : RecyclerView.ViewHolder(row) {}
-        }
-
-        override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
-            val item = items[position]
-            val row = holder.itemView as LinearLayout
-            row.removeAllViews()
-            row.background = FloatingMenuKit.createInteractivePillDrawable(
-                this@VaultActivity,
-                FloatingPalette.SURFACE,
-                FloatingPalette.DOCK_BORDER,
-                radiusDp = 15f,
-                strokeDp = 1f
-            )
-            row.addView(BadgeView(this@VaultActivity).apply { category = item.category },
-                LinearLayout.LayoutParams(40.dpPx(), 40.dpPx()).apply { marginEnd = 10.dpPx() })
+            val badge = BadgeView(this@VaultActivity)
+            row.addView(badge, LinearLayout.LayoutParams(40.dpPx(), 40.dpPx()).apply { marginEnd = 10.dpPx() })
 
             val col = LinearLayout(this@VaultActivity).apply {
                 orientation = LinearLayout.VERTICAL
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
-            col.addView(TextView(this@VaultActivity).apply {
-                text = item.originalName
+            val titleTv = TextView(this@VaultActivity).apply {
                 setTextColor(FloatingPalette.TEXT_PRIMARY)
                 textSize = 14.5f
                 typeface = Typeface.DEFAULT_BOLD
                 maxLines = 1
-                ellipsize = TextUtils.TruncateAt.MIDDLE
-            })
-            col.addView(TextView(this@VaultActivity).apply {
-                text = "${Formatters.formatBytes(item.originalSize)} • Cifrado AES-256"
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            val subTv = TextView(this@VaultActivity).apply {
                 setTextColor(FloatingPalette.TEXT_SECONDARY)
                 textSize = 11.5f
-            })
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            col.addView(titleTv)
+            col.addView(subTv)
             row.addView(col)
-            row.setOnClickListener { openVaultItemInViewer(item) }
-            row.setOnLongClickListener { showItemActions(item); true }
+            return VaultViewHolder(row, badge, titleTv, subTv)
+        }
+
+        override fun onBindViewHolder(holder: VaultViewHolder, position: Int) {
+            val item = items[position]
+            holder.badge.category = item.category
+            holder.badge.invalidate()
+            holder.titleTv.text = item.originalName
+            holder.subTv.text = "${Formatters.formatBytes(item.originalSize)} • Cifrado AES-256"
+            holder.row.setOnClickListener { openVaultItemInViewer(item) }
+            holder.row.setOnLongClickListener { showItemActions(item); true }
         }
     }
 }

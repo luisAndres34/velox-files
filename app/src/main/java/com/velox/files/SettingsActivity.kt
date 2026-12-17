@@ -159,11 +159,11 @@ class SettingsActivity : AppCompatActivity() {
         val shizukuInstalled = PrivilegedAccessHelper.isShizukuInstalled(this)
         addSwitchRow(
             explorerCard,
-            "Acceso privilegiado (Android/data y obb)",
+            "Acceso privilegiado Root (Android/data y obb)",
             if (shizukuInstalled) {
-                "Usa Root (su) o Shizuku detectado para explorar carpetas restringidas"
+                "Ejecuta listado/copia mediante Root (su). Shizuku detectado (informativo)."
             } else {
-                "Usa Root (su) si el dispositivo está rooteado (o instala Shizuku)"
+                "Permite explorar Android/data y obb mediante Root (su) en dispositivos rooteados"
             },
             VeloxPrefs.privilegedAccessEnabled(this)
         ) { enabled ->
@@ -175,8 +175,8 @@ class SettingsActivity : AppCompatActivity() {
                     }
                     val msg = when {
                         status.rootAvailable -> "Root (su) detectado y listo para Android/data y obb"
-                        status.shizukuInstalled -> "Shizuku instalado (sin root directo). Asegúrate de iniciar el servicio Shizuku."
-                        else -> "No se detectó Root (su) ni Shizuku en este dispositivo"
+                        status.shizukuInstalled -> "Sin Root (su): Shizuku está instalado pero la exploración directa requiere Root (su)"
+                        else -> "No se detectó acceso Root (su) en este dispositivo"
                     }
                     Toast.makeText(this@SettingsActivity, msg, Toast.LENGTH_LONG).show()
                 }

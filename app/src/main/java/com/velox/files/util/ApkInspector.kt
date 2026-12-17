@@ -219,7 +219,10 @@ object ApkInspector {
     fun installApk(context: Context, apkPath: String) {
         try {
             val file = File(apkPath)
-            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            val uri = UriOpener.getShareableUri(context, file) ?: run {
+                Toast.makeText(context, "No se pudo preparar el APK para instalar", Toast.LENGTH_SHORT).show()
+                return
+            }
             val intent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(uri, "application/vnd.android.package-archive")
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
