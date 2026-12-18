@@ -255,8 +255,15 @@ pub struct WorkbookHandle {
 
 impl WorkbookHandle {
     pub fn open_path(path: &str, force_csv: bool) -> io::Result<Self> {
+        let meta = std::fs::metadata(path)?;
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Path is not a regular file",
+            ));
+        }
         let file = File::open(path)?;
-        let len = file.metadata()?.len();
+        let len = meta.len();
         let mmap = if len > 0 {
             Some(unsafe { MmapOptions::new().map(&file)? })
         } else {
@@ -1031,6 +1038,7 @@ impl WorkbookHandle {
                     for part in block_hits {
                         sheet_hits.extend_from_slice(&part);
                     }
+                    sheet_hits.sort_unstable_by_key(|h| (h.row, h.col));
                     // Publish progressive delta hits after each sheet without O(N²) cloning!
                     if !sheet_hits.is_empty() {
                         let mut st = wb_arc.search_state.write();

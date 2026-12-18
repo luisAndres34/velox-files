@@ -17,3 +17,7 @@
 -dontwarn org.slf4j.**
 -dontwarn javax.security.auth.**
 -dontwarn java.lang.management.**
+
+# Keep Shizuku Binder IPC API & reflective newProcess entry points under R8
+-keep class rikka.shizuku.** { *; }
+-dontwarn rikka.shizuku.**

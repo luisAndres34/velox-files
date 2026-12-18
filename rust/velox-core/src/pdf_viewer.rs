@@ -152,7 +152,8 @@ impl PdfDocumentHandle {
                 match Self::open_file_inner(file, format!("fd://{raw_fd}"), password, None) {
                     Ok(doc) => return Ok(doc),
                     Err(PdfOpenError::PasswordRequired) => return Err(PdfOpenError::PasswordRequired),
-                    Err(_) => {
+                    Err(PdfOpenError::Invalid(msg)) => return Err(PdfOpenError::Invalid(msg)),
+                    Err(PdfOpenError::Io(_)) => {
                         let dup2 = unsafe { libc::dup(raw_fd) };
                         if dup2 < 0 {
                             return Err(PdfOpenError::Io(io::Error::last_os_error()));
@@ -212,6 +213,13 @@ impl PdfDocumentHandle {
         label: String,
         password: &str,
     ) -> Result<Self, PdfOpenError> {
+        const MAX_PDF_BYTES: usize = 512 * 1024 * 1024;
+        const MAX_PDF_PAGES: usize = 20_000;
+        if (*backing).as_ref().len() > MAX_PDF_BYTES {
+            return Err(PdfOpenError::Invalid(
+                "PDF exceeds maximum supported size (512 MiB)".into(),
+            ));
+        }
         let sized_backing = Arc::new(SharedPdfBytes(backing));
         let parse_pdf = |b: Arc<SharedPdfBytes>, pw: &str| -> Result<Pdf, PdfOpenError> {
             Pdf::new_with_password(b, pw).map_err(|e| match e {
@@ -228,6 +236,11 @@ impl PdfDocumentHandle {
         // Precompute full document page geometry instantly (zero rasterization)
         let pages = pdf.pages();
         let page_count = pages.len();
+        if page_count > MAX_PDF_PAGES {
+            return Err(PdfOpenError::Invalid(format!(
+                "PDF exceeds maximum page limit ({MAX_PDF_PAGES})"
+            )));
+        }
         let mut page_widths = Vec::with_capacity(page_count);
         let mut page_heights = Vec::with_capacity(page_count);
         let mut page_y_offsets = Vec::with_capacity(page_count);
@@ -255,12 +268,14 @@ impl PdfDocumentHandle {
         let (high_tx, high_rx) = bounded::<RenderReq>(32);
         let (low_tx, low_rx) = bounded::<RenderReq>(64);
         let render_gen = Arc::new(AtomicU64::new(1));
+        let doc_closed = Arc::new(AtomicBool::new(false));
 
         for worker_idx in 0..2 {
             let worker_pdf = Arc::clone(&pdf);
             let h_rx = high_rx.clone();
             let l_rx = low_rx.clone();
             let r_gen = Arc::clone(&render_gen);
+            let w_closed = Arc::clone(&doc_closed);
             let _ = thread::Builder::new()
                 .name(format!("velox-pdf-render-{worker_idx}"))
                 .spawn(move || {
@@ -270,6 +285,9 @@ impl PdfDocumentHandle {
                     let mut vello_resources = vello_cpu::Resources::default();
 
                     loop {
+                        if w_closed.load(Ordering::Acquire) {
+                            break;
+                        }
                         // Always prefer high-priority visible/HD jobs over low-priority prefetch
                         let req = match h_rx.try_recv() {
                             Ok(r) => r,
@@ -278,6 +296,9 @@ impl PdfDocumentHandle {
                                 recv(l_rx) -> msg => match msg { Ok(r) => r, Err(_) => break },
                             },
                         };
+                        if w_closed.load(Ordering::Acquire) {
+                            break;
+                        }
                         match req {
                             RenderReq::Shutdown => break,
                             RenderReq::Region {
@@ -320,7 +341,6 @@ impl PdfDocumentHandle {
 
         let text_pages = Arc::new(RwLock::new(vec![None; page_count]));
         let indexed_pages = Arc::new(AtomicUsize::new(0));
-        let doc_closed = Arc::new(AtomicBool::new(false));
         let search_gen = Arc::new(AtomicU64::new(0));
         let search_state = Arc::new(RwLock::new(PdfSearchState {
             generation: 0,
@@ -561,11 +581,11 @@ impl PdfDocumentHandle {
                         whole_word,
                         ignore_accents,
                     );
-                    indexed_arc.fetch_add(1, Ordering::Relaxed);
                     if cache_all_pages || !hits.is_empty() {
                         let mut guard = pages_arc.write();
                         if guard[p].is_none() {
                             guard[p] = Some(Arc::new(extracted));
+                            indexed_arc.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                     hits
@@ -655,11 +675,12 @@ impl PdfDocumentHandle {
 
     pub fn get_search_status(&self, search_gen: u64) -> (usize, usize, usize, bool) {
         let st = self.search_state.read();
-        let idx = self.indexed_pages.load(Ordering::Relaxed);
+        let idx = self.indexed_pages.load(Ordering::Relaxed).min(self.page_count);
         if st.generation != search_gen {
             return (0, idx, self.page_count, true);
         }
-        (st.total_hits, idx, self.page_count, st.complete)
+        let reported_idx = if st.complete { self.page_count } else { idx };
+        (st.total_hits, reported_idx, self.page_count, st.complete)
     }
 
     /// Flat `[x0, y0, x1, y1, isActive, ...]` for every match on `page_index`.

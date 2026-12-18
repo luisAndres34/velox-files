@@ -497,6 +497,9 @@ class FtpRemoteClient(private val profile: NetworkServerProfile, password: Strin
     }
 
     private fun sendCmd(cmd: String): String {
+        if (cmd.indexOf('\r') >= 0 || cmd.indexOf('\n') >= 0) {
+            throw IllegalArgumentException("Invalid CR/LF characters in FTP command")
+        }
         writer.write("$cmd\r\n")
         writer.flush()
         return readReply()
@@ -528,7 +531,10 @@ class FtpRemoteClient(private val profile: NetworkServerProfile, password: Strin
 
     override fun list(remoteDir: String): List<RemoteEntry> {
         val dir = resolvePath(remoteDir)
-        sendCmd("CWD $dir")
+        val cwdResp = sendCmd("CWD $dir")
+        if (!cwdResp.startsWith("250")) {
+            throw IllegalStateException("FTP CWD failed for $dir: $cwdResp")
+        }
         val dataSock = openPasvDataSocket()
         val resp = sendCmd("LIST")
         if (!resp.startsWith("150") && !resp.startsWith("125")) {
@@ -674,13 +680,81 @@ class WebDavRemoteClient(private val profile: NetworkServerProfile, password: St
         return if (trailingSlash) "$baseUrl/$encoded/" else "$baseUrl/$encoded"
     }
 
-    private fun openConn(urlStr: String, method: String): HttpURLConnection {
-        val conn = URL(urlStr).openConnection() as HttpURLConnection
+    private fun isSafeAuthTarget(originalUrl: String, candidateUrl: String): Boolean {
+        return runCatching {
+            val orig = URL(originalUrl)
+            val cand = URL(candidateUrl)
+            val origPort = if (orig.port > 0) orig.port else orig.defaultPort
+            val candPort = if (cand.port > 0) cand.port else cand.defaultPort
+            val sameHostPort = orig.host.equals(cand.host, ignoreCase = true) && origPort == candPort
+            val noDowngrade = !(orig.protocol.equals("https", ignoreCase = true) &&
+                cand.protocol.equals("http", ignoreCase = true))
+            sameHostPort && noDowngrade
+        }.getOrDefault(false)
+    }
+
+    private fun openConn(urlStr: String, method: String, includeAuth: Boolean = true): HttpURLConnection {
+        val url = URL(urlStr)
+        if (profile.useTls && url.protocol.equals("http", ignoreCase = true)) {
+            throw SecurityException("Bloqueada degradación de HTTPS a HTTP en WebDAV")
+        }
+        val conn = url.openConnection() as HttpURLConnection
         conn.connectTimeout = 12_000
         conn.readTimeout = 25_000
+        conn.instanceFollowRedirects = false
         conn.requestMethod = method
-        authHeader?.let { conn.setRequestProperty("Authorization", it) }
+        if (includeAuth) {
+            authHeader?.let { conn.setRequestProperty("Authorization", it) }
+        }
         return conn
+    }
+
+    /**
+     * Opens an HTTP/HTTPS connection following 301/302/307/308 redirects across HTTP -> HTTPS
+     * boundaries (Java's HttpURLConnection refuses cross-protocol redirects by default),
+     * stripping `Authorization` if the redirect changes origin or downgrades HTTPS -> HTTP.
+     */
+    private fun openConnFollowingRedirects(urlStr: String, method: String, maxHops: Int = 5): HttpURLConnection {
+        var cur = urlStr
+        repeat(maxHops) {
+            val sendAuth = isSafeAuthTarget(baseUrl, cur)
+            val conn = openConn(cur, method, includeAuth = sendAuth)
+            val code = conn.responseCode
+            if (code in setOf(301, 302, 303, 307, 308)) {
+                val loc = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (!loc.isNullOrBlank()) {
+                    cur = URL(URL(cur), loc).toString()
+                    return@repeat
+                }
+            }
+            return conn
+        }
+        return openConn(cur, method, includeAuth = isSafeAuthTarget(baseUrl, cur))
+    }
+
+    /** Resolves HTTP -> HTTPS redirect target for streaming PUT uploads before transmitting the body. */
+    private fun resolveUploadTargetUrl(urlStr: String, maxHops: Int = 4): String {
+        var cur = urlStr
+        repeat(maxHops) {
+            val conn = openConn(cur, "HEAD", includeAuth = isSafeAuthTarget(baseUrl, cur))
+            try {
+                val code = conn.responseCode
+                if (code in setOf(301, 302, 307, 308)) {
+                    val loc = conn.getHeaderField("Location")
+                    if (!loc.isNullOrBlank()) {
+                        cur = URL(URL(cur), loc).toString()
+                        return@repeat
+                    }
+                }
+                return cur
+            } catch (_: Throwable) {
+                return cur
+            } finally {
+                conn.disconnect()
+            }
+        }
+        return cur
     }
 
     /**
@@ -718,7 +792,9 @@ class WebDavRemoteClient(private val profile: NetworkServerProfile, password: St
             sb.append(method).append(' ').append(reqTarget).append(" HTTP/1.1\r\n")
             sb.append("Host: ").append(hostHeader).append("\r\n")
             sb.append("Connection: close\r\n")
-            authHeader?.let { sb.append("Authorization: ").append(it).append("\r\n") }
+            if (isSafeAuthTarget(baseUrl, targetUrl)) {
+                authHeader?.let { sb.append("Authorization: ").append(it).append("\r\n") }
+            }
             for ((k, v) in extraHeaders) {
                 sb.append(k).append(": ").append(v).append("\r\n")
             }
@@ -826,15 +902,17 @@ class WebDavRemoteClient(private val profile: NetworkServerProfile, password: St
             throw IllegalStateException("WebDAV PROPFIND error HTTP $code")
         }
 
-        val reqPath = URL(targetUrl).path.trimEnd('/')
+        val reqPath = runCatching {
+            URLDecoder.decode(URL(targetUrl).path.replace("+", "%2B"), "UTF-8").trimEnd('/')
+        }.getOrDefault(URL(targetUrl).path.trimEnd('/'))
         val out = ArrayList<RemoteEntry>()
         val parser = XmlPullParserFactory.newInstance().apply { isNamespaceAware = true }.newPullParser()
         parser.setInput(xml.reader())
 
         var inResponse = false
-        var href = ""
+        val hrefSb = StringBuilder()
+        val sizeSb = StringBuilder()
         var isCol = false
-        var size = 0L
         var curTag = ""
 
         var ev = parser.eventType
@@ -843,17 +921,19 @@ class WebDavRemoteClient(private val profile: NetworkServerProfile, password: St
                 XmlPullParser.START_TAG -> {
                     val local = parser.name.lowercase()
                     if (local == "response") {
-                        inResponse = true; href = ""; isCol = false; size = 0L
+                        inResponse = true; hrefSb.setLength(0); sizeSb.setLength(0); isCol = false
                     } else if (inResponse) {
                         if (local == "collection") isCol = true
                         curTag = local
+                        if (local == "href") hrefSb.setLength(0)
+                        else if (local == "getcontentlength") sizeSb.setLength(0)
                     }
                 }
                 XmlPullParser.TEXT -> {
                     if (inResponse) {
-                        val txt = parser.text.trim()
-                        if (curTag == "href" && txt.isNotEmpty()) href = txt
-                        else if (curTag == "getcontentlength" && txt.isNotEmpty()) size = txt.toLongOrNull() ?: 0L
+                        val txt = parser.text
+                        if (curTag == "href") hrefSb.append(txt)
+                        else if (curTag == "getcontentlength") sizeSb.append(txt)
                     }
                 }
                 XmlPullParser.END_TAG -> {
@@ -861,6 +941,8 @@ class WebDavRemoteClient(private val profile: NetworkServerProfile, password: St
                     if (local == curTag) curTag = ""
                     if (local == "response" && inResponse) {
                         inResponse = false
+                        val href = hrefSb.toString().trim()
+                        val size = sizeSb.toString().trim().toLongOrNull() ?: 0L
                         val decodedPath = runCatching {
                             val rawPath = if (href.startsWith("http")) URL(href).path else href
                             URLDecoder.decode(rawPath.replace("+", "%2B"), "UTF-8").trimEnd('/')
@@ -892,7 +974,7 @@ class WebDavRemoteClient(private val profile: NetworkServerProfile, password: St
         bytesDone: AtomicLong
     ) {
         destFile.parentFile?.mkdirs()
-        val conn = openConn(buildTargetUrl(remotePath), "GET")
+        val conn = openConnFollowingRedirects(buildTargetUrl(remotePath), "GET")
         try {
             if (conn.responseCode !in 200..299) {
                 throw IllegalStateException("WebDAV GET error HTTP ${conn.responseCode}")
@@ -919,15 +1001,39 @@ class WebDavRemoteClient(private val profile: NetworkServerProfile, password: St
         bytesDone: AtomicLong
     ) {
         val childRel = if (remoteDir.trim('/').isEmpty()) remoteName else "${remoteDir.trim('/')}/$remoteName"
-        val conn = openConn(buildTargetUrl(childRel), "PUT")
+        val resolvedUrl = resolveUploadTargetUrl(buildTargetUrl(childRel))
+        val conn = openConn(resolvedUrl, "PUT", includeAuth = isSafeAuthTarget(baseUrl, resolvedUrl))
         conn.doOutput = true
         conn.setFixedLengthStreamingMode(localFile.length())
         try {
             BufferedInputStream(FileInputStream(localFile), 64 * 1024).use { inp ->
                 conn.outputStream.use { out -> RemoteClient.copyTracked(inp, out, cancel, bytesDone) }
             }
-            if (conn.responseCode !in 200..299) {
-                throw IllegalStateException("WebDAV PUT error HTTP ${conn.responseCode}")
+            val code = conn.responseCode
+            if (code in setOf(301, 302, 307, 308)) {
+                val loc = conn.getHeaderField("Location")
+                if (!loc.isNullOrBlank()) {
+                    conn.disconnect()
+                    val redirectTarget = URL(URL(resolvedUrl), loc).toString()
+                    val redirectConn = openConn(redirectTarget, "PUT", includeAuth = isSafeAuthTarget(baseUrl, redirectTarget))
+                    redirectConn.doOutput = true
+                    redirectConn.setFixedLengthStreamingMode(localFile.length())
+                    try {
+                        bytesDone.set(0L)
+                        BufferedInputStream(FileInputStream(localFile), 64 * 1024).use { inp ->
+                            redirectConn.outputStream.use { out -> RemoteClient.copyTracked(inp, out, cancel, bytesDone) }
+                        }
+                        if (redirectConn.responseCode !in 200..299) {
+                            throw IllegalStateException("WebDAV PUT error HTTP ${redirectConn.responseCode}")
+                        }
+                        return
+                    } finally {
+                        redirectConn.disconnect()
+                    }
+                }
+            }
+            if (code !in 200..299) {
+                throw IllegalStateException("WebDAV PUT error HTTP $code")
             }
         } finally {
             conn.disconnect()
@@ -946,7 +1052,7 @@ class WebDavRemoteClient(private val profile: NetworkServerProfile, password: St
     }
 
     override fun delete(remotePath: String, isDir: Boolean) {
-        val conn = openConn(buildTargetUrl(remotePath, trailingSlash = isDir), "DELETE")
+        val conn = openConnFollowingRedirects(buildTargetUrl(remotePath, trailingSlash = isDir), "DELETE")
         try {
             if (conn.responseCode !in 200..299) {
                 throw IllegalStateException("WebDAV DELETE error HTTP ${conn.responseCode}")

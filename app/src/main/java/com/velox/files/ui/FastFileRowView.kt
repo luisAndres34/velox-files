@@ -40,10 +40,10 @@ class FastFileRowView(context: Context) : View(context) {
     private val rightPad = 14f * density
 
     private val bgSelectedPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF1C3144.toInt()
+        color = FloatingPalette.SELECTED_BG
     }
     private val dividerPaint = Paint().apply {
-        color = 0xFF1F2731.toInt()
+        color = FloatingPalette.DIVIDER
         strokeWidth = (0.75f * density).coerceAtLeast(1f)
     }
     private val iconBgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -54,19 +54,19 @@ class FastFileRowView(context: Context) : View(context) {
         textAlign = Paint.Align.CENTER
     }
     private val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFFF0F6FC.toInt()
+        color = FloatingPalette.TEXT_PRIMARY
         textSize = spPx(16.5f)
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
     }
     private val subtitlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF8B949E.toInt()
+        color = FloatingPalette.TEXT_SECONDARY
         textSize = spPx(13f)
     }
     private val badgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF1F2630.toInt()
+        color = FloatingPalette.CHIP_BG
     }
     private val badgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF79C0FF.toInt()
+        color = FloatingPalette.ACCENT
         textSize = spPx(11f)
         typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
         textAlign = Paint.Align.CENTER
@@ -86,15 +86,15 @@ class FastFileRowView(context: Context) : View(context) {
     private val pillH = max(22f * density, (badgeTextPaint.descent() - badgeTextPaint.ascent()) + 7f * density)
 
     private val checkFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF38BDF8.toInt()
+        color = FloatingPalette.ACCENT
     }
     private val checkStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF586575.toInt()
+        color = FloatingPalette.TEXT_SECONDARY
         style = Paint.Style.STROKE
         strokeWidth = 1.6f * density
     }
     private val checkTickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF04131D.toInt()
+        color = if (FloatingPalette.isLightTheme) Color.WHITE else 0xFF04131D.toInt()
         style = Paint.Style.STROKE
         strokeWidth = 2.2f * density
         strokeCap = Paint.Cap.ROUND
@@ -150,6 +150,10 @@ class FastFileRowView(context: Context) : View(context) {
         this.isHidden = (flags and VeloxNative.FLAG_HIDDEN) != 0
         this.isSymlink = fileType == VeloxNative.FTYPE_SYMLINK
         this.thumbnail = thumb
+        if (thumb == null || thumb.isRecycled) {
+            shaderBitmap = null
+            thumbShaderPaint.shader = null
+        }
         this.isSelected = selected
         this.selectionMode = inSelectionMode
 

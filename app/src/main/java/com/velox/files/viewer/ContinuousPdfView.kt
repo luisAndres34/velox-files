@@ -88,8 +88,12 @@ class ContinuousPdfView(context: Context) : View(context) {
     private var startHandleScreenY: Float = -1000f
     private var endHandleScreenX: Float = -1000f
     private var endHandleScreenY: Float = -1000f
-    private val selFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x5538BDF8 }
-    private val selHandlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF38BDF8.toInt() }
+    private val selFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = (com.velox.files.ui.FloatingPalette.ACCENT and 0x00FFFFFF) or 0x55000000
+    }
+    private val selHandlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = com.velox.files.ui.FloatingPalette.ACCENT
+    }
     private val selHandleStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = 0xFFFFFFFF.toInt()
         style = Paint.Style.STROKE
@@ -130,6 +134,7 @@ class ContinuousPdfView(context: Context) : View(context) {
     private val highlightCache = ConcurrentHashMap<Int, FloatArray>()
     private val highlightPending = ConcurrentHashMap<Int, Boolean>()
     private val highlightGen = AtomicLong(0L)
+    private val docGen = AtomicLong(0L)
 
     private val renderExecutor: ExecutorService = Executors.newFixedThreadPool(2) { r ->
         Thread(r, "velox-pdf-tile").apply { priority = Thread.NORM_PRIORITY }
@@ -140,10 +145,10 @@ class ContinuousPdfView(context: Context) : View(context) {
     private var hdDebounceRunnable: Runnable? = null
 
     // Reusable Paints & Rects (zero allocation in onDraw)
-    private val bgPaint = Paint().apply { color = 0xFF0A0D12.toInt() }
+    private val bgPaint = Paint().apply { color = com.velox.files.ui.FloatingPalette.BG }
     private val paperPaint = Paint().apply { color = 0xFFFFFFFF.toInt() }
     private val paperBorderPaint = Paint().apply {
-        color = 0xFF2B333E.toInt()
+        color = com.velox.files.ui.FloatingPalette.DOCK_BORDER
         style = Paint.Style.STROKE
         strokeWidth = 1f * density
     }
@@ -284,6 +289,7 @@ class ContinuousPdfView(context: Context) : View(context) {
         flatGeometry: FloatArray,
         pageRenderer: PageRenderer
     ) {
+        docGen.incrementAndGet()
         clearAllCaches()
         this.renderer = pageRenderer
         this.currentRenderGen = pageRenderer.bumpRenderGen()
@@ -838,64 +844,88 @@ class ContinuousPdfView(context: Context) : View(context) {
 
     private fun requestPageHighlightsAsync(pageIndex: Int) {
         val r = renderer ?: return
+        if (renderExecutor.isShutdown) return
         if (highlightPending.putIfAbsent(pageIndex, true) != null) return
         val gen = highlightGen.get()
-        renderExecutor.submit {
-            try {
-                if (highlightGen.get() != gen) return@submit
-                val hl = r.getPageHighlights(pageIndex) ?: FloatArray(0)
-                if (highlightGen.get() == gen) {
-                    highlightCache[pageIndex] = hl
-                    if (hl.isNotEmpty()) {
-                        mainHandler.post { invalidate() }
+        val myDocGen = docGen.get()
+        try {
+            renderExecutor.submit {
+                try {
+                    if (highlightGen.get() != gen || docGen.get() != myDocGen) return@submit
+                    val hl = r.getPageHighlights(pageIndex) ?: FloatArray(0)
+                    if (highlightGen.get() == gen && docGen.get() == myDocGen) {
+                        highlightCache[pageIndex] = hl
+                        if (hl.isNotEmpty()) {
+                            mainHandler.post { invalidate() }
+                        }
                     }
+                } finally {
+                    highlightPending.remove(pageIndex)
                 }
-            } finally {
-                highlightPending.remove(pageIndex)
             }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            highlightPending.remove(pageIndex)
         }
     }
 
     private fun ensureScrubPageRequested(pageIndex: Int) {
         if (baseCache.get(pageIndex) != null || scrubCache.get(pageIndex) != null ||
-            pendingScrubJobs.containsKey(pageIndex)
+            pendingScrubJobs.containsKey(pageIndex) || renderExecutor.isShutdown
         ) return
         val r = renderer ?: return
         val scrubW = ((width - 2f * sideMarginPx) * 0.42f).toInt().coerceIn(280, 480)
         val genSnap = currentRenderGen
-        val future = renderExecutor.submit {
-            try {
-                if (Thread.currentThread().isInterrupted) return@submit
-                val bmp = r.renderBasePage(pageIndex, scrubW, true, genSnap)
-                if (bmp != null) {
-                    scrubCache.put(pageIndex, bmp)
-                    mainHandler.post { invalidate() }
+        val myDocGen = docGen.get()
+        val future = try {
+            renderExecutor.submit {
+                try {
+                    if (Thread.currentThread().isInterrupted || docGen.get() != myDocGen) return@submit
+                    val bmp = r.renderBasePage(pageIndex, scrubW, true, genSnap)
+                    if (bmp != null) {
+                        if (docGen.get() == myDocGen) {
+                            scrubCache.put(pageIndex, bmp)
+                            mainHandler.post { invalidate() }
+                        } else {
+                            bmp.recycle()
+                        }
+                    }
+                } finally {
+                    pendingScrubJobs.remove(pageIndex)
                 }
-            } finally {
-                pendingScrubJobs.remove(pageIndex)
             }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            return
         }
         pendingScrubJobs[pageIndex] = future
     }
 
     private fun ensureBasePageRequested(pageIndex: Int, highPriority: Boolean = true) {
-        if (baseCache.get(pageIndex) != null || pendingBaseJobs.containsKey(pageIndex)) return
+        if (baseCache.get(pageIndex) != null || pendingBaseJobs.containsKey(pageIndex) || renderExecutor.isShutdown) return
         val r = renderer ?: return
         val targetW = (width - 2f * sideMarginPx).toInt().coerceIn(540, 1440)
         // Visible high-priority renders use expectedGen = 0L so a global bump never blanks visible pages;
         // low-priority prefetches carry currentRenderGen so stale prefetches drop cleanly on jumps.
         val genSnap = if (highPriority) 0L else currentRenderGen
-        val future = renderExecutor.submit {
-            try {
-                if (Thread.currentThread().isInterrupted) return@submit
-                val bmp = r.renderBasePage(pageIndex, targetW, highPriority, genSnap)
-                if (bmp != null) {
-                    baseCache.put(pageIndex, bmp)
-                    mainHandler.post { invalidate() }
+        val myDocGen = docGen.get()
+        val future = try {
+            renderExecutor.submit {
+                try {
+                    if (Thread.currentThread().isInterrupted || docGen.get() != myDocGen) return@submit
+                    val bmp = r.renderBasePage(pageIndex, targetW, highPriority, genSnap)
+                    if (bmp != null) {
+                        if (docGen.get() == myDocGen) {
+                            baseCache.put(pageIndex, bmp)
+                            mainHandler.post { invalidate() }
+                        } else {
+                            bmp.recycle()
+                        }
+                    }
+                } finally {
+                    pendingBaseJobs.remove(pageIndex)
                 }
-            } finally {
-                pendingBaseJobs.remove(pageIndex)
             }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            return
         }
         pendingBaseJobs[pageIndex] = future
     }
@@ -1002,36 +1032,43 @@ class ContinuousPdfView(context: Context) : View(context) {
         }
         if (specs.isEmpty()) return
 
+        if (renderExecutor.isShutdown) return
         val genSnap = currentRenderGen
+        val myDocGen = docGen.get()
         hdFuture?.cancel(true)
-        hdFuture = renderExecutor.submit {
-            // Remove HD overlays for pages no longer visible
-            val visSet = (firstVis..lastVis).toSet()
-            val it = hdOverlays.entries.iterator()
-            while (it.hasNext()) {
-                val e = it.next()
-                if (e.key !in visSet) {
-                    it.remove()
+        hdFuture = try {
+            renderExecutor.submit {
+                // Remove HD overlays for pages no longer visible
+                val visSet = (firstVis..lastVis).toSet()
+                val it = hdOverlays.entries.iterator()
+                while (it.hasNext()) {
+                    val e = it.next()
+                    if (e.key !in visSet) {
+                        it.remove()
+                    }
                 }
-            }
 
-            for (spec in specs) {
-                if (hdGen.get() != myGen || Thread.currentThread().isInterrupted) return@submit
-                val bmp = r.renderPageRegion(
-                    spec.page,
-                    snapScale,
-                    spec.vx,
-                    spec.vy,
-                    spec.vw,
-                    spec.vh,
-                    genSnap
-                ) ?: continue
-                if (hdGen.get() != myGen) {
-                    return@submit
+                for (spec in specs) {
+                    if (hdGen.get() != myGen || docGen.get() != myDocGen || Thread.currentThread().isInterrupted) return@submit
+                    val bmp = r.renderPageRegion(
+                        spec.page,
+                        snapScale,
+                        spec.vx,
+                        spec.vy,
+                        spec.vw,
+                        spec.vh,
+                        genSnap
+                    ) ?: continue
+                    if (hdGen.get() != myGen || docGen.get() != myDocGen) {
+                        bmp.recycle()
+                        return@submit
+                    }
+                    hdOverlays[spec.page] = HdOverlay(bmp, spec.ptRect, snapScale)
+                    mainHandler.post { invalidate() }
                 }
-                hdOverlays[spec.page] = HdOverlay(bmp, spec.ptRect, snapScale)
-                mainHandler.post { invalidate() }
             }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            null
         }
     }
 }

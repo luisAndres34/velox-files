@@ -44,6 +44,7 @@ class WindowRecordReader {
         if (directBuffer == null || directBuffer.capacity() < HEADER_SIZE) {
             buf = null
             rowCount = 0
+            totalVisible = 0
             return
         }
         directBuffer.order(ByteOrder.LITTLE_ENDIAN)
@@ -51,12 +52,21 @@ class WindowRecordReader {
         if (magic != MAGIC) {
             buf = null
             rowCount = 0
+            totalVisible = 0
+            return
+        }
+        val rows = directBuffer.getInt(4)
+        val maxRows = ((directBuffer.capacity().toLong() - HEADER_SIZE) / RECORD_STRIDE).toInt().coerceAtLeast(0)
+        if (rows < 0 || rows > maxRows) {
+            buf = null
+            rowCount = 0
+            totalVisible = 0
             return
         }
         buf = directBuffer
         windowStartIndex = startIndex
-        rowCount = directBuffer.getInt(4)
-        totalVisible = directBuffer.getInt(8)
+        rowCount = rows
+        totalVisible = directBuffer.getInt(8).coerceAtLeast(0)
     }
 
     fun containsPosition(adapterPosition: Int): Boolean {
@@ -80,18 +90,20 @@ class WindowRecordReader {
         return ft == VeloxNative.FTYPE_DIR || (flags(localIndex) and VeloxNative.FLAG_SYMLINK_DIR) != 0
     }
 
+    @Synchronized
     fun readName(localIndex: Int): String {
         val b = buf ?: return ""
         val off = recordOffset(localIndex)
         if (off < 0 || off + RECORD_STRIDE > b.capacity()) return ""
         val strOff = b.getInt(off + 28)
         val strLen = b.getShort(off + 32).toInt() and 0xFFFF
-        if (strLen == 0 || strOff < 0 || strOff + strLen > b.capacity()) return ""
+        if (strLen == 0 || strOff < HEADER_SIZE || strOff + strLen > b.capacity()) return ""
         if (nameScratch.size < strLen) {
             nameScratch = ByteArray(strLen.coerceAtLeast(nameScratch.size * 2))
         }
-        b.position(strOff)
-        b.get(nameScratch, 0, strLen)
+        val dup = b.duplicate()
+        dup.position(strOff)
+        dup.get(nameScratch, 0, strLen)
         return String(nameScratch, 0, strLen, StandardCharsets.UTF_8)
     }
 }

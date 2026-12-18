@@ -46,17 +46,24 @@ enum ArchiveKind {
     TarZst,
     Tar,
     SevenZ,
+    Rar,
 }
 
 fn detect_archive_kind(path: &str) -> ArchiveKind {
     // Check magic bytes first for accuracy
     if let Ok(mut f) = File::open(path) {
-        let mut magic = [0u8; 6];
+        let mut magic = [0u8; 8];
         if let Ok(n) = f.read(&mut magic) {
-            if n >= 6 && magic == [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C] {
+            if n >= 6 && magic[0..6] == [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07] {
+                return ArchiveKind::Rar;
+            }
+            if n >= 4 && magic[0..4] == [0x52, 0x45, 0x7E, 0x5E] {
+                return ArchiveKind::Rar;
+            }
+            if n >= 6 && magic[0..6] == [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C] {
                 return ArchiveKind::SevenZ;
             }
-            if n >= 6 && magic == [0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00] {
+            if n >= 6 && magic[0..6] == [0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00] {
                 return ArchiveKind::TarXz;
             }
             if n >= 4 && magic[0..4] == [0x28, 0xB5, 0x2F, 0xFD] {
@@ -74,7 +81,9 @@ fn detect_archive_kind(path: &str) -> ArchiveKind {
         }
     }
     let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".7z") {
+    if lower.ends_with(".rar") {
+        ArchiveKind::Rar
+    } else if lower.ends_with(".7z") {
         ArchiveKind::SevenZ
     } else if lower.ends_with(".tar.xz") || lower.ends_with(".txz") {
         ArchiveKind::TarXz
@@ -91,19 +100,132 @@ fn detect_archive_kind(path: &str) -> ArchiveKind {
     }
 }
 
+fn build_rar_read_options<'a>(password: &'a str) -> rars::ArchiveReadOptions<'a> {
+    let pw = if password.is_empty() {
+        None
+    } else {
+        Some(password.as_bytes())
+    };
+    rars::ArchiveReadOptions::with_optional_password(pw)
+        .with_max_header_count(MAX_ARCHIVE_ENTRIES as u64)
+        .with_max_member_output_bytes(MAX_SINGLE_UNCOMPRESSED)
+        .with_max_total_output_bytes(MAX_TOTAL_UNCOMPRESSED)
+        .with_rar3_vm_programs(false)
+}
+
+fn map_rar_error(err: rars::error::Error) -> io::Error {
+    match err {
+        rars::error::Error::NeedPassword | rars::error::Error::WrongPasswordOrCorruptData => {
+            io::Error::new(io::ErrorKind::PermissionDenied, "PASSWORD_REQUIRED")
+        }
+        other => {
+            let msg = other.to_string();
+            let low = msg.to_ascii_lowercase();
+            if low.contains("password") || low.contains("encrypted") {
+                io::Error::new(io::ErrorKind::PermissionDenied, "PASSWORD_REQUIRED")
+            } else {
+                io::Error::new(io::ErrorKind::InvalidData, msg)
+            }
+        }
+    }
+}
+
+/// Internal pointer wrapper used strictly within synchronous `rars::Archive::extract_to_with_options`,
+/// where every `Box<dyn Write>` is guaranteed to be dropped before the enclosing function returns.
+struct LiveAtomicU64Ptr(*const AtomicU64);
+unsafe impl Send for LiveAtomicU64Ptr {}
+unsafe impl Sync for LiveAtomicU64Ptr {}
+
+struct LiveAtomicBoolPtr(*const AtomicBool);
+unsafe impl Send for LiveAtomicBoolPtr {}
+unsafe impl Sync for LiveAtomicBoolPtr {}
+
+struct GuardedArchiveWriter<W: Write> {
+    inner: W,
+    total_written: std::sync::Arc<AtomicU64>,
+    live_bytes: Option<LiveAtomicU64Ptr>,
+    live_cancel: Option<LiveAtomicBoolPtr>,
+    entry_written: u64,
+    max_entry: u64,
+    max_total: u64,
+}
+
+impl<W: Write> Write for GuardedArchiveWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(ref c) = self.live_cancel {
+            // SAFETY: `c.0` borrows `cancel: &AtomicBool` for the duration of the synchronous
+            // `extract_to_with_options` call; all writers are dropped before it returns.
+            if unsafe { &*c.0 }.load(Ordering::Acquire) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
+            }
+        }
+        let n = self.inner.write(buf)?;
+        self.entry_written = self.entry_written.saturating_add(n as u64);
+        let new_total = self
+            .total_written
+            .fetch_add(n as u64, Ordering::Relaxed)
+            .saturating_add(n as u64);
+        if let Some(ref bp) = self.live_bytes {
+            // SAFETY: `bp.0` borrows `bytes_progress: &AtomicU64` strictly during the synchronous call.
+            unsafe { &*bp.0 }.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        if self.entry_written > self.max_entry || new_total > self.max_total {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Decompressed stream exceeded safety budget",
+            ));
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+struct BudgetedRead<R> {
+    inner: R,
+    bytes_read: u64,
+    max_bytes: u64,
+}
+
+impl<R: Read> Read for BudgetedRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.bytes_read = self.bytes_read.saturating_add(n as u64);
+        if self.bytes_read > self.max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "TAR decompressed stream exceeded anti-Zip-Bomb budget",
+            ));
+        }
+        Ok(n)
+    }
+}
+
+fn next_tmp_seq() -> u64 {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
 fn open_tar_stream(archive_path: &str, kind: ArchiveKind) -> io::Result<Box<dyn Read>> {
     let file = BufReader::with_capacity(64 * 1024, File::open(archive_path)?);
-    match kind {
-        ArchiveKind::TarGz => Ok(Box::new(GzDecoder::new(file))),
-        ArchiveKind::TarXz => Ok(Box::new(lzma_rust2::XzReader::new(file, true))),
-        ArchiveKind::TarBz2 => Ok(Box::new(bzip2_rs::DecoderReader::new(file))),
+    let raw: Box<dyn Read> = match kind {
+        ArchiveKind::TarGz => Box::new(GzDecoder::new(file)),
+        ArchiveKind::TarXz => Box::new(lzma_rust2::XzReader::new(file, true)),
+        ArchiveKind::TarBz2 => Box::new(bzip2_rs::DecoderReader::new(file)),
         ArchiveKind::TarZst => {
             let dec = ruzstd::decoding::StreamingDecoder::new(file)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-            Ok(Box::new(dec))
+            Box::new(dec)
         }
-        _ => Ok(Box::new(file)),
-    }
+        _ => Box::new(file),
+    };
+    Ok(Box::new(BudgetedRead {
+        inner: raw,
+        bytes_read: 0,
+        max_bytes: MAX_TOTAL_UNCOMPRESSED,
+    }))
 }
 
 fn normalize_entry_name(raw: &str) -> String {
@@ -350,6 +472,43 @@ pub fn list_archive_entries_with_password(
                 });
             }
             let _ = &mut reader;
+            Ok(out)
+        }
+        ArchiveKind::Rar => {
+            let opts = build_rar_read_options(password);
+            let archive =
+                rars::ArchiveReader::read_path_with_options(archive_path, opts).map_err(map_rar_error)?;
+            let mut out = Vec::new();
+            let mut count = 0usize;
+            for member in archive.members() {
+                count += 1;
+                if count > MAX_ARCHIVE_ENTRIES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "RAR archive exceeds entry count limit",
+                    ));
+                }
+                if member.meta.is_redirection {
+                    continue;
+                }
+                let raw_name = member.meta.name_lossy();
+                let name = normalize_entry_name(&raw_name);
+                if name.is_empty() || validate_entry_path(&name).is_err() {
+                    continue;
+                }
+                let is_dir = member.meta.is_directory;
+                out.push(ArchiveEntryInfo {
+                    name: if is_dir && !name.ends_with('/') {
+                        format!("{name}/")
+                    } else {
+                        name
+                    },
+                    size: member.meta.unpacked_size,
+                    compressed_size: member.meta.packed_size,
+                    is_dir,
+                    encrypted: member.meta.is_encrypted,
+                });
+            }
             Ok(out)
         }
     }
@@ -689,7 +848,7 @@ pub fn extract_archive_entries_with_password(
                 })
                 .map_err(|e| {
                     let msg = e.to_string();
-                    if has_aes || is_sevenz_password_err(&msg) {
+                    if is_sevenz_password_err(&msg) || (has_aes && password.is_empty()) {
                         io::Error::new(io::ErrorKind::PermissionDenied, "PASSWORD_REQUIRED")
                     } else {
                         io::Error::new(io::ErrorKind::InvalidData, msg)
@@ -699,6 +858,113 @@ pub fn extract_archive_entries_with_password(
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
             }
             Ok((files_done, bytes_done))
+        }
+        ArchiveKind::Rar => {
+            let archive = rars::ArchiveReader::read_path_with_options(
+                archive_path,
+                build_rar_read_options(password),
+            )
+            .map_err(map_rar_error)?;
+            // Anti-Zip Bomb pre-check across RAR headers
+            let mut declared_total = 0u64;
+            let mut any_encrypted = false;
+            let mut count = 0usize;
+            for m in archive.members() {
+                count += 1;
+                if count > MAX_ARCHIVE_ENTRIES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "RAR archive exceeds entry count limit",
+                    ));
+                }
+                if m.meta.is_redirection {
+                    continue;
+                }
+                let uncomp = m.meta.unpacked_size;
+                let comp = m.meta.packed_size;
+                if uncomp > MAX_SINGLE_UNCOMPRESSED {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "RAR entry exceeds safe uncompressed size",
+                    ));
+                }
+                if comp > 0 && uncomp > 10 * 1024 * 1024 && (uncomp / comp) > MAX_COMPRESSION_RATIO {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "RAR compression ratio exceeded safety limit",
+                    ));
+                }
+                declared_total = declared_total.saturating_add(uncomp);
+                if declared_total > MAX_TOTAL_UNCOMPRESSED {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "RAR total size exceeded safety limit",
+                    ));
+                }
+                if m.meta.is_encrypted {
+                    any_encrypted = true;
+                }
+            }
+            if any_encrypted && password.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "PASSWORD_REQUIRED",
+                ));
+            }
+
+            let total_written = std::sync::Arc::new(AtomicU64::new(0));
+            let extracted_files = AtomicU64::new(0);
+            let live_bp_raw = bytes_progress.map(|bp| bp as *const AtomicU64);
+            let live_cancel_raw = cancel as *const AtomicBool;
+            archive
+                .extract_to_with_options(build_rar_read_options(password), |entry_meta| {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(rars::error::Error::Cancelled);
+                    }
+                    let raw_name = entry_meta.name_lossy();
+                    let norm = normalize_entry_name(&raw_name);
+                    let target_opt = compute_target(&norm).map_err(rars::error::Error::from)?;
+                    let Some(target) = target_opt else {
+                        return Ok(Box::new(io::sink()));
+                    };
+                    if entry_meta.is_directory {
+                        fs::create_dir_all(&target).map_err(rars::error::Error::from)?;
+                        return Ok(Box::new(io::sink()));
+                    }
+                    if let Some(parent) = target.parent() {
+                        fs::create_dir_all(parent).map_err(rars::error::Error::from)?;
+                    }
+                    let out_file = BufWriter::with_capacity(
+                        64 * 1024,
+                        File::create(&target).map_err(rars::error::Error::from)?,
+                    );
+                    extracted_files.fetch_add(1, Ordering::Relaxed);
+                    if let Some(fp) = files_progress {
+                        fp.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(Box::new(GuardedArchiveWriter {
+                        inner: out_file,
+                        total_written: std::sync::Arc::clone(&total_written),
+                        live_bytes: live_bp_raw.map(LiveAtomicU64Ptr),
+                        live_cancel: Some(LiveAtomicBoolPtr(live_cancel_raw)),
+                        entry_written: 0,
+                        max_entry: MAX_SINGLE_UNCOMPRESSED,
+                        max_total: MAX_TOTAL_UNCOMPRESSED,
+                    }))
+                })
+                .map_err(|e| {
+                    if cancel.load(Ordering::Acquire) {
+                        io::Error::new(io::ErrorKind::Interrupted, "Cancelled")
+                    } else {
+                        map_rar_error(e)
+                    }
+                })?;
+
+            let final_written = total_written.load(Ordering::Relaxed);
+            if cancel.load(Ordering::Acquire) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
+            }
+            Ok((extracted_files.load(Ordering::Relaxed), final_written))
         }
     }
 }
@@ -873,6 +1139,11 @@ pub fn extract_single_entry_to_file(
                     }
                     let mut out_file = BufWriter::with_capacity(64 * 1024, File::create(dst)?);
                     loop {
+                        if cancel.load(Ordering::Acquire) {
+                            drop(out_file);
+                            let _ = fs::remove_file(dst);
+                            return Err(sevenz_rust2::Error::Other("Cancelled".into()));
+                        }
                         let n = data_reader.read(&mut buf)?;
                         if n == 0 {
                             break;
@@ -893,7 +1164,7 @@ pub fn extract_single_entry_to_file(
                 })
                 .map_err(|e| {
                     let msg = e.to_string();
-                    if has_aes || is_sevenz_password_err(&msg) {
+                    if is_sevenz_password_err(&msg) || (has_aes && password.is_empty()) {
                         io::Error::new(io::ErrorKind::PermissionDenied, "PASSWORD_REQUIRED")
                     } else {
                         io::Error::new(io::ErrorKind::InvalidData, msg)
@@ -901,6 +1172,69 @@ pub fn extract_single_entry_to_file(
                 })?;
             if found {
                 Ok(written)
+            } else {
+                Err(io::Error::new(io::ErrorKind::NotFound, "Entry not found"))
+            }
+        }
+        ArchiveKind::Rar => {
+            let archive = rars::ArchiveReader::read_path_with_options(
+                archive_path,
+                build_rar_read_options(password),
+            )
+            .map_err(map_rar_error)?;
+            let found = AtomicBool::new(false);
+            let total_written = std::sync::Arc::new(AtomicU64::new(0));
+            let live_cancel_raw = cancel as *const AtomicBool;
+            let extract_res = archive.extract_to_with_options(
+                build_rar_read_options(password),
+                |entry_meta| {
+                    // Stop immediately once our single target entry has been extracted!
+                    if found.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {
+                        return Err(rars::error::Error::Cancelled);
+                    }
+                    if entry_meta.is_directory {
+                        return Ok(Box::new(io::sink()));
+                    }
+                    let raw_name = entry_meta.name_lossy();
+                    let norm = normalize_entry_name(&raw_name);
+                    if norm != want {
+                        return Ok(Box::new(io::sink()));
+                    }
+                    let out_file = BufWriter::with_capacity(
+                        64 * 1024,
+                        File::create(dst).map_err(rars::error::Error::from)?,
+                    );
+                    found.store(true, Ordering::Release);
+                    Ok(Box::new(GuardedArchiveWriter {
+                        inner: out_file,
+                        total_written: std::sync::Arc::clone(&total_written),
+                        live_bytes: None,
+                        live_cancel: Some(LiveAtomicBoolPtr(live_cancel_raw)),
+                        entry_written: 0,
+                        max_entry: MAX_SINGLE_UNCOMPRESSED,
+                        max_total: MAX_SINGLE_UNCOMPRESSED,
+                    }))
+                },
+            );
+
+            match extract_res {
+                Ok(()) => {}
+                Err(rars::error::Error::Cancelled)
+                    if found.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire) =>
+                {
+                    // Intentional early-stop right after target entry finished writing & flushing
+                }
+                Err(e) => {
+                    if cancel.load(Ordering::Acquire) {
+                        let _ = fs::remove_file(dst);
+                        return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
+                    }
+                    return Err(map_rar_error(e));
+                }
+            }
+
+            if found.load(Ordering::Acquire) {
+                Ok(total_written.load(Ordering::Relaxed))
             } else {
                 Err(io::Error::new(io::ErrorKind::NotFound, "Entry not found"))
             }
@@ -931,7 +1265,7 @@ pub fn delete_zip_entries(
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
     check_zip_guards(&mut archive)?;
 
-    let tmp_path = format!("{zip_path}.velox_tmp_{}", std::process::id());
+    let tmp_path = format!("{zip_path}.velox_tmp_{}_{}", std::process::id(), next_tmp_seq());
     let mut removed = 0u64;
     let write_res: io::Result<()> = (|| {
         let out_file = BufWriter::with_capacity(64 * 1024, File::create(&tmp_path)?);
@@ -1041,15 +1375,20 @@ pub fn add_paths_to_zip_with_progress(
             .compression_level(Some(6)),
     };
 
-    let tmp_path = format!("{zip_path}.velox_add_{}", std::process::id());
+    let tmp_path = format!("{zip_path}.velox_add_{}_{}", std::process::id(), next_tmp_seq());
     let mut files_added = 0u64;
     let mut bytes_added = 0u64;
     let mut buf = vec![0u8; 64 * 1024];
 
-    // Collect top-level names being added so we avoid duplicate entries
+    // Collect top-level names being added (only for existing paths) so we avoid deleting entries
+    // whose replacement source does not exist on disk.
     let mut incoming_prefixes: Vec<String> = Vec::with_capacity(filtered_srcs.len());
     for sp in &filtered_srcs {
-        if let Some(bn) = Path::new(sp).file_name().and_then(|s| s.to_str()) {
+        let p = Path::new(sp);
+        if !p.exists() {
+            continue;
+        }
+        if let Some(bn) = p.file_name().and_then(|s| s.to_str()) {
             incoming_prefixes.push(format!("{prefix_dir}{bn}"));
         }
     }
@@ -1180,7 +1519,7 @@ pub fn rename_zip_entry(
 
     let old_trim = old_norm.trim_end_matches('/');
     let new_trim = new_norm.trim_end_matches('/');
-    let tmp_path = format!("{zip_path}.velox_ren_{}", std::process::id());
+    let tmp_path = format!("{zip_path}.velox_ren_{}_{}", std::process::id(), next_tmp_seq());
     let mut renamed = 0u64;
 
     let write_res: io::Result<()> = (|| {
@@ -1333,6 +1672,50 @@ pub fn compress_paths_to_zip(
     compress_zip(src_paths, dest_zip, LEVEL_NORMAL, "", cancel, None, None)
 }
 
+fn is_precompressed_extension(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "jpg"
+            | "jpeg"
+            | "png"
+            | "webp"
+            | "gif"
+            | "heic"
+            | "heif"
+            | "avif"
+            | "mp4"
+            | "mkv"
+            | "webm"
+            | "mov"
+            | "m4v"
+            | "3gp"
+            | "mp3"
+            | "aac"
+            | "m4a"
+            | "ogg"
+            | "opus"
+            | "flac"
+            | "zip"
+            | "7z"
+            | "rar"
+            | "gz"
+            | "tgz"
+            | "xz"
+            | "bz2"
+            | "zst"
+            | "apk"
+            | "aab"
+            | "jar"
+            | "pdf"
+            | "docx"
+            | "xlsx"
+            | "pptx"
+    )
+}
+
 fn compress_zip(
     src_paths: &[String],
     dest_zip: &str,
@@ -1343,6 +1726,7 @@ fn compress_zip(
     files_progress: Option<&AtomicU64>,
 ) -> io::Result<(u64, u64)> {
     let out_file = BufWriter::with_capacity(64 * 1024, File::create(dest_zip)?);
+    let canon_dest = fs::canonicalize(dest_zip).ok();
     let mut zw = ZipWriter::new(out_file);
     let base_opts = match level {
         LEVEL_STORE => SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
@@ -1361,6 +1745,13 @@ fn compress_zip(
     } else {
         base_opts
     };
+    let store_base = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let store_opts = if !password.is_empty() {
+        store_base.with_aes_encryption(zip::AesMode::Aes256, password)
+    } else {
+        store_base
+    };
+    let smart_store = level == LEVEL_FAST || level == LEVEL_NORMAL;
     let mut files_done = 0u64;
     let mut bytes_done = 0u64;
     let mut buf = vec![0u8; 64 * 1024];
@@ -1369,9 +1760,12 @@ fn compress_zip(
     fn add_recursive<'a, W: Write + Seek>(
         zw: &mut ZipWriter<W>,
         opts: zip::write::FileOptions<'a, '_, ()>,
+        store_opts: zip::write::FileOptions<'a, '_, ()>,
+        smart_store: bool,
         dir_opts: SimpleFileOptions,
         path: &Path,
         prefix: &str,
+        canon_dest: Option<&Path>,
         cancel: &AtomicBool,
         bytes_progress: Option<&AtomicU64>,
         files_progress: Option<&AtomicU64>,
@@ -1381,6 +1775,13 @@ fn compress_zip(
     ) -> io::Result<()> {
         if cancel.load(Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
+        }
+        if let Some(cd) = canon_dest {
+            if let Ok(cp) = fs::canonicalize(path) {
+                if cp == cd {
+                    return Ok(());
+                }
+            }
         }
         let meta = fs::symlink_metadata(path)?;
         if meta.file_type().is_symlink() {
@@ -1398,9 +1799,12 @@ fn compress_zip(
                 add_recursive(
                     zw,
                     opts,
+                    store_opts,
+                    smart_store,
                     dir_opts,
                     &child,
                     &child_prefix,
+                    canon_dest,
                     cancel,
                     bytes_progress,
                     files_progress,
@@ -1410,7 +1814,12 @@ fn compress_zip(
                 )?;
             }
         } else {
-            zw.start_file(prefix, opts)
+            let file_opts = if smart_store && is_precompressed_extension(path) {
+                store_opts
+            } else {
+                opts
+            };
+            zw.start_file(prefix, file_opts)
                 .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
             let mut f = File::open(path)?;
             loop {
@@ -1448,9 +1857,12 @@ fn compress_zip(
         add_recursive(
             &mut zw,
             opts,
+            store_opts,
+            smart_store,
             base_opts,
             p,
             &base_name,
+            canon_dest.as_deref(),
             cancel,
             bytes_progress,
             files_progress,
@@ -1476,6 +1888,7 @@ fn compress_tar_gz(
     files_progress: Option<&AtomicU64>,
 ) -> io::Result<(u64, u64)> {
     let out_file = BufWriter::with_capacity(64 * 1024, File::create(dest_path)?);
+    let canon_dest = fs::canonicalize(dest_path).ok();
     let gz_lvl = match level {
         LEVEL_STORE => GzCompression::none(),
         LEVEL_FAST => GzCompression::fast(),
@@ -1492,6 +1905,7 @@ fn compress_tar_gz(
         tar: &mut tar::Builder<GzEncoder<W>>,
         path: &Path,
         prefix: &str,
+        canon_dest: Option<&Path>,
         cancel: &AtomicBool,
         bytes_progress: Option<&AtomicU64>,
         files_progress: Option<&AtomicU64>,
@@ -1500,6 +1914,13 @@ fn compress_tar_gz(
     ) -> io::Result<()> {
         if cancel.load(Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
+        }
+        if let Some(cd) = canon_dest {
+            if let Ok(cp) = fs::canonicalize(path) {
+                if cp == cd {
+                    return Ok(());
+                }
+            }
         }
         let meta = fs::symlink_metadata(path)?;
         if meta.file_type().is_symlink() {
@@ -1515,6 +1936,7 @@ fn compress_tar_gz(
                     tar,
                     &child,
                     &format!("{prefix}/{name}"),
+                    canon_dest,
                     cancel,
                     bytes_progress,
                     files_progress,
@@ -1558,6 +1980,7 @@ fn compress_tar_gz(
             &mut tar,
             p,
             &base_name,
+            canon_dest.as_deref(),
             cancel,
             bytes_progress,
             files_progress,
@@ -1582,6 +2005,7 @@ fn compress_seven_z(
 ) -> io::Result<(u64, u64)> {
     let mut sz = sevenz_rust2::ArchiveWriter::create(dest_path)
         .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+    let canon_dest = fs::canonicalize(dest_path).ok();
     if !password.is_empty() {
         let aes = sevenz_rust2::EncoderConfiguration::new(sevenz_rust2::EncoderMethod::AES256_SHA256)
             .with_options(sevenz_rust2::encoder_options::EncoderOptions::Aes(
@@ -1600,6 +2024,7 @@ fn compress_seven_z(
         sz: &mut sevenz_rust2::ArchiveWriter<File>,
         path: &Path,
         prefix: &str,
+        canon_dest: Option<&Path>,
         cancel: &AtomicBool,
         bytes_progress: Option<&AtomicU64>,
         files_progress: Option<&AtomicU64>,
@@ -1608,6 +2033,13 @@ fn compress_seven_z(
     ) -> io::Result<()> {
         if cancel.load(Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
+        }
+        if let Some(cd) = canon_dest {
+            if let Ok(cp) = fs::canonicalize(path) {
+                if cp == cd {
+                    return Ok(());
+                }
+            }
         }
         let meta = fs::symlink_metadata(path)?;
         if meta.file_type().is_symlink() {
@@ -1625,6 +2057,7 @@ fn compress_seven_z(
                     sz,
                     &child,
                     &format!("{prefix}/{name}"),
+                    canon_dest,
                     cancel,
                     bytes_progress,
                     files_progress,
@@ -1665,6 +2098,7 @@ fn compress_seven_z(
             &mut sz,
             p,
             &base_name,
+            canon_dest.as_deref(),
             cancel,
             bytes_progress,
             files_progress,

@@ -301,7 +301,7 @@ pub fn validate_zip_container(zip_bytes: &[u8]) -> std::io::Result<()> {
                 "Suspicious zero-compressed-size Deflated ZIP entry rejected",
             ));
         }
-        if uncomp > 10 * 1024 * 1024 && comp > 0 && (uncomp / comp) > MAX_COMPRESSION_RATIO {
+        if uncomp > 512 * 1024 && comp > 0 && (uncomp / comp) > MAX_COMPRESSION_RATIO {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "Suspicious Zip Bomb compression ratio rejected",
@@ -1158,6 +1158,27 @@ pub fn stream_xlsx_sheet_single_pass(
                         sheet.freeze_rows = y_split.min(64);
                     }
                 }
+                "col" => {
+                    let mut min_c = 0u32;
+                    let mut max_c = 0u32;
+                    let mut width = 0.0f32;
+                    for a in e.attributes().flatten() {
+                        let val = a.normalized_value(Default::default()).unwrap_or_default();
+                        match a.key.local_name().as_ref() {
+                            "min" => min_c = val.parse().unwrap_or(0),
+                            "max" => max_c = val.parse().unwrap_or(0),
+                            "width" => width = val.parse().unwrap_or(0.0),
+                            _ => {}
+                        }
+                    }
+                    if min_c >= 1 && max_c >= min_c && width > 0.5 {
+                        let capped_max = max_c.min(min_c + 512);
+                        let px = (width * 8.2).clamp(36.0, 420.0);
+                        for c in min_c..=capped_max {
+                            sheet.col_widths.insert(c - 1, px);
+                        }
+                    }
+                }
                 "row" => {
                     let mut row_1 = 0u32;
                     let mut ht = 0.0f32;
@@ -1316,14 +1337,19 @@ pub fn stream_xlsx_sheet_single_pass(
                     cur_col = 0;
                 }
                 "c" => {
-                    // Empty `<c/>` has no value or formula
+                    // Empty `<c/>` has no value or formula; still advance `cur_col` if `r` is omitted
+                    let mut had_ref = false;
                     for a in e.attributes().flatten() {
                         if a.key.local_name().as_ref() == "r" {
                             let raw: &str = a.value.as_ref();
                             if let Some((_, cc)) = parse_a1_cell_bytes(raw.as_bytes()) {
                                 cur_col = cc + 1;
+                                had_ref = true;
                             }
                         }
+                    }
+                    if !had_ref {
+                        cur_col = cur_col.saturating_add(1);
                     }
                 }
                 _ => {}

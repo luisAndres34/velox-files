@@ -1,14 +1,20 @@
 package com.velox.files.viewer
 
+import android.app.PictureInPictureParams
 import android.content.Context
+import android.content.res.Configuration
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
 import android.media.AudioAttributes
 import android.media.AudioManager
+import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.media.PlaybackParams
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.util.Rational
 import android.util.TypedValue
 import android.view.GestureDetector
 import android.view.Gravity
@@ -19,10 +25,12 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import com.velox.files.ui.FloatingIcon
@@ -31,19 +39,23 @@ import com.velox.files.ui.FloatingPalette
 import com.velox.files.ui.FloatingTopBar
 import com.velox.files.ui.setFloatingVisible
 import com.velox.files.util.VeloxFileOpener
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.abs
 
 /**
- * Lightweight Integrated Floating Audio & Video Player:
- * - Floating dark chrome (auto-hides on video tap)
- * - Playback speed selector (`0.5×`, `0.75×`, `1.0×`, `1.25×`, `1.5×`, `2.0×`)
- * - Gestures: double-tap left/right = ±10s, vertical swipe left = brightness, right = volume
- * - Seamless background audio playback via [VeloxAudioService] (`mediaPlayback` ForegroundService)
+ * Integrated Floating Audio & Video Player:
+ * - Clean 2-row floating controls (Transport row + Speed/Loop/PiP/Subtitles/Background chips)
+ * - Picture-in-Picture (PiP) mode for video (API 26+)
+ * - External & auto-detected sibling `.srt` subtitle parser + live caption overlay
+ * - Embedded MP3/FLAC album cover art extraction via `MediaMetadataRetriever`
+ * - Gestures: double-tap ±10s, vertical swipe left = brightness, right = volume
+ * - Background audio handoff via [VeloxAudioService]
  */
 class MediaPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
@@ -53,13 +65,18 @@ class MediaPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
         const val EXTRA_ATTACH_BACKGROUND = "extra_media_attach_bg"
     }
 
+    private data class SrtCue(val startMs: Int, val endMs: Int, val text: String)
+
     private val dp: Float get() = resources.displayMetrics.density
     private fun Int.dpPx(): Int = (this * dp).toInt()
 
     private lateinit var surfaceView: SurfaceView
     private lateinit var audioCard: LinearLayout
+    private lateinit var audioArtIv: ImageView
+    private lateinit var audioGlyphTv: TextView
     private lateinit var audioTitleTv: TextView
     private lateinit var audioSubTv: TextView
+    private lateinit var subtitleTv: TextView
     private lateinit var gestureHudTv: TextView
     private lateinit var topBar: FloatingTopBar
     private lateinit var controlCapsule: LinearLayout
@@ -70,6 +87,8 @@ class MediaPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private lateinit var speedBtn: TextView
     private lateinit var loopBtn: TextView
     private var bgAudioBtn: TextView? = null
+    private var pipBtn: TextView? = null
+    private var subBtn: TextView? = null
 
     private var mediaPath: String? = null
     private var mediaUri: Uri? = null
@@ -80,6 +99,13 @@ class MediaPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var player: MediaPlayer? = null
     private var usingBackgroundService: Boolean = false
     private var isPrepared: Boolean = false
+    private var subtitleCues: List<SrtCue> = emptyList()
+    private var subtitlesEnabled: Boolean = true
+
+    private val srtPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val u = uri ?: return@registerForActivityResult
+        loadSubtitlesFromUri(u)
+    }
 
     private fun currentPlayer(): MediaPlayer? =
         if (usingBackgroundService) VeloxAudioService.activePlayer else player
@@ -122,13 +148,19 @@ class MediaPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         buildUi()
 
+        if (isAudioOnly) {
+            loadEmbeddedArtworkAsync()
+        } else {
+            autoDetectSiblingSrtAsync()
+        }
+
         if (attachBackground && VeloxAudioService.activePlayer != null) {
             usingBackgroundService = true
             player = null
             isPrepared = true
             isLooping = VeloxAudioService.isLoopingAudio
             val curSp = VeloxAudioService.currentSpeed
-            speedIdx = speeds.indices.minByOrNull { kotlin.math.abs(speeds[it] - curSp) } ?: 2
+            speedIdx = speeds.indices.minByOrNull { abs(speeds[it] - curSp) } ?: 2
             speedBtn.text = "${speeds[speedIdx]}×"
             startTicker()
             syncUiState()
@@ -159,12 +191,12 @@ class MediaPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
             Gravity.CENTER
         ))
 
-        // 2. Audio Artwork Card
+        // 2. Audio Artwork Card (supports real embedded MP3/FLAC cover art)
         audioCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             visibility = if (isAudioOnly) View.VISIBLE else View.GONE
-            setPadding(28.dpPx(), 28.dpPx(), 28.dpPx(), 28.dpPx())
+            setPadding(24.dpPx(), 24.dpPx(), 24.dpPx(), 24.dpPx())
             background = FloatingMenuKit.createCapsuleBackground(
                 this@MediaPlayerActivity,
                 FloatingPalette.SURFACE,
@@ -173,13 +205,25 @@ class MediaPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 strokeDp = 1f
             )
         }
-        audioCard.addView(TextView(this).apply {
+        audioArtIv = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            visibility = View.GONE
+            clipToOutline = true
+            background = FloatingMenuKit.createCapsuleBackground(
+                this@MediaPlayerActivity, FloatingPalette.CHIP_BG, FloatingPalette.DOCK_BORDER, 18f, 1f
+            )
+        }
+        audioCard.addView(audioArtIv, LinearLayout.LayoutParams(184.dpPx(), 184.dpPx()).apply {
+            bottomMargin = 14.dpPx()
+        })
+        audioGlyphTv = TextView(this).apply {
             text = "♫"
             setTextColor(FloatingPalette.ACCENT)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 52f)
             gravity = Gravity.CENTER
             setPadding(0, 0, 0, 12.dpPx())
-        })
+        }
+        audioCard.addView(audioGlyphTv)
         audioTitleTv = TextView(this).apply {
             text = displayName
             setTextColor(FloatingPalette.TEXT_PRIMARY)
@@ -203,7 +247,7 @@ class MediaPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
             Gravity.CENTER
         ))
 
-        // 3. Touch Gesture Overlay (double-tap ±10s, vertical swipe left=brightness, right=volume)
+        // 3. Touch Gesture Overlay
         val gestureLayer = View(this)
         setupGestures(gestureLayer)
         root.addView(gestureLayer, FrameLayout.LayoutParams(
@@ -211,9 +255,31 @@ class MediaPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
             ViewGroup.LayoutParams.MATCH_PARENT
         ))
 
+        // 3b. Live .srt Subtitle Caption Overlay
+        subtitleTv = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(12.dpPx(), 6.dpPx(), 12.dpPx(), 6.dpPx())
+            background = FloatingMenuKit.createCapsuleBackground(
+                this@MediaPlayerActivity, 0xB8000000.toInt(), Color.TRANSPARENT, radiusDp = 10f, strokeDp = 0f
+            )
+            visibility = View.GONE
+        }
+        root.addView(subtitleTv, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+        ).apply {
+            marginStart = 20.dpPx()
+            marginEnd = 20.dpPx()
+            bottomMargin = 148.dpPx()
+        })
+
         // 4. Center Gesture HUD Pill
         gestureHudTv = TextView(this).apply {
-            setTextColor(FloatingPalette.TEXT_PRIMARY)
+            setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             typeface = Typeface.DEFAULT_BOLD
             setPadding(16.dpPx(), 8.dpPx(), 16.dpPx(), 8.dpPx())
@@ -243,7 +309,7 @@ class MediaPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
         root.addView(topBar, FloatingMenuKit.topFloatingBarLayoutParams(this))
 
-        // 6. Floating Bottom Control Capsule
+        // 6. Floating Bottom Control Capsule (clean 2-row layout — never crowded!)
         controlCapsule = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             elevation = 12f * dp
@@ -307,46 +373,60 @@ class MediaPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
         timeRow.addView(durTimeTv)
         controlCapsule.addView(timeRow)
 
-        val btnRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            setPadding(0, 8.dpPx(), 0, 0)
-        }
-        fun makeCtrlBtn(label: String, accent: Boolean = false, onClick: () -> Unit): TextView = TextView(this).apply {
+        fun makeCtrlBtn(label: String, accent: Boolean = false, compact: Boolean = false, onClick: () -> Unit): TextView = TextView(this).apply {
             text = label
-            setTextColor(if (accent) 0xFF04131D.toInt() else FloatingPalette.TEXT_PRIMARY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextColor(if (accent) (if (FloatingPalette.isLightTheme) Color.WHITE else 0xFF04131D.toInt()) else FloatingPalette.TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (compact) 11.5f else 13f)
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(12.dpPx(), 7.dpPx(), 12.dpPx(), 7.dpPx())
+            setPadding(if (compact) 11.dpPx() else 16.dpPx(), if (compact) 6.dpPx() else 8.dpPx(), if (compact) 11.dpPx() else 16.dpPx(), if (compact) 6.dpPx() else 8.dpPx())
             background = FloatingMenuKit.createInteractivePillDrawable(
                 this@MediaPlayerActivity,
                 if (accent) FloatingPalette.ACCENT else FloatingPalette.CHIP_BG,
                 Color.TRANSPARENT,
-                radiusDp = 14f,
+                radiusDp = 15f,
                 strokeDp = 0f
             )
             setOnClickListener { onClick() }
         }
-        fun addBtn(v: View) {
-            btnRow.addView(v, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                marginStart = 4.dpPx()
-                marginEnd = 4.dpPx()
+
+        // Row 1: Primary Transport (-10s | Play/Pause | +10s)
+        val transportRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(0, 8.dpPx(), 0, 6.dpPx())
+        }
+        fun addToRow(row: LinearLayout, v: View) {
+            row.addView(v, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = 5.dpPx()
+                marginEnd = 5.dpPx()
             })
         }
-
-        addBtn(makeCtrlBtn("-10s") { seekBy(-10_000) })
+        addToRow(transportRow, makeCtrlBtn("-10s") { seekBy(-10_000) })
         playPauseBtn = makeCtrlBtn("Pausa", accent = true) { togglePlayPause() }
-        addBtn(playPauseBtn)
-        addBtn(makeCtrlBtn("+10s") { seekBy(10_000) })
-        speedBtn = makeCtrlBtn("1.0×") { cycleSpeed() }
-        addBtn(speedBtn)
-        loopBtn = makeCtrlBtn("Bucle") { toggleLoop() }
-        addBtn(loopBtn)
-        if (isAudioOnly) {
-            bgAudioBtn = makeCtrlBtn("2º plano") { handoffToBackgroundService() }
-            addBtn(bgAudioBtn!!)
+        addToRow(transportRow, playPauseBtn)
+        addToRow(transportRow, makeCtrlBtn("+10s") { seekBy(10_000) })
+        controlCapsule.addView(transportRow)
+
+        // Row 2: Secondary Chips (Speed | Loop | PiP & Subtitles OR Background Audio)
+        val chipsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(0, 2.dpPx(), 0, 0)
         }
-        controlCapsule.addView(btnRow)
+        speedBtn = makeCtrlBtn("1.0×", compact = true) { cycleSpeed() }
+        addToRow(chipsRow, speedBtn)
+        loopBtn = makeCtrlBtn("Bucle", compact = true) { toggleLoop() }
+        addToRow(chipsRow, loopBtn)
+        if (isAudioOnly) {
+            bgAudioBtn = makeCtrlBtn("2º plano", compact = true) { handoffToBackgroundService() }
+            addToRow(chipsRow, bgAudioBtn!!)
+        } else {
+            pipBtn = makeCtrlBtn("PiP", compact = true) { enterPipMode() }
+            addToRow(chipsRow, pipBtn!!)
+            subBtn = makeCtrlBtn("Subtítulos", compact = true) { onSubtitleChipClicked() }
+            addToRow(chipsRow, subBtn!!)
+        }
+        controlCapsule.addView(chipsRow)
 
         root.addView(controlCapsule, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -365,6 +445,234 @@ class MediaPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
             topBar.requestLayout()
             (controlCapsule.layoutParams as FrameLayout.LayoutParams).bottomMargin = bottom + 16.dpPx()
             controlCapsule.requestLayout()
+            (subtitleTv.layoutParams as FrameLayout.LayoutParams).bottomMargin = bottom + 148.dpPx()
+            subtitleTv.requestLayout()
+        }
+    }
+
+    private fun loadEmbeddedArtworkAsync() {
+        lifecycleScope.launch {
+            val meta = withContext(Dispatchers.IO) {
+                val mmr = MediaMetadataRetriever()
+                try {
+                    if (!mediaPath.isNullOrEmpty() && File(mediaPath!!).exists()) {
+                        mmr.setDataSource(mediaPath!!)
+                    } else if (mediaUri != null) {
+                        mmr.setDataSource(this@MediaPlayerActivity, mediaUri!!)
+                    } else {
+                        return@withContext null
+                    }
+                    val artBytes = mmr.embeddedPicture
+                    val bmp = artBytes?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+                    val title = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
+                    val artist = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
+                    val album = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)
+                    Triple(bmp, title, listOfNotNull(artist, album).filter { it.isNotBlank() }.joinToString(" • "))
+                } catch (_: Throwable) {
+                    null
+                } finally {
+                    runCatching { mmr.release() }
+                }
+            } ?: return@launch
+            val (bmp, title, sub) = meta
+            if (bmp != null) {
+                audioArtIv.setImageBitmap(bmp)
+                audioArtIv.visibility = View.VISIBLE
+                audioGlyphTv.visibility = View.GONE
+            }
+            if (!title.isNullOrBlank()) {
+                audioTitleTv.text = title
+                topBar.setTitle(title)
+            }
+            if (sub.isNotBlank()) {
+                audioSubTv.text = sub
+            }
+        }
+    }
+
+    private fun autoDetectSiblingSrtAsync() {
+        val path = mediaPath ?: return
+        lifecycleScope.launch {
+            val cues = withContext(Dispatchers.IO) {
+                val f = File(path)
+                val sibling = File(f.parentFile ?: return@withContext emptyList(), "${f.nameWithoutExtension}.srt")
+                if (sibling.isFile && sibling.length() in 1..(4 * 1024 * 1024)) {
+                    parseSrt(sibling.readText(Charsets.UTF_8))
+                } else emptyList()
+            }
+            if (cues.isNotEmpty()) {
+                subtitleCues = cues
+                subtitlesEnabled = true
+                updateSubtitleChipStyle()
+                showHud("Subtítulos cargados (${cues.size})")
+            }
+        }
+    }
+
+    private fun onSubtitleChipClicked() {
+        if (subtitleCues.isEmpty()) {
+            srtPicker.launch(arrayOf("*/*"))
+            return
+        }
+        FloatingMenuKit.showFloatingActionMenu(
+            context = this,
+            title = "Subtítulos (.srt)",
+            items = listOf(
+                FloatingMenuKit.FloatingActionItem(
+                    if (subtitlesEnabled) "Ocultar subtítulos" else "Mostrar subtítulos",
+                    FloatingIcon.SUBTITLE
+                ),
+                FloatingMenuKit.FloatingActionItem("Cargar otro archivo .srt…", FloatingIcon.NEW_FOLDER)
+            )
+        ) { which ->
+            if (which == 0) {
+                subtitlesEnabled = !subtitlesEnabled
+                if (!subtitlesEnabled) subtitleTv.visibility = View.GONE
+                updateSubtitleChipStyle()
+            } else {
+                srtPicker.launch(arrayOf("*/*"))
+            }
+        }
+    }
+
+    private fun loadSubtitlesFromUri(uri: Uri) {
+        lifecycleScope.launch {
+            val cues = withContext(Dispatchers.IO) {
+                runCatching {
+                    contentResolver.openInputStream(uri)?.use { inp ->
+                        val maxBytes = 4 * 1024 * 1024
+                        val out = java.io.ByteArrayOutputStream()
+                        val buf = ByteArray(16 * 1024)
+                        var total = 0
+                        while (total < maxBytes) {
+                            val n = inp.read(buf, 0, minOf(buf.size, maxBytes - total))
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                            total += n
+                        }
+                        parseSrt(String(out.toByteArray(), Charsets.UTF_8))
+                    } ?: emptyList()
+                }.getOrDefault(emptyList())
+            }
+            if (cues.isEmpty()) {
+                Toast.makeText(this@MediaPlayerActivity, "No se encontraron subtítulos .srt válidos", Toast.LENGTH_SHORT).show()
+            } else {
+                subtitleCues = cues
+                subtitlesEnabled = true
+                updateSubtitleChipStyle()
+                showHud("Subtítulos: ${cues.size} líneas")
+            }
+        }
+    }
+
+    private fun updateSubtitleChipStyle() {
+        val active = subtitleCues.isNotEmpty() && subtitlesEnabled
+        subBtn?.setTextColor(if (active) (if (FloatingPalette.isLightTheme) Color.WHITE else 0xFF04131D.toInt()) else FloatingPalette.TEXT_PRIMARY)
+        subBtn?.background = FloatingMenuKit.createInteractivePillDrawable(
+            this,
+            if (active) FloatingPalette.ACCENT else FloatingPalette.CHIP_BG,
+            Color.TRANSPARENT,
+            radiusDp = 15f,
+            strokeDp = 0f
+        )
+    }
+
+    private fun parseSrt(raw: String): List<SrtCue> {
+        val text = raw.removePrefix("\uFEFF").replace("\r\n", "\n").replace('\r', '\n')
+        val blocks = text.split(Regex("\\n[ \\t]*\\n"))
+        val out = ArrayList<SrtCue>(blocks.size)
+        val timeRegex = Regex("""(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})""")
+        val htmlTagRegex = Regex("""<[^>]+>""")
+        for (block in blocks) {
+            val lines = block.trim().lines()
+            val tIdx = lines.indexOfFirst { it.contains("-->") }
+            if (tIdx < 0) continue
+            val m = timeRegex.find(lines[tIdx]) ?: continue
+            val start = srtTimeToMs(m.groupValues[1], m.groupValues[2], m.groupValues[3], m.groupValues[4])
+            val end = srtTimeToMs(m.groupValues[5], m.groupValues[6], m.groupValues[7], m.groupValues[8])
+            val body = lines.drop(tIdx + 1).joinToString("\n").replace(htmlTagRegex, "").trim()
+            if (body.isNotEmpty() && end > start) {
+                out.add(SrtCue(start, end, body))
+            }
+        }
+        out.sortBy { it.startMs }
+        return out
+    }
+
+    private fun srtTimeToMs(h: String, m: String, s: String, ms: String): Int {
+        val msPad = ms.padEnd(3, '0').take(3).toIntOrNull() ?: 0
+        return ((h.toIntOrNull() ?: 0) * 3600 + (m.toIntOrNull() ?: 0) * 60 + (s.toIntOrNull() ?: 0)) * 1000 + msPad
+    }
+
+    private fun findSubtitleForPosition(posMs: Int): String? {
+        if (!subtitlesEnabled || subtitleCues.isEmpty()) return null
+        // Find rightmost cue with startMs <= posMs, then walk back for overlapping cues
+        var lo = 0
+        var hi = subtitleCues.lastIndex
+        var idx = -1
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            if (subtitleCues[mid].startMs <= posMs) {
+                idx = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        while (idx >= 0) {
+            val cue = subtitleCues[idx]
+            if (posMs <= cue.endMs) return cue.text
+            if (posMs - cue.startMs > 30_000) break
+            idx--
+        }
+        return null
+    }
+
+    private fun enterPipMode() {
+        if (isAudioOnly) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val mp = player
+            val vw = (mp?.videoWidth ?: 16).coerceAtLeast(1)
+            val vh = (mp?.videoHeight ?: 9).coerceAtLeast(1)
+            val clampedRatio = (vw.toFloat() / vh.toFloat()).coerceIn(0.45f, 2.35f)
+            val rat = Rational((clampedRatio * 1000).toInt(), 1000)
+            runCatching {
+                enterPictureInPictureMode(
+                    PictureInPictureParams.Builder()
+                        .setAspectRatio(rat)
+                        .build()
+                )
+            }
+        }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (!isAudioOnly && isPrepared && runCatching { player?.isPlaying == true }.getOrDefault(false)) {
+            enterPipMode()
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        if (isInPictureInPictureMode) {
+            topBar.visibility = View.GONE
+            controlCapsule.visibility = View.GONE
+            gestureHudTv.visibility = View.GONE
+            (subtitleTv.layoutParams as FrameLayout.LayoutParams).bottomMargin = 10.dpPx()
+            subtitleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            subtitleTv.requestLayout()
+        } else {
+            topBar.visibility = View.VISIBLE
+            controlCapsule.visibility = View.VISIBLE
+            chromeVisible = true
+            subtitleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
+            (subtitleTv.layoutParams as FrameLayout.LayoutParams).bottomMargin = 148.dpPx()
+            subtitleTv.requestLayout()
+            fitVideoAspect()
         }
     }
 
@@ -373,12 +681,12 @@ class MediaPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val maxVol = audioMgr.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
         var startY = 0f
         var startVal = 0f
-        var dragSide = 0 // -1 left (brightness), +1 right (volume)
+        var dragSide = 0
 
         val detector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             override fun onDown(e: MotionEvent): Boolean = true
             override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
-                if (!isAudioOnly) {
+                if (!isAudioOnly && !isInPictureInPictureMode) {
                     chromeVisible = !chromeVisible
                     topBar.setFloatingVisible(chromeVisible, animate = true, fromTop = true)
                     controlCapsule.setFloatingVisible(chromeVisible, animate = true, fromTop = false)
@@ -427,6 +735,7 @@ class MediaPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     private fun showHud(text: String) {
+        if (isInPictureInPictureMode) return
         gestureHudTv.text = text
         gestureHudTv.visibility = View.VISIBLE
         hudHideJob?.cancel()
@@ -474,9 +783,7 @@ class MediaPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 syncUiState()
                 startTicker()
             }
-            setOnCompletionListener {
-                syncUiState()
-            }
+            setOnCompletionListener { syncUiState() }
             setOnErrorListener { _, _, _ ->
                 Toast.makeText(this@MediaPlayerActivity, "Formato no soportado por el reproductor integrado", Toast.LENGTH_LONG).show()
                 mediaPath?.let { VeloxFileOpener.openWithSystemApp(this@MediaPlayerActivity, it) }
@@ -567,12 +874,12 @@ class MediaPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
         isLooping = !isLooping
         runCatching { currentPlayer()?.isLooping = isLooping }
         VeloxAudioService.isLoopingAudio = isLooping
-        loopBtn.setTextColor(if (isLooping) 0xFF04131D.toInt() else FloatingPalette.TEXT_PRIMARY)
+        loopBtn.setTextColor(if (isLooping) (if (FloatingPalette.isLightTheme) Color.WHITE else 0xFF04131D.toInt()) else FloatingPalette.TEXT_PRIMARY)
         loopBtn.background = FloatingMenuKit.createInteractivePillDrawable(
             this,
             if (isLooping) FloatingPalette.ACCENT else FloatingPalette.CHIP_BG,
             Color.TRANSPARENT,
-            radiusDp = 14f,
+            radiusDp = 15f,
             strokeDp = 0f
         )
         showHud(if (isLooping) "Bucle activado" else "Bucle desactivado")
@@ -622,9 +929,18 @@ class MediaPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         durTimeTv.text = formatMs(dur)
                         seekBar.progress = ((pos.toLong() * 1000L) / dur).toInt().coerceIn(0, 1000)
                         playPauseBtn.text = if (mp.isPlaying) "Pausa" else "Play"
+                        if (!isAudioOnly && subtitleCues.isNotEmpty()) {
+                            val cue = findSubtitleForPosition(pos)
+                            if (cue != null) {
+                                subtitleTv.text = cue
+                                subtitleTv.visibility = View.VISIBLE
+                            } else {
+                                subtitleTv.visibility = View.GONE
+                            }
+                        }
                     }
                 }
-                delay(250L)
+                delay(200L)
             }
         }
     }
@@ -644,7 +960,8 @@ class MediaPlayerActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     override fun onPause() {
         super.onPause()
-        if (!isAudioOnly && !usingBackgroundService) {
+        // Keep playing during Picture-in-Picture!
+        if (!isAudioOnly && !usingBackgroundService && !isInPictureInPictureMode) {
             runCatching { if (player?.isPlaying == true) player?.pause() }
             syncUiState()
         }

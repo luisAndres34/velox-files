@@ -279,8 +279,12 @@ object TrashManager {
                 )
             }
             val tmp = File(dir, "$META_FILE.tmp")
+            val target = metaFile()
             tmp.writeText(arr.toString(), Charsets.UTF_8)
-            tmp.renameTo(metaFile())
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
         } catch (_: Throwable) {
         }
     }

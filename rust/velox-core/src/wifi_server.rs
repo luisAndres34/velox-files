@@ -545,15 +545,21 @@ fn handle_connection(stream: TcpStream, cfg: &ServerConfig) -> io::Result<()> {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
 
     let mut reader = BufReader::with_capacity(16 * 1024, stream.try_clone()?);
+    const MAX_HTTP_LINE_BYTES: u64 = 8 * 1024;
     let mut req_line = String::new();
-    if reader.read_line(&mut req_line)? == 0 {
+    let req_read = (&mut reader).take(MAX_HTTP_LINE_BYTES + 1).read_line(&mut req_line)?;
+    if req_read == 0 {
         return Ok(());
+    }
+    if req_read as u64 > MAX_HTTP_LINE_BYTES {
+        let mut out = stream;
+        return send_simple_response(&mut out, "414 URI Too Long", "text/plain", "", b"Request line too long");
     }
     let mut parts = req_line.trim().split_whitespace();
     let method = parts.next().unwrap_or("");
     let raw_target = parts.next().unwrap_or("/");
 
-    let mut content_length: u64 = 0;
+    let mut content_length: Option<u64> = None;
     let mut range_hdr = String::new();
     let mut cookie_hdr = String::new();
     let mut pin_hdr = String::new();
@@ -561,8 +567,13 @@ fn handle_connection(stream: TcpStream, cfg: &ServerConfig) -> io::Result<()> {
     let mut line = String::new();
     for _ in 0..64 {
         line.clear();
-        if reader.read_line(&mut line)? == 0 {
+        let n = (&mut reader).take(MAX_HTTP_LINE_BYTES + 1).read_line(&mut line)?;
+        if n == 0 {
             break;
+        }
+        if n as u64 > MAX_HTTP_LINE_BYTES {
+            let mut out = stream;
+            return send_simple_response(&mut out, "431 Request Header Fields Too Large", "text/plain", "", b"Header too large");
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -572,7 +583,7 @@ fn handle_connection(stream: TcpStream, cfg: &ServerConfig) -> io::Result<()> {
             let kl = k.trim().to_ascii_lowercase();
             let val = v.trim();
             match kl.as_str() {
-                "content-length" => content_length = val.parse().unwrap_or(0),
+                "content-length" => content_length = val.parse::<u64>().ok(),
                 "range" => range_hdr = val.to_string(),
                 "cookie" => cookie_hdr = val.to_string(),
                 "x-velox-pin" => pin_hdr = val.to_string(),
@@ -727,7 +738,16 @@ fn handle_connection(stream: TcpStream, cfg: &ServerConfig) -> io::Result<()> {
                 return send_simple_response(&mut out, "200 OK", "text/plain", "", b"Created");
             }
             if path_part == "/upload" {
-                if content_length > MAX_UPLOAD_BYTES {
+                let Some(upload_len) = content_length else {
+                    return send_simple_response(
+                        &mut out,
+                        "411 Length Required",
+                        "text/plain",
+                        "",
+                        b"Content-Length header is required",
+                    );
+                };
+                if upload_len > MAX_UPLOAD_BYTES {
                     return send_simple_response(&mut out, "413 Payload Too Large", "text/plain", "", b"Too large");
                 }
                 let dir_rel = parse_query_path_param(query_part, "dir").unwrap_or_default();
@@ -746,7 +766,7 @@ fn handle_connection(stream: TcpStream, cfg: &ServerConfig) -> io::Result<()> {
                 let upload_ok: io::Result<bool> = (|| {
                     let mut f = BufWriter::with_capacity(64 * 1024, File::create(&target)?);
                     let mut buf = vec![0u8; 64 * 1024];
-                    let mut rem = content_length;
+                    let mut rem = upload_len;
                     while rem > 0 {
                         if cfg.stop.load(Ordering::Acquire) {
                             return Ok(false);

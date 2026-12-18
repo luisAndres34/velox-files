@@ -27,9 +27,9 @@ class FastFileGridCardView(context: Context) : View(context) {
     private fun spPx(sp: Float): Float = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, sp, dm)
 
     private val cardBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = FloatingPalette.SURFACE }
-    private val cardSelectedBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF172B40.toInt() }
+    private val cardSelectedBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = FloatingPalette.SELECTED_BG }
     private val cardBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF26303D.toInt()
+        color = FloatingPalette.DOCK_BORDER
         style = Paint.Style.STROKE
         strokeWidth = 1f * density
     }
@@ -51,12 +51,12 @@ class FastFileGridCardView(context: Context) : View(context) {
     }
     private val checkFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = FloatingPalette.ACCENT }
     private val checkStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF8B949E.toInt()
+        color = FloatingPalette.TEXT_SECONDARY
         style = Paint.Style.STROKE
         strokeWidth = 1.6f * density
     }
     private val checkTickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF04131D.toInt()
+        color = if (FloatingPalette.isLightTheme) 0xFFFFFFFF.toInt() else 0xFF04131D.toInt()
         style = Paint.Style.STROKE
         strokeWidth = 2f * density
         strokeCap = Paint.Cap.ROUND
@@ -96,6 +96,7 @@ class FastFileGridCardView(context: Context) : View(context) {
     private var rawTitle: String = ""
     private var ellipsizedTitle: CharSequence = ""
     private var subtitle: String = ""
+    private var ellipsizedSubtitle: CharSequence = ""
     private var category: Int = VeloxNative.CAT_BINARY
     private var isDir: Boolean = false
     private var isHidden: Boolean = false
@@ -166,6 +167,11 @@ class FastFileGridCardView(context: Context) : View(context) {
         } else {
             TextUtils.ellipsize(rawTitle, titlePaint, avail, TextUtils.TruncateAt.END)
         }
+        ellipsizedSubtitle = if (subtitle.isEmpty() || subPaint.measureText(subtitle) <= avail) {
+            subtitle
+        } else {
+            TextUtils.ellipsize(subtitle, subPaint, avail, TextUtils.TruncateAt.END)
+        }
         lastW = w
     }
 
@@ -205,7 +211,11 @@ class FastFileGridCardView(context: Context) : View(context) {
         val pad = 4f * density
         cardRect.set(pad, pad, w - pad, h - pad)
         val innerPad = 6f * density
-        val textZone = 42f * density
+        val titleFm = titlePaint.fontMetrics
+        val subFm = subPaint.fontMetrics
+        val titleH = titleFm.descent - titleFm.ascent
+        val subH = subFm.descent - subFm.ascent
+        val textZone = (titleH + subH + 14f * density).coerceAtLeast(42f * density)
         previewRect.set(
             cardRect.left + innerPad,
             cardRect.top + innerPad,
@@ -256,10 +266,13 @@ class FastFileGridCardView(context: Context) : View(context) {
 
         titlePaint.alpha = if (isHidden) 150 else 255
         val tx = cardRect.left + 10f * density
-        val ty = previewRect.bottom + 16f * density
+        val titleFm = titlePaint.fontMetrics
+        val subFm = subPaint.fontMetrics
+        val ty = previewRect.bottom + 5f * density - titleFm.ascent
         canvas.drawText(ellipsizedTitle, 0, ellipsizedTitle.length, tx, ty, titlePaint)
-        if (subtitle.isNotEmpty()) {
-            canvas.drawText(subtitle, tx, ty + 14f * density, subPaint)
+        if (ellipsizedSubtitle.isNotEmpty()) {
+            val subY = ty + titleFm.descent + 2f * density - subFm.ascent
+            canvas.drawText(ellipsizedSubtitle, 0, ellipsizedSubtitle.length, tx, subY, subPaint)
         }
     }
 }

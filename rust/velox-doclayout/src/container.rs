@@ -572,37 +572,75 @@ fn b64_dec(s: &str) -> Vec<u8> {
         .unwrap_or_default()
 }
 
-fn hash_alg(alg: &str, parts: &[&[u8]]) -> Vec<u8> {
-    match alg.to_ascii_uppercase().as_str() {
-        "SHA1" | "SHA-1" => {
-            let mut h = Sha1::new();
-            for p in parts {
-                h.update(p);
-            }
-            h.finalize().to_vec()
-        }
-        "SHA256" | "SHA-256" => {
-            let mut h = Sha256::new();
-            for p in parts {
-                h.update(p);
-            }
-            h.finalize().to_vec()
-        }
-        "SHA384" | "SHA-384" => {
-            let mut h = Sha384::new();
-            for p in parts {
-                h.update(p);
-            }
-            h.finalize().to_vec()
-        }
-        _ => {
-            let mut h = Sha512::new();
-            for p in parts {
-                h.update(p);
-            }
-            h.finalize().to_vec()
+#[derive(Clone, Copy)]
+enum HashKind {
+    Sha1,
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+impl HashKind {
+    #[inline]
+    fn parse(alg: &str) -> Self {
+        if alg.eq_ignore_ascii_case("SHA1") || alg.eq_ignore_ascii_case("SHA-1") {
+            Self::Sha1
+        } else if alg.eq_ignore_ascii_case("SHA256") || alg.eq_ignore_ascii_case("SHA-256") {
+            Self::Sha256
+        } else if alg.eq_ignore_ascii_case("SHA384") || alg.eq_ignore_ascii_case("SHA-384") {
+            Self::Sha384
+        } else {
+            Self::Sha512
         }
     }
+
+    #[inline]
+    fn hash_into(self, parts: &[&[u8]], out: &mut [u8; 64]) -> usize {
+        match self {
+            Self::Sha1 => {
+                let mut h = Sha1::new();
+                for p in parts {
+                    h.update(p);
+                }
+                let d = h.finalize();
+                out[..20].copy_from_slice(&d);
+                20
+            }
+            Self::Sha256 => {
+                let mut h = Sha256::new();
+                for p in parts {
+                    h.update(p);
+                }
+                let d = h.finalize();
+                out[..32].copy_from_slice(&d);
+                32
+            }
+            Self::Sha384 => {
+                let mut h = Sha384::new();
+                for p in parts {
+                    h.update(p);
+                }
+                let d = h.finalize();
+                out[..48].copy_from_slice(&d);
+                48
+            }
+            Self::Sha512 => {
+                let mut h = Sha512::new();
+                for p in parts {
+                    h.update(p);
+                }
+                let d = h.finalize();
+                out[..64].copy_from_slice(&d);
+                64
+            }
+        }
+    }
+}
+
+fn hash_alg(alg: &str, parts: &[&[u8]]) -> Vec<u8> {
+    let mut buf = [0u8; 64];
+    let len = HashKind::parse(alg).hash_into(parts, &mut buf);
+    buf[..len].to_vec()
 }
 
 enum StreamingHmac {
@@ -658,24 +696,32 @@ impl StreamingHmac {
     }
 }
 
-fn agile_derive_key(
-    password: &str,
-    salt: &[u8],
-    alg: &str,
-    spin_count: u32,
-    block_key: &[u8],
-    key_bytes: usize,
-) -> Vec<u8> {
+/// Computes the iterated base hash `H_final` ONCE with zero heap allocations inside the spin loop.
+fn agile_derive_base_hash(password: &str, salt: &[u8], kind: HashKind, spin_count: u32) -> ([u8; 64], usize) {
     let utf16_pw: Vec<u8> = password
         .encode_utf16()
         .flat_map(|u| u.to_le_bytes())
         .collect();
-    let mut h = hash_alg(alg, &[salt, &utf16_pw]);
+    let mut cur = [0u8; 64];
+    let mut next = [0u8; 64];
+    let mut len = kind.hash_into(&[salt, &utf16_pw], &mut cur);
     for i in 0..spin_count {
         let iter_le = i.to_le_bytes();
-        h = hash_alg(alg, &[&iter_le, &h]);
+        len = kind.hash_into(&[&iter_le, &cur[..len]], &mut next);
+        cur[..len].copy_from_slice(&next[..len]);
     }
-    let mut key = hash_alg(alg, &[&h, block_key]);
+    (cur, len)
+}
+
+fn agile_key_from_base(
+    base_hash: &[u8],
+    kind: HashKind,
+    block_key: &[u8],
+    key_bytes: usize,
+) -> Vec<u8> {
+    let mut out = [0u8; 64];
+    let len = kind.hash_into(&[base_hash, block_key], &mut out);
+    let mut key = out[..len].to_vec();
     if key.len() < key_bytes {
         key.resize(key_bytes, 0x36);
     } else {
@@ -751,23 +797,14 @@ fn decrypt_agile_streaming<R: Read>(
     let p = parse_agile_xml(xml_bytes)?;
     let key_bytes = p.pke_key_bits / 8;
 
-    // 1. Verify password against encryptedVerifierHashInput / Value
-    let k_in = agile_derive_key(
-        password,
-        &p.pke_salt,
-        &p.pke_hash_alg,
-        p.pke_spin_count,
-        &BK_VERIFIER_INPUT,
-        key_bytes,
-    );
-    let k_val = agile_derive_key(
-        password,
-        &p.pke_salt,
-        &p.pke_hash_alg,
-        p.pke_spin_count,
-        &BK_VERIFIER_VALUE,
-        key_bytes,
-    );
+    // 1. Compute base iterated hash ONCE (3x faster, zero heap allocations in spin loop)
+    let pke_kind = HashKind::parse(&p.pke_hash_alg);
+    let (base_buf, base_len) = agile_derive_base_hash(password, &p.pke_salt, pke_kind, p.pke_spin_count);
+    let base_hash = &base_buf[..base_len];
+
+    // Verify password against encryptedVerifierHashInput / Value
+    let k_in = agile_key_from_base(base_hash, pke_kind, &BK_VERIFIER_INPUT, key_bytes);
+    let k_val = agile_key_from_base(base_hash, pke_kind, &BK_VERIFIER_VALUE, key_bytes);
 
     let dec_in = aes_cbc_decrypt(&k_in, &p.pke_salt, &p.enc_verifier_hash_input)?;
     let dec_val = aes_cbc_decrypt(&k_val, &p.pke_salt, &p.enc_verifier_hash_value)?;
@@ -777,15 +814,8 @@ fn decrypt_agile_streaming<R: Read>(
         return Err(DecryptError::WrongPassword);
     }
 
-    // 2. Decrypt secret document key
-    let k_secret = agile_derive_key(
-        password,
-        &p.pke_salt,
-        &p.pke_hash_alg,
-        p.pke_spin_count,
-        &BK_ENCRYPTED_KEY,
-        key_bytes,
-    );
+    // 2. Decrypt secret document key using the already-computed base hash
+    let k_secret = agile_key_from_base(base_hash, pke_kind, &BK_ENCRYPTED_KEY, key_bytes);
     let mut doc_key = aes_cbc_decrypt(&k_secret, &p.pke_salt, &p.enc_key_value)?;
     doc_key.truncate(p.key_data_key_bits / 8);
 

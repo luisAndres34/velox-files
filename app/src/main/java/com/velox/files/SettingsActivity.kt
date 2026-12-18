@@ -96,9 +96,13 @@ class SettingsActivity : AppCompatActivity() {
         }
     }
 
-    private fun rebuildSettings() {
+    private var statsLoadJob: kotlinx.coroutines.Job? = null
+    private var cachedStats: EngineStats = EngineStats.parse(null)
+    private var cachedTrashSummary: Pair<Int, Long> = 0 to 0L
+
+    private fun rebuildSettings(refreshAsyncStats: Boolean = true) {
         contentCol.removeAllViews()
-        val stats = EngineStats.parse(VeloxNative.getEngineStats())
+        val stats = cachedStats
 
         // 1. Apariencia
         addSectionTitle("Apariencia")
@@ -106,13 +110,14 @@ class SettingsActivity : AppCompatActivity() {
         val themeLabel = when (VeloxPrefs.themeMode(this)) {
             VeloxPrefs.THEME_AMOLED -> "Negro AMOLED"
             VeloxPrefs.THEME_DYNAMIC -> "Material You (Dinámico)"
+            VeloxPrefs.THEME_LIGHT -> "Claro (Light)"
             else -> "Oscuro Velox"
         }
         addActionRow(appearCard, "Tema visual", themeLabel) {
             FloatingMenuKit.showFloatingChoices(
                 context = this,
                 title = "Tema visual",
-                items = listOf("Oscuro Velox", "Negro AMOLED", "Material You (Dinámico)"),
+                items = listOf("Oscuro Velox", "Negro AMOLED", "Material You (Dinámico)", "Claro (Light)"),
                 selectedIndex = VeloxPrefs.themeMode(this)
             ) { idx ->
                 VeloxPrefs.setThemeMode(this, idx)
@@ -156,27 +161,35 @@ class SettingsActivity : AppCompatActivity() {
                 VeloxPrefs.preferRootFastPath(this)
             ) { VeloxPrefs.setPreferRootFastPath(this, it) }
         }
+        val shizukuRunning = PrivilegedAccessHelper.isShizukuRunning()
+        val shizukuGranted = PrivilegedAccessHelper.isShizukuGranted()
         val shizukuInstalled = PrivilegedAccessHelper.isShizukuInstalled(this)
         addSwitchRow(
             explorerCard,
-            "Acceso privilegiado Root (Android/data y obb)",
-            if (shizukuInstalled) {
-                "Ejecuta listado/copia mediante Root (su). Shizuku detectado (informativo)."
-            } else {
-                "Permite explorar Android/data y obb mediante Root (su) en dispositivos rooteados"
+            "Acceso privilegiado Shizuku / Root (Android/data y obb)",
+            when {
+                shizukuGranted -> "Shizuku IPC autorizado y activo para Android/data y obb (sin Root)"
+                shizukuRunning -> "Shizuku en ejecución — activa para solicitar permiso Binder IPC"
+                shizukuInstalled -> "Shizuku instalado (inícialo) o usa Root (su) para Android/data y obb"
+                else -> "Permite explorar Android/data y obb mediante Shizuku IPC o Root (su)"
             },
             VeloxPrefs.privilegedAccessEnabled(this)
         ) { enabled ->
             VeloxPrefs.setPrivilegedAccessEnabled(this, enabled)
             if (enabled) {
+                if (PrivilegedAccessHelper.isShizukuRunning() && !PrivilegedAccessHelper.isShizukuGranted()) {
+                    PrivilegedAccessHelper.requestShizukuPermission()
+                }
                 lifecycleScope.launch {
                     val status = withContext(Dispatchers.IO) {
                         PrivilegedAccessHelper.detectStatus(this@SettingsActivity)
                     }
                     val msg = when {
+                        status.shizukuGranted -> "Shizuku Binder IPC activo y listo para Android/data y obb"
+                        status.shizukuRunning -> "Solicitando permiso de Shizuku… acéptalo para explorar sin Root"
                         status.rootAvailable -> "Root (su) detectado y listo para Android/data y obb"
-                        status.shizukuInstalled -> "Sin Root (su): Shizuku está instalado pero la exploración directa requiere Root (su)"
-                        else -> "No se detectó acceso Root (su) en este dispositivo"
+                        status.shizukuInstalled -> "Inicia el servicio Shizuku o concede acceso Root (su)"
+                        else -> "No se detectó Shizuku activo ni acceso Root (su)"
                     }
                     Toast.makeText(this@SettingsActivity, msg, Toast.LENGTH_LONG).show()
                 }
@@ -188,6 +201,26 @@ class SettingsActivity : AppCompatActivity() {
             "Cifrado local AES-256-CBC + HMAC-SHA256 con desbloqueo biométrico opcional"
         ) {
             startActivity(android.content.Intent(this, VaultActivity::class.java))
+        }
+        val lockSec = VeloxPrefs.vaultAutoLockSeconds(this)
+        val lockLabel = when (lockSec) {
+            0 -> "Inmediato al salir"
+            120 -> "Tras 2 minutos en segundo plano"
+            300 -> "Tras 5 minutos en segundo plano"
+            else -> "Manual (solo al pulsar Bloquear)"
+        }
+        addActionRow(explorerCard, "Bloqueo automático de Bóveda", lockLabel) {
+            val options = listOf(0, 120, 300, -1)
+            val labels = listOf("Inmediato al salir", "2 minutos", "5 minutos", "Manual")
+            FloatingMenuKit.showFloatingChoices(
+                context = this,
+                title = "Bloqueo automático de Bóveda",
+                items = labels,
+                selectedIndex = options.indexOf(lockSec).coerceAtLeast(1)
+            ) { idx ->
+                VeloxPrefs.setVaultAutoLockSeconds(this, options[idx])
+                rebuildSettings()
+            }
         }
 
         // 3. Visor de Texto, Código y Markdown
@@ -245,12 +278,14 @@ class SettingsActivity : AppCompatActivity() {
             "Limpiar caché de miniaturas",
             "Espacio ocupado: ${Formatters.formatBytes(stats.cacheBytes)}"
         ) {
-            ThumbnailLoader.clearMemoryCache()
-            VeloxNative.clearThumbnailCache()
-            Toast.makeText(this, "Caché de miniaturas vaciada", Toast.LENGTH_SHORT).show()
-            rebuildSettings()
+            lifecycleScope.launch {
+                ThumbnailLoader.clearMemoryCache()
+                withContext(Dispatchers.IO) { VeloxNative.clearThumbnailCache() }
+                Toast.makeText(this@SettingsActivity, "Caché de miniaturas vaciada", Toast.LENGTH_SHORT).show()
+                rebuildSettings()
+            }
         }
-        val (trashCount, trashBytes) = TrashManager.summary()
+        val (trashCount, trashBytes) = cachedTrashSummary
         addActionRow(
             storageCard,
             "Abrir papelera (.velox_trash)",
@@ -268,6 +303,20 @@ class SettingsActivity : AppCompatActivity() {
             "Muestra tiempos de getdents64, sort y decodificación (desarrollador)",
             VeloxPrefs.showPerfMetrics(this)
         ) { VeloxPrefs.setShowPerfMetrics(this, it) }
+
+        if (refreshAsyncStats) {
+            statsLoadJob?.cancel()
+            statsLoadJob = lifecycleScope.launch {
+                val (freshStats, freshTrash) = withContext(Dispatchers.IO) {
+                    EngineStats.parse(VeloxNative.getEngineStats()) to TrashManager.summary()
+                }
+                if (freshStats != cachedStats || freshTrash != cachedTrashSummary) {
+                    cachedStats = freshStats
+                    cachedTrashSummary = freshTrash
+                    rebuildSettings(refreshAsyncStats = false)
+                }
+            }
+        }
     }
 
     private fun addSectionTitle(title: String) {

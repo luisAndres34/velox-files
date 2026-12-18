@@ -88,11 +88,13 @@ class DocxViewerActivity : AppCompatActivity() {
     private var optWholeWord: Boolean = false
     private var searchDebounceJob: Job? = null
     private var searchPollJob: Job? = null
+    private var relayoutJob: Job? = null
 
     private val dp: Float get() = resources.displayMetrics.density
     private fun Int.dpPx(): Int = (this * dp).toInt()
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        FloatingPalette.applyTheme(this)
         FloatingMenuKit.enableVeloxEdgeToEdge(this)
         super.onCreate(savedInstanceState)
         FloatingMenuKit.installViewerBackHandler(this)
@@ -115,7 +117,7 @@ class DocxViewerActivity : AppCompatActivity() {
 
     private fun buildUi() {
         val root = FrameLayout(this).apply {
-            setBackgroundColor(0xFF0A0D12.toInt())
+            setBackgroundColor(FloatingPalette.BG)
         }
 
         // 1. Edge-to-Edge Continuous Document Viewport + Floating Scrubber
@@ -164,6 +166,7 @@ class DocxViewerActivity : AppCompatActivity() {
 
         // 2. Floating Top Capsule Bar
         floatingTopBar = FloatingTopBar(this, onBack = { FloatingMenuKit.finishViewer(this) }).apply {
+            addTrailingIcon(FloatingIcon.PRINT) { printCurrentDocx() }
             addTrailingIcon(FloatingIcon.SHARE) {
                 source?.let {
                     UriOpener.share(
@@ -368,7 +371,7 @@ class DocxViewerActivity : AppCompatActivity() {
                 return@launch
             }
 
-            if (password.isNotEmpty()) {
+            if (password.isNotEmpty() || intent.getBooleanExtra(DocumentRouterActivity.EXTRA_WAS_ENCRYPTED, false)) {
                 window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
             }
             if (docId > 0L) {
@@ -420,36 +423,60 @@ class DocxViewerActivity : AppCompatActivity() {
             } else {
                 0f
             }
-            lifecycleScope.launch {
-                val newId = withContext(Dispatchers.IO) {
-                    VeloxNative.relayoutOfficeDoc(oldId, mobileWidthPt)
-                }
-                if (isFinishing || isDestroyed) {
-                    if (newId > 0L) VeloxNative.closeOfficeDoc(newId)
+            relayoutJob?.cancel()
+            searchDebounceJob?.cancel()
+            searchPollJob?.cancel()
+            relayoutJob = lifecycleScope.launch {
+                val baseId = docId
+                if (baseId <= 0L) {
+                    openDocxAsync(activePassword, restoreFraction = frac)
                     return@launch
                 }
-                if (newId > 0L) {
-                    VeloxNative.closeOfficeDoc(oldId)
-                    docId = newId
-                    val geom = withContext(Dispatchers.IO) {
-                        VeloxNative.getOfficeGeometry(newId) ?: FloatArray(0)
+                var createdId = 0L
+                try {
+                    val newId = withContext(Dispatchers.IO) {
+                        VeloxNative.relayoutOfficeDoc(baseId, mobileWidthPt).also { createdId = it }
                     }
-                    pageCount = (geom.size / 3).coerceAtLeast(1)
-                    docView.bindDocument(pageCount, geom, createOfficeRenderer(newId, geom))
-                    scrubberView.setScrubEnabled(pageCount > 1)
-                    floatingTopBar.setSubtitle(
-                        if (mobileReflow) "Modo lectura · Página 1 / $pageCount"
-                        else "Página 1 / $pageCount"
-                    )
-                    if (frac > 0.01f) {
-                        docView.scrollToFraction(frac, deferRender = false)
+                    if (isFinishing || isDestroyed) {
+                        return@launch
                     }
-                    if (searchCapsule.visibility == View.VISIBLE && !searchInput.text.isNullOrBlank()) {
-                        scheduleLiveSearch(immediate = true)
+                    if (newId > 0L) {
+                        createdId = 0L
+                        val toClose = docId
+                        docId = newId
+                        if (toClose > 0L) {
+                            withContext(Dispatchers.IO + kotlinx.coroutines.NonCancellable) {
+                                VeloxNative.closeOfficeDoc(toClose)
+                            }
+                        }
+                        val geom = withContext(Dispatchers.IO) {
+                            VeloxNative.getOfficeGeometry(newId) ?: FloatArray(0)
+                        }
+                        pageCount = (geom.size / 3).coerceAtLeast(1)
+                        docView.bindDocument(pageCount, geom, createOfficeRenderer(newId, geom))
+                        scrubberView.setScrubEnabled(pageCount > 1)
+                        floatingTopBar.setSubtitle(
+                            if (mobileReflow) "Modo lectura · Página 1 / $pageCount"
+                            else "Página 1 / $pageCount"
+                        )
+                        if (frac > 0.01f) {
+                            docView.scrollToFraction(frac, deferRender = false)
+                        }
+                        if (searchCapsule.visibility == View.VISIBLE && !searchInput.text.isNullOrBlank()) {
+                            scheduleLiveSearch(immediate = true)
+                        }
+                        return@launch
                     }
-                    return@launch
+                    openDocxAsync(activePassword, restoreFraction = frac)
+                } finally {
+                    if (createdId > 0L) {
+                        val sid = createdId
+                        createdId = 0L
+                        withContext(Dispatchers.IO + kotlinx.coroutines.NonCancellable) {
+                            VeloxNative.closeOfficeDoc(sid)
+                        }
+                    }
                 }
-                openDocxAsync(activePassword, restoreFraction = frac)
             }
         } else {
             openDocxAsync(activePassword, restoreFraction = frac)
@@ -483,6 +510,7 @@ class DocxViewerActivity : AppCompatActivity() {
                 if (VeloxNative.renderOfficeFullPageIntoBitmap(id, pageIndex, w, h, bmp)) {
                     return bmp
                 }
+                bmp.recycle()
                 return null
             }
 
@@ -503,6 +531,7 @@ class DocxViewerActivity : AppCompatActivity() {
                 ) {
                     return bmp
                 }
+                bmp.recycle()
                 return null
             }
 
@@ -640,6 +669,101 @@ class DocxViewerActivity : AppCompatActivity() {
         )
     }
 
+    private fun printCurrentDocx() {
+        val id = docId
+        val count = pageCount
+        if (id <= 0L || count <= 0) {
+            Toast.makeText(this, "Documento aún cargando…", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val jobName = source?.displayName ?: "Velox_Documento"
+        val pm = getSystemService(android.content.Context.PRINT_SERVICE) as? android.print.PrintManager
+        if (pm == null) {
+            Toast.makeText(this, "Servicio de impresión no disponible", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val adapter = object : android.print.PrintDocumentAdapter() {
+            private var attrs: android.print.PrintAttributes? = null
+
+            override fun onLayout(
+                oldAttributes: android.print.PrintAttributes?,
+                newAttributes: android.print.PrintAttributes,
+                cancellationSignal: android.os.CancellationSignal?,
+                callback: LayoutResultCallback,
+                extras: Bundle?
+            ) {
+                if (cancellationSignal?.isCanceled == true) {
+                    callback.onLayoutCancelled()
+                    return
+                }
+                attrs = newAttributes
+                val info = android.print.PrintDocumentInfo.Builder(jobName)
+                    .setContentType(android.print.PrintDocumentInfo.CONTENT_TYPE_DOCUMENT)
+                    .setPageCount(count)
+                    .build()
+                callback.onLayoutFinished(info, true)
+            }
+
+            override fun onWrite(
+                pages: Array<out android.print.PageRange>,
+                destination: android.os.ParcelFileDescriptor,
+                cancellationSignal: android.os.CancellationSignal?,
+                callback: WriteResultCallback
+            ) {
+                val a = attrs ?: return callback.onWriteFailed("Sin atributos de impresión")
+                val pdfDoc = android.print.pdf.PrintedPdfDocument(this@DocxViewerActivity, a)
+                val paint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
+                try {
+                    val sizes = VeloxNative.getOfficeGeometry(id) ?: FloatArray(0)
+                    val writtenRanges = ArrayList<android.print.PageRange>()
+                    for (p in 0 until count) {
+                        if (cancellationSignal?.isCanceled == true) {
+                            callback.onWriteCancelled()
+                            return
+                        }
+                        val inRange = pages.any { p in it.start..it.end }
+                        if (!inRange) continue
+                        val page = pdfDoc.startPage(p)
+                        val content = page.info.contentRect
+                        val renderW = 1240
+                        val pw = sizes.getOrElse(p * 3) { 612f }.coerceAtLeast(1f)
+                        val ph = sizes.getOrElse(p * 3 + 1) { 792f }.coerceAtLeast(1f)
+                        val aspect = (ph / pw).coerceIn(0.4f, 3.0f)
+                        val renderH = (renderW * aspect).toInt().coerceIn(200, 3600)
+                        val bmp = Bitmap.createBitmap(renderW, renderH, Bitmap.Config.ARGB_8888)
+                        try {
+                            val ok = VeloxNative.renderOfficeFullPageIntoBitmap(id, p, renderW, renderH, bmp)
+                            if (ok) {
+                                val scale = minOf(
+                                    content.width().toFloat() / bmp.width,
+                                    content.height().toFloat() / bmp.height
+                                )
+                                val dw = bmp.width * scale
+                                val dh = bmp.height * scale
+                                val left = content.left + (content.width() - dw) * 0.5f
+                                val top = content.top + (content.height() - dh) * 0.5f
+                                page.canvas.drawBitmap(bmp, null, android.graphics.RectF(left, top, left + dw, top + dh), paint)
+                            }
+                        } finally {
+                            bmp.recycle()
+                        }
+                        pdfDoc.finishPage(page)
+                        writtenRanges.add(android.print.PageRange(p, p))
+                    }
+                    java.io.FileOutputStream(destination.fileDescriptor).use { fos ->
+                        pdfDoc.writeTo(fos)
+                    }
+                    callback.onWriteFinished(writtenRanges.toTypedArray())
+                } catch (e: Throwable) {
+                    callback.onWriteFailed(e.message ?: "Error al imprimir documento")
+                } finally {
+                    pdfDoc.close()
+                }
+            }
+        }
+        pm.print(jobName, adapter, android.print.PrintAttributes.Builder().build())
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         searchDebounceJob?.cancel()
@@ -691,13 +815,13 @@ internal class OfficeResultsAdapter(
             )
         }
         val badge = TextView(parent.context).apply {
-            setTextColor(0xFF38BDF8.toInt())
+            setTextColor(FloatingPalette.ACCENT)
             textSize = 11.5f
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             setPadding(0, 0, (10 * d).toInt(), 0)
         }
         val snippet = TextView(parent.context).apply {
-            setTextColor(0xFFE6EDF3.toInt())
+            setTextColor(FloatingPalette.TEXT_PRIMARY)
             textSize = 13f
             maxLines = 2
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)

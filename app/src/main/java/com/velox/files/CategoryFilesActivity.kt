@@ -303,8 +303,8 @@ class CategoryFilesActivity : AppCompatActivity() {
         finish()
     }
 
-    private fun confirmDeleteSelected() {
-        val targets = selectedPaths.toList()
+    private fun confirmDeleteSelected(overrideTargets: List<String>? = null) {
+        val targets = overrideTargets ?: selectedPaths.toList()
         if (targets.isEmpty()) return
         val useTrash = VeloxPrefs.useTrash(this)
         FloatingMenuKit.showFloatingConfirm(
@@ -316,8 +316,8 @@ class CategoryFilesActivity : AppCompatActivity() {
         ) {
             loadingBar.visibility = View.VISIBLE
             lifecycleScope.launch {
-                val ok = withContext(Dispatchers.IO) {
-                    if (useTrash) {
+                val (ok, goneSet) = withContext(Dispatchers.IO) {
+                    val count = if (useTrash) {
                         TrashManager.moveToTrash(targets)
                     } else {
                         val removed = targets.filter { VeloxNative.deleteEntry(it) }
@@ -326,11 +326,15 @@ class CategoryFilesActivity : AppCompatActivity() {
                         }
                         removed.size
                     }
+                    count to targets.filter { !File(it).exists() }.toHashSet()
                 }
                 loadingBar.visibility = View.GONE
-                val removedSet = targets.toHashSet()
-                allFiles.removeAll { it.path in removedSet && !File(it.path).exists() }
-                selectedPaths.clear()
+                allFiles.removeAll { it.path in goneSet }
+                if (overrideTargets == null) {
+                    selectedPaths.clear()
+                } else {
+                    selectedPaths.removeAll(goneSet)
+                }
                 updateSelectionUi()
                 applyFilterAndSort()
                 Toast.makeText(
@@ -364,9 +368,7 @@ class CategoryFilesActivity : AppCompatActivity() {
                 1 -> returnFolderToMain(item.parent)
                 2 -> VeloxFileOpener.shareFiles(this, listOf(item.path))
                 3 -> {
-                    selectedPaths.clear()
-                    selectedPaths.add(item.path)
-                    confirmDeleteSelected()
+                    confirmDeleteSelected(overrideTargets = listOf(item.path))
                 }
             }
         }
@@ -400,7 +402,7 @@ class CategoryFilesActivity : AppCompatActivity() {
             }
             bgPaint.color = if (isSelectedBadge) FloatingPalette.ACCENT else FloatingPalette.CHIP_BG
             canvas.drawRoundRect(rect, r, r, bgPaint)
-            val tint = if (isSelectedBadge) 0xFF04131D.toInt() else VeloxFileOpener.categoryTint(category)
+            val tint = if (isSelectedBadge) FloatingPalette.ON_ACCENT else VeloxFileOpener.categoryTint(category)
             drawer.draw(canvas, rect, category, isDir = false, iconTint = tint)
         }
     }

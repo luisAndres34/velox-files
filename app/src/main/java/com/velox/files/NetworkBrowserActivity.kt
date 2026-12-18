@@ -596,7 +596,7 @@ class NetworkBrowserActivity : AppCompatActivity() {
                 NetworkProtocol.entries.forEachIndexed { idx, p ->
                     val tv = protoBtns[idx]
                     val sel = p == proto
-                    tv.setTextColor(if (sel) 0xFF04131D.toInt() else FloatingPalette.TEXT_PRIMARY)
+                    tv.setTextColor(if (sel) FloatingPalette.ON_ACCENT else FloatingPalette.TEXT_PRIMARY)
                     tv.background = FloatingMenuKit.createCapsuleBackground(
                         this@NetworkBrowserActivity,
                         if (sel) FloatingPalette.ACCENT else FloatingPalette.CHIP_BG,
@@ -689,7 +689,7 @@ class NetworkBrowserActivity : AppCompatActivity() {
                 ).apply { bottomMargin = 8.dpPx() }
             }
             val badge = TextView(this@NetworkBrowserActivity).apply {
-                setTextColor(0xFF04131D.toInt())
+                setTextColor(FloatingPalette.ON_ACCENT)
                 textSize = 11f
                 typeface = Typeface.DEFAULT_BOLD
                 gravity = Gravity.CENTER

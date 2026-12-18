@@ -82,6 +82,17 @@ class TextViewerActivity : AppCompatActivity() {
     private var initialLineOneBased: Long = 0L
     private var selectedCharset: java.nio.charset.Charset = Charsets.UTF_8
     private var selectedCharsetLabel: String = "UTF-8"
+    private var originalEditContent: String = ""
+    private val undoStack = ArrayDeque<String>()
+    private val redoStack = ArrayDeque<String>()
+    private var undoTotalChars: Int = 0
+    private var suppressHistoryRecord = false
+    private var lastRecordedSnapshot: String = ""
+    private var lastHistoryRecordMs: Long = 0L
+    private var lastEditorLineCount: Int = 0
+    private lateinit var editorLineNumbersTv: TextView
+    private lateinit var undoEditBtn: FloatingDockButton
+    private lateinit var redoEditBtn: FloatingDockButton
 
     private var source: OpenedSource? = null
     private var docId: Long = 0L
@@ -103,9 +114,17 @@ class TextViewerActivity : AppCompatActivity() {
     private fun Int.dpPx(): Int = (this * dp).toInt()
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        FloatingPalette.applyTheme(this)
         FloatingMenuKit.enableVeloxEdgeToEdge(this)
         super.onCreate(savedInstanceState)
-        FloatingMenuKit.installViewerBackHandler(this)
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : androidx.activity.OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    handleBackRequest()
+                }
+            }
+        )
         source = UriOpener.openFromIntent(this, intent, EXTRA_PATH)
         if (source == null) {
             Toast.makeText(this, "No se pudo abrir el archivo", Toast.LENGTH_SHORT).show()
@@ -194,7 +213,21 @@ class TextViewerActivity : AppCompatActivity() {
             )
         )
 
-        // 1c. Full-screen direct inline text editor (no tiny popup!)
+        // 1c. Full-screen direct inline text editor with live line-numbers gutter + Undo/Redo
+        val editorRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(FloatingPalette.BG)
+        }
+        editorLineNumbersTv = TextView(this).apply {
+            text = "1"
+            setTextColor(FloatingPalette.TEXT_SECONDARY)
+            setBackgroundColor(FloatingPalette.SURFACE)
+            typeface = android.graphics.Typeface.MONOSPACE
+            setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            gravity = Gravity.TOP or Gravity.END
+            setPadding(8.dpPx(), 78.dpPx(), 8.dpPx(), 110.dpPx())
+            minWidth = 42.dpPx()
+        }
         inlineEditor = EditText(this).apply {
             setTextColor(FloatingPalette.TEXT_PRIMARY)
             setHintTextColor(FloatingPalette.TEXT_SECONDARY)
@@ -202,15 +235,47 @@ class TextViewerActivity : AppCompatActivity() {
             typeface = android.graphics.Typeface.MONOSPACE
             setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13.5f)
             gravity = Gravity.TOP or Gravity.START
-            setPadding(16.dpPx(), 78.dpPx(), 16.dpPx(), 110.dpPx())
+            setPadding(12.dpPx(), 78.dpPx(), 16.dpPx(), 110.dpPx())
             isVerticalScrollBarEnabled = false
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    val cur = s?.toString().orEmpty()
+                    updateEditorLineNumbers(cur)
+                    if (!suppressHistoryRecord && isInlineEditing && cur != lastRecordedSnapshot) {
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        val deltaLen = kotlin.math.abs(cur.length - lastRecordedSnapshot.length)
+                        // Group rapid typing bursts (600 ms window) and bound memory to ~4M chars (~8 MB)
+                        if (undoStack.isEmpty() || (now - lastHistoryRecordMs) >= 600L || deltaLen >= 8) {
+                            while ((undoStack.size >= 30 || undoTotalChars + lastRecordedSnapshot.length > 4_000_000) && undoStack.isNotEmpty()) {
+                                undoTotalChars -= undoStack.removeFirst().length
+                            }
+                            undoStack.addLast(lastRecordedSnapshot)
+                            undoTotalChars += lastRecordedSnapshot.length
+                            redoStack.clear()
+                            lastHistoryRecordMs = now
+                            lastRecordedSnapshot = cur
+                            updateUndoRedoButtons()
+                        }
+                    }
+                }
+            })
         }
+        editorRow.addView(
+            editorLineNumbersTv,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+        editorRow.addView(
+            inlineEditor,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
         inlineEditorScroll = android.widget.ScrollView(this).apply {
             visibility = View.GONE
             isFillViewport = true
             setBackgroundColor(FloatingPalette.BG)
             addView(
-                inlineEditor,
+                editorRow,
                 ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
@@ -253,7 +318,7 @@ class TextViewerActivity : AppCompatActivity() {
             this,
             title = source?.displayName ?: "Archivo",
             subtitle = "Abriendo…",
-            onBack = { FloatingMenuKit.finishViewer(this) }
+            onBack = { handleBackRequest() }
         ).apply {
             if (source?.path != null) {
                 addTrailingIcon(FloatingIcon.MORE) { showCharsetPickerDialog() }
@@ -347,62 +412,72 @@ class TextViewerActivity : AppCompatActivity() {
         val cancelEditBtn = TextView(this).apply {
             text = "Cancelar"
             setTextColor(FloatingPalette.TEXT_PRIMARY)
-            setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12.5f)
             typeface = android.graphics.Typeface.DEFAULT_BOLD
-            setPadding(16.dpPx(), 9.dpPx(), 16.dpPx(), 9.dpPx())
+            setPadding(12.dpPx(), 8.dpPx(), 12.dpPx(), 8.dpPx())
             background = FloatingMenuKit.createInteractivePillDrawable(
                 this@TextViewerActivity,
                 FloatingPalette.CHIP_BG,
                 android.graphics.Color.TRANSPARENT,
-                radiusDp = 18f,
+                radiusDp = 16f,
                 strokeDp = 0f
             )
-            setOnClickListener { exitDirectEdit(save = false) }
+            setOnClickListener { confirmDiscardOrExitEdit() }
+        }
+        undoEditBtn = FloatingDockButton(this, FloatingIcon.UNDO, "", FloatingPalette.TEXT_PRIMARY, compact = true).apply {
+            contentDescription = "Deshacer"
+            setOnClickListener { performEditorUndo() }
+        }
+        redoEditBtn = FloatingDockButton(this, FloatingIcon.REDO, "", FloatingPalette.TEXT_PRIMARY, compact = true).apply {
+            contentDescription = "Rehacer"
+            setOnClickListener { performEditorRedo() }
         }
         val replaceBtn = TextView(this).apply {
-            text = "Reemplazar"
+            text = "Reemp."
             setTextColor(FloatingPalette.ACCENT)
-            setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12.5f)
             typeface = android.graphics.Typeface.DEFAULT_BOLD
-            setPadding(12.dpPx(), 9.dpPx(), 12.dpPx(), 9.dpPx())
+            setPadding(10.dpPx(), 8.dpPx(), 10.dpPx(), 8.dpPx())
             background = FloatingMenuKit.createInteractivePillDrawable(
                 this@TextViewerActivity,
                 FloatingPalette.DOCK_ACTIVE_BG,
                 android.graphics.Color.TRANSPARENT,
-                radiusDp = 18f,
+                radiusDp = 16f,
                 strokeDp = 0f
             )
             setOnClickListener { showFindAndReplaceDialog() }
         }
         val saveEditBtn = TextView(this).apply {
             text = "Guardar"
-            setTextColor(0xFF04131D.toInt())
-            setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTextColor(if (FloatingPalette.isLightTheme) android.graphics.Color.WHITE else 0xFF04131D.toInt())
+            setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12.5f)
             typeface = android.graphics.Typeface.DEFAULT_BOLD
-            setPadding(18.dpPx(), 9.dpPx(), 18.dpPx(), 9.dpPx())
+            setPadding(14.dpPx(), 8.dpPx(), 14.dpPx(), 8.dpPx())
             background = FloatingMenuKit.createInteractivePillDrawable(
                 this@TextViewerActivity,
                 FloatingPalette.ACCENT,
                 android.graphics.Color.TRANSPARENT,
-                radiusDp = 18f,
+                radiusDp = 16f,
                 strokeDp = 0f
             )
             setOnClickListener { exitDirectEdit(save = true) }
         }
         editorActionBar.addView(cancelEditBtn)
+        editorActionBar.addView(undoEditBtn, LinearLayout.LayoutParams(34.dpPx(), 34.dpPx()).apply { marginStart = 4.dpPx() })
+        editorActionBar.addView(redoEditBtn, LinearLayout.LayoutParams(34.dpPx(), 34.dpPx()).apply { marginStart = 2.dpPx() })
         editorActionBar.addView(
             replaceBtn,
             LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { marginStart = 8.dpPx() }
+            ).apply { marginStart = 4.dpPx() }
         )
         editorActionBar.addView(
             saveEditBtn,
             LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { marginStart = 8.dpPx() }
+            ).apply { marginStart = 6.dpPx() }
         )
         root.addView(
             editorActionBar,
@@ -429,7 +504,8 @@ class TextViewerActivity : AppCompatActivity() {
             canvasView.setPadding(0, top + 62.dpPx(), 0, 0)
             canvasView.setBottomContentInset((bottom + 90.dpPx()).toFloat())
             markdownTextView.setPadding(18.dpPx(), top + 74.dpPx(), 18.dpPx(), bottom + 96.dpPx())
-            inlineEditor.setPadding(16.dpPx(), top + 74.dpPx(), 16.dpPx(), imeBottom + 84.dpPx())
+            editorLineNumbersTv.setPadding(8.dpPx(), top + 74.dpPx(), 8.dpPx(), imeBottom + 84.dpPx())
+            inlineEditor.setPadding(12.dpPx(), top + 74.dpPx(), 16.dpPx(), imeBottom + 84.dpPx())
             scrubberView.setPadding(0, top + 64.dpPx(), 0, bottom + 82.dpPx())
         }
     }
@@ -549,6 +625,16 @@ class TextViewerActivity : AppCompatActivity() {
         if (searchCapsule.visibility == View.VISIBLE) {
             closeSearch()
         } else {
+            // Switch from Markdown / Charset ScrollView to Canvas so Rust search highlights are visible
+            if (markdownPreviewActive || charsetReaderActive) {
+                markdownPreviewActive = false
+                charsetReaderActive = false
+                markdownScrollView.visibility = View.GONE
+                canvasView.visibility = View.VISIBLE
+                scrubberView.visibility = View.VISIBLE
+                mdDockBtn?.setLabel("MD")
+                mdDockBtn?.setActive(false)
+            }
             if (!chromeVisible) toggleChrome()
             searchDockBtn.setActive(true)
             searchCapsule.setFloatingVisible(true, animate = true, fromTop = true)
@@ -756,8 +842,19 @@ class TextViewerActivity : AppCompatActivity() {
                 Toast.makeText(this@TextViewerActivity, "No se pudo leer el archivo para editar", Toast.LENGTH_SHORT).show()
                 return@launch
             }
+            originalEditContent = content
+            lastRecordedSnapshot = content
+            lastHistoryRecordMs = android.os.SystemClock.elapsedRealtime()
+            lastEditorLineCount = 0
+            undoStack.clear()
+            redoStack.clear()
+            undoTotalChars = 0
             isInlineEditing = true
+            suppressHistoryRecord = true
             inlineEditor.setText(content)
+            suppressHistoryRecord = false
+            updateEditorLineNumbers(content)
+            updateUndoRedoButtons()
             canvasView.visibility = View.GONE
             markdownScrollView.visibility = View.GONE
             scrubberView.visibility = View.GONE
@@ -768,6 +865,85 @@ class TextViewerActivity : AppCompatActivity() {
             floatingTopBar.setSubtitle("Editando ($selectedCharsetLabel)…")
             inlineEditor.requestFocus()
         }
+    }
+
+    private fun handleBackRequest() {
+        if (isInlineEditing) {
+            confirmDiscardOrExitEdit()
+        } else {
+            FloatingMenuKit.finishViewer(this)
+        }
+    }
+
+    private fun confirmDiscardOrExitEdit() {
+        val current = inlineEditor.text?.toString().orEmpty()
+        if (current == originalEditContent) {
+            exitDirectEdit(save = false)
+            return
+        }
+        FloatingMenuKit.showFloatingConfirm(
+            context = this,
+            title = "¿Descartar cambios sin guardar?",
+            message = "Tienes modificaciones pendientes en ${source?.displayName ?: "este archivo"}.",
+            positiveLabel = "Descartar",
+            danger = true
+        ) {
+            exitDirectEdit(save = false)
+        }
+    }
+
+    private fun updateEditorLineNumbers(text: String) {
+        var lines = 1
+        for (i in 0 until text.length) {
+            if (text[i] == '\n') lines++
+        }
+        val capped = lines.coerceAtMost(20_000)
+        if (capped == lastEditorLineCount) return
+        lastEditorLineCount = capped
+        val sb = StringBuilder(capped * 4)
+        for (i in 1..capped) {
+            sb.append(i)
+            if (i < capped) sb.append('\n')
+        }
+        editorLineNumbersTv.text = sb.toString()
+    }
+
+    private fun updateUndoRedoButtons() {
+        undoEditBtn.alpha = if (undoStack.isNotEmpty()) 1f else 0.35f
+        redoEditBtn.alpha = if (redoStack.isNotEmpty()) 1f else 0.35f
+    }
+
+    private fun performEditorUndo() {
+        if (undoStack.isEmpty()) return
+        val cur = inlineEditor.text?.toString().orEmpty()
+        if (redoStack.size >= 30) redoStack.removeFirst()
+        redoStack.addLast(cur)
+        val prev = undoStack.removeLast()
+        undoTotalChars = (undoTotalChars - prev.length).coerceAtLeast(0)
+        suppressHistoryRecord = true
+        inlineEditor.setText(prev)
+        inlineEditor.setSelection(prev.length)
+        suppressHistoryRecord = false
+        lastRecordedSnapshot = prev
+        lastHistoryRecordMs = android.os.SystemClock.elapsedRealtime()
+        updateEditorLineNumbers(prev)
+        updateUndoRedoButtons()
+    }
+
+    private fun performEditorRedo() {
+        if (redoStack.isEmpty()) return
+        val cur = inlineEditor.text?.toString().orEmpty()
+        undoStack.addLast(cur)
+        undoTotalChars += cur.length
+        val next = redoStack.removeLast()
+        suppressHistoryRecord = true
+        inlineEditor.setText(next)
+        inlineEditor.setSelection(next.length)
+        suppressHistoryRecord = false
+        lastRecordedSnapshot = next
+        lastHistoryRecordMs = android.os.SystemClock.elapsedRealtime()
+        updateEditorLineNumbers(next)
+        updateUndoRedoButtons()
     }
 
     private fun showCharsetPickerDialog() {
@@ -925,7 +1101,7 @@ class TextViewerActivity : AppCompatActivity() {
             inlineEditorScroll.visibility = View.GONE
             editorActionBar.visibility = View.GONE
             floatingDock.visibility = View.VISIBLE
-            if (markdownPreviewActive) {
+            if (markdownPreviewActive || charsetReaderActive) {
                 markdownScrollView.visibility = View.VISIBLE
             } else {
                 canvasView.visibility = View.VISIBLE
@@ -939,22 +1115,25 @@ class TextViewerActivity : AppCompatActivity() {
         val charset = selectedCharset
         lifecycleScope.launch {
             val ok = withContext(Dispatchers.IO) {
+                var tmp: java.io.File? = null
                 try {
                     val target = java.io.File(path)
-                    val tmp = java.io.File(target.parentFile ?: cacheDir, ".${target.name}.velox_tmp_${System.currentTimeMillis()}")
-                    java.io.FileOutputStream(tmp).use { fos ->
+                    val t = java.io.File(target.parentFile ?: cacheDir, ".${target.name}.velox_tmp_${System.currentTimeMillis()}")
+                    tmp = t
+                    java.io.FileOutputStream(t).use { fos ->
                         fos.write(updated.toByteArray(charset))
                         fos.flush()
                         fos.fd.sync()
                     }
-                    if (!tmp.renameTo(target)) {
-                        tmp.copyTo(target, overwrite = true)
-                        tmp.delete()
+                    if (!t.renameTo(target)) {
+                        t.copyTo(target, overwrite = true)
                     }
                     VeloxNative.indexUpsertPath(path)
                     true
                 } catch (_: Throwable) {
                     false
+                } finally {
+                    runCatching { tmp?.let { if (it.exists()) it.delete() } }
                 }
             }
             if (ok) {

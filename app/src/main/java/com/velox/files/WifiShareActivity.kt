@@ -268,7 +268,7 @@ class WifiShareActivity : AppCompatActivity() {
         // 3. Primary Action Button
         toggleBtn = TextView(this).apply {
             text = "Iniciar servidor Wi-Fi"
-            setTextColor(0xFF04131D.toInt())
+            setTextColor(FloatingPalette.ON_ACCENT)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
@@ -392,7 +392,7 @@ class WifiShareActivity : AppCompatActivity() {
             pinBadge.visibility = View.GONE
             statsText.text = "Conecta tu PC y teléfono al mismo Wi-Fi y escanea el QR o abre la dirección en tu navegador."
             toggleBtn.text = "Iniciar servidor Wi-Fi"
-            toggleBtn.setTextColor(0xFF04131D.toInt())
+            toggleBtn.setTextColor(FloatingPalette.ON_ACCENT)
             toggleBtn.background = FloatingMenuKit.createInteractivePillDrawable(
                 this,
                 FloatingPalette.ACCENT,

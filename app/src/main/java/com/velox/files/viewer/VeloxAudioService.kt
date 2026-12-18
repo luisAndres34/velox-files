@@ -132,8 +132,12 @@ class VeloxAudioService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         ensureChannel()
-        when (intent?.action) {
+        when (intent.action) {
             ACTION_STOP -> {
                 releasePlayer()
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -150,11 +154,11 @@ class VeloxAudioService : Service() {
                     }
                     postNotification(mp.isPlaying)
                 }
-                return START_STICKY
+                return START_NOT_STICKY
             }
             ACTION_SYNC_NOTIF -> {
                 activePlayer?.let { mp -> postNotification(runCatching { mp.isPlaying }.getOrDefault(false)) }
-                return START_STICKY
+                return START_NOT_STICKY
             }
             ACTION_PLAY_PATH -> {
                 val path = intent.getStringExtra(EXTRA_PATH)
@@ -172,7 +176,7 @@ class VeloxAudioService : Service() {
                 startPlaybackAsync(path, uriStr, seekMs, speed)
             }
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     private fun requestFocus() {
@@ -340,6 +344,7 @@ class VeloxAudioService : Service() {
             .setOngoing(isPlaying)
             .setOnlyAlertOnce(true)
             .setContentIntent(contentPi)
+            .setDeleteIntent(stopPi)
             .addAction(0, if (isPlaying) "Pausar" else "Reanudar", togglePi)
             .addAction(0, "Detener", stopPi)
             .build()

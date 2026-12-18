@@ -104,6 +104,7 @@ class PdfViewerActivity : AppCompatActivity() {
     private fun Int.dpPx(): Int = (this * dp).toInt()
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        FloatingPalette.applyTheme(this)
         FloatingMenuKit.enableVeloxEdgeToEdge(this)
         super.onCreate(savedInstanceState)
         FloatingMenuKit.installViewerBackHandler(this)
@@ -115,6 +116,73 @@ class PdfViewerActivity : AppCompatActivity() {
         }
         buildUi()
         openDocument(password = "")
+    }
+
+    private fun printCurrentPdf() {
+        val src = source ?: return
+        val jobName = src.displayName.ifEmpty { "Velox_PDF" }
+        val pm = getSystemService(android.content.Context.PRINT_SERVICE) as? android.print.PrintManager
+        if (pm == null) {
+            Toast.makeText(this, "Servicio de impresión no disponible", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val adapter = object : android.print.PrintDocumentAdapter() {
+            override fun onLayout(
+                oldAttributes: android.print.PrintAttributes?,
+                newAttributes: android.print.PrintAttributes,
+                cancellationSignal: android.os.CancellationSignal?,
+                callback: LayoutResultCallback,
+                extras: Bundle?
+            ) {
+                if (cancellationSignal?.isCanceled == true) {
+                    callback.onLayoutCancelled()
+                    return
+                }
+                val info = android.print.PrintDocumentInfo.Builder(jobName)
+                    .setContentType(android.print.PrintDocumentInfo.CONTENT_TYPE_DOCUMENT)
+                    .setPageCount(if (pageCount > 0) pageCount else android.print.PrintDocumentInfo.PAGE_COUNT_UNKNOWN)
+                    .build()
+                callback.onLayoutFinished(info, true)
+            }
+
+            override fun onWrite(
+                pages: Array<out android.print.PageRange>,
+                destination: android.os.ParcelFileDescriptor,
+                cancellationSignal: android.os.CancellationSignal?,
+                callback: WriteResultCallback
+            ) {
+                try {
+                    val inpStream = when {
+                        src.path != null -> java.io.FileInputStream(src.path)
+                        src.uri != null -> contentResolver.openInputStream(src.uri)
+                        else -> null
+                    }
+                    if (inpStream == null) {
+                        callback.onWriteFailed("No se pudo leer el archivo PDF")
+                        return
+                    }
+                    inpStream.use { inp ->
+                        java.io.FileOutputStream(destination.fileDescriptor).use { out ->
+                            val buf = ByteArray(64 * 1024)
+                            while (true) {
+                                if (cancellationSignal?.isCanceled == true) {
+                                    callback.onWriteCancelled()
+                                    return
+                                }
+                                val n = inp.read(buf)
+                                if (n < 0) break
+                                if (n > 0) out.write(buf, 0, n)
+                            }
+                            out.flush()
+                        }
+                    }
+                    callback.onWriteFinished(arrayOf(android.print.PageRange.ALL_PAGES))
+                } catch (e: Throwable) {
+                    callback.onWriteFailed(e.message ?: "Error al imprimir PDF")
+                }
+            }
+        }
+        pm.print(jobName, adapter, android.print.PrintAttributes.Builder().build())
     }
 
     override fun onDestroy() {
@@ -132,7 +200,7 @@ class PdfViewerActivity : AppCompatActivity() {
 
     private fun buildUi() {
         val root = FrameLayout(this).apply {
-            setBackgroundColor(0xFF0A0D12.toInt())
+            setBackgroundColor(FloatingPalette.BG)
         }
 
         // 1. Edge-to-Edge Continuous 2D PDF Viewport + Scrubber
@@ -185,6 +253,7 @@ class PdfViewerActivity : AppCompatActivity() {
             onBack = { FloatingMenuKit.finishViewer(this) }
         ).apply {
             setOnClickListener { if (pageCount > 1) showJumpPageDialog() }
+            addTrailingIcon(FloatingIcon.PRINT) { printCurrentPdf() }
             addTrailingIcon(FloatingIcon.SHARE) { showExportPagePngMenu() }
             addTrailingIcon(FloatingIcon.LIST) { showOutlinesDialog() }
         }
@@ -309,7 +378,7 @@ class PdfViewerActivity : AppCompatActivity() {
         fun addSelPillBtn(label: String, accent: Boolean = false, onClick: () -> Unit) {
             selectionActionPill.addView(TextView(this).apply {
                 text = label
-                setTextColor(if (accent) 0xFF04131D.toInt() else FloatingPalette.TEXT_PRIMARY)
+                setTextColor(if (accent) FloatingPalette.ON_ACCENT else FloatingPalette.TEXT_PRIMARY)
                 textSize = 12.5f
                 typeface = Typeface.DEFAULT_BOLD
                 setPadding(12.dpPx(), 6.dpPx(), 12.dpPx(), 6.dpPx())
@@ -500,8 +569,10 @@ class PdfViewerActivity : AppCompatActivity() {
     }
 
     private fun openNativeRendererWithGeometry(src: OpenedSource): OpenResult {
+        var rendererPfd: ParcelFileDescriptor? = null
+        var renderer: PdfRenderer? = null
         return try {
-            val rendererPfd = when {
+            rendererPfd = when {
                 src.pfd != null -> src.pfd.dup()
                 src.stagedToken > 0L -> {
                     val p = VeloxNative.getStagedBackingPath(src.stagedToken) ?: return OpenResult.Failed
@@ -509,24 +580,32 @@ class PdfViewerActivity : AppCompatActivity() {
                 }
                 else -> return OpenResult.Failed
             }
-            val renderer = PdfRenderer(rendererPfd)
-            nativeRenderer = renderer
+            renderer = PdfRenderer(rendererPfd)
             val count = renderer.pageCount
-            if (count <= 0) return OpenResult.Failed
+            if (count <= 0) {
+                runCatching { renderer.close() }
+                return OpenResult.Failed
+            }
             val geom = FloatArray(count * 3)
             var curY = 0f
             for (i in 0 until count) {
-                val p = renderer.openPage(i)
-                val pw = p.width.toFloat().coerceAtLeast(1f)
-                val ph = p.height.toFloat().coerceAtLeast(1f)
-                p.close()
-                geom[i * 3] = pw
-                geom[i * 3 + 1] = ph
-                geom[i * 3 + 2] = curY
-                curY += ph + if (i + 1 < count) 12f else 0f
+                renderer.openPage(i).use { p ->
+                    val pw = p.width.toFloat().coerceAtLeast(1f)
+                    val ph = p.height.toFloat().coerceAtLeast(1f)
+                    geom[i * 3] = pw
+                    geom[i * 3 + 1] = ph
+                    geom[i * 3 + 2] = curY
+                    curY += ph + if (i + 1 < count) 12f else 0f
+                }
             }
+            nativeRenderer = renderer
             OpenResult.Ready(count, geom)
         } catch (_: Exception) {
+            if (renderer != null) {
+                runCatching { renderer.close() }
+            } else {
+                runCatching { rendererPfd?.close() }
+            }
             OpenResult.Failed
         }
     }
@@ -561,14 +640,15 @@ class PdfViewerActivity : AppCompatActivity() {
                 }
                 val nr = nativeRenderer ?: return null
                 return synchronized(nr) {
-                    val page = nr.openPage(pageIndex)
-                    val h = ((page.height.toFloat() / page.width.coerceAtLeast(1)) * targetWidthPx)
-                        .toInt().coerceAtLeast(64)
-                    val bmp = Bitmap.createBitmap(targetWidthPx, h, Bitmap.Config.ARGB_8888)
-                    bmp.eraseColor(0xFFFFFFFF.toInt())
-                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                    page.close()
-                    bmp
+                    nr.openPage(pageIndex).use { page ->
+                        val w = targetWidthPx.coerceIn(64, 2560)
+                        val h = ((page.height.toFloat() / page.width.coerceAtLeast(1)) * w)
+                            .toInt().coerceIn(64, 4096)
+                        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                        bmp.eraseColor(0xFFFFFFFF.toInt())
+                        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        bmp
+                    }
                 }
             }
 
@@ -605,16 +685,18 @@ class PdfViewerActivity : AppCompatActivity() {
                 }
                 val nr = nativeRenderer ?: return null
                 return synchronized(nr) {
-                    val page = nr.openPage(pageIndex)
-                    val bmp = Bitmap.createBitmap(viewportW, viewportH, Bitmap.Config.ARGB_8888)
-                    bmp.eraseColor(0xFFFFFFFF.toInt())
-                    val m = Matrix().apply {
-                        setScale(scalePxPerPt, scalePxPerPt)
-                        postTranslate(-viewportX, -viewportY)
+                    nr.openPage(pageIndex).use { page ->
+                        val w = viewportW.coerceIn(16, 4096)
+                        val h = viewportH.coerceIn(16, 4096)
+                        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                        bmp.eraseColor(0xFFFFFFFF.toInt())
+                        val m = Matrix().apply {
+                            setScale(scalePxPerPt, scalePxPerPt)
+                            postTranslate(-viewportX, -viewportY)
+                        }
+                        page.render(bmp, null, m, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        bmp
                     }
-                    page.render(bmp, null, m, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                    page.close()
-                    bmp
                 }
             }
 
@@ -1123,12 +1205,12 @@ class PdfViewerActivity : AppCompatActivity() {
                 )
             }
             val pageTv = TextView(parent.context).apply {
-                setTextColor(0xFF38BDF8.toInt())
+                setTextColor(FloatingPalette.ACCENT)
                 textSize = 11.5f
                 typeface = Typeface.DEFAULT_BOLD
             }
             val snippetTv = TextView(parent.context).apply {
-                setTextColor(0xFFE6EDF3.toInt())
+                setTextColor(FloatingPalette.TEXT_PRIMARY)
                 textSize = 13f
                 maxLines = 2
             }
@@ -1142,7 +1224,7 @@ class PdfViewerActivity : AppCompatActivity() {
             holder.pageTv.text = "Página ${item.pageIndex + 1}"
             holder.snippetTv.text = item.snippet
             holder.container.setBackgroundColor(
-                if (item.hitIndex == currentHitIdx) 0xFF1C3144.toInt() else 0x00000000
+                if (item.hitIndex == currentHitIdx) FloatingPalette.SELECTED_BG else 0x00000000
             )
             holder.container.setOnClickListener { onClickHit(item.hitIndex) }
         }

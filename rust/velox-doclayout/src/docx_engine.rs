@@ -1211,30 +1211,71 @@ impl<'a> LayoutBuilder<'a> {
                     let mut pen_x = mc.x + pad_x;
                     let baseline_y = cy + line.ascent_pt;
                     for seg in line.segments {
-                        if let LineSeg::Text {
-                            text,
-                            style,
-                            font_bytes,
-                            width,
-                        } = seg
-                        {
-                            self.cur_ops.push(build_text_run_op(
-                                pen_x,
-                                baseline_y,
+                        match seg {
+                            LineSeg::Text {
                                 text,
-                                &font_bytes,
-                                style.font_size_pt,
-                                style.underline,
-                                style.strike,
-                                style.argb,
-                                [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-                                Some((
-                                    &mut self.cur_text,
-                                    baseline_y - style.font_size_pt * 0.85,
-                                    baseline_y + style.font_size_pt * 0.25,
-                                )),
-                            ));
-                            pen_x += width;
+                                style,
+                                font_bytes,
+                                width,
+                            } => {
+                                self.cur_ops.push(build_text_run_op(
+                                    pen_x,
+                                    baseline_y,
+                                    text,
+                                    &font_bytes,
+                                    style.font_size_pt,
+                                    style.underline,
+                                    style.strike,
+                                    style.argb,
+                                    [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                                    Some((
+                                        &mut self.cur_text,
+                                        baseline_y - style.font_size_pt * 0.85,
+                                        baseline_y + style.font_size_pt * 0.25,
+                                    )),
+                                ));
+                                pen_x += width;
+                            }
+                            LineSeg::Image { asset, w, h } => {
+                                let iy = cy + (line.height_pt - h).max(0.0) * 0.5;
+                                match asset {
+                                    ImageAsset::Raster(image) => {
+                                        self.cur_ops.push(DrawOp::RasterImage {
+                                            x: pen_x,
+                                            y: iy,
+                                            w,
+                                            h,
+                                            image,
+                                            crop: [0.0; 4],
+                                            rotation_deg: 0.0,
+                                            flip_h: false,
+                                            flip_v: false,
+                                        });
+                                    }
+                                    ImageAsset::Svg(parsed) => {
+                                        self.cur_ops.push(DrawOp::Svg {
+                                            x: pen_x,
+                                            y: iy,
+                                            w,
+                                            h,
+                                            parsed,
+                                        });
+                                    }
+                                }
+                                pen_x += w + 4.0;
+                            }
+                            LineSeg::HorizontalRule { w } => {
+                                let ry = cy + line.height_pt * 0.5;
+                                self.cur_ops.push(DrawOp::Line {
+                                    x0: mc.x + pad_x,
+                                    y0: ry,
+                                    x1: mc.x + pad_x + w,
+                                    y1: ry,
+                                    argb: 0xFFCBD5E1,
+                                    width_pt: 0.9,
+                                    dashed: false,
+                                });
+                            }
                         }
                     }
                     self.cur_text.push_space_if_needed();

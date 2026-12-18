@@ -255,7 +255,7 @@ class AppManagerActivity : AppCompatActivity() {
             val active = id == filterScope
             filterRow.addView(TextView(this).apply {
                 text = label
-                setTextColor(if (active) 0xFF04131D.toInt() else FloatingPalette.TEXT_PRIMARY)
+                setTextColor(if (active) FloatingPalette.ON_ACCENT else FloatingPalette.TEXT_PRIMARY)
                 textSize = 12.5f
                 typeface = if (active) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
                 setPadding(13.dpPx(), 7.dpPx(), 13.dpPx(), 7.dpPx())

@@ -1,6 +1,6 @@
 HSPLcom/velox/files/VeloxApplication;->onCreate()V
 HSPLcom/velox/files/MainActivity;->onCreate(Landroid/os/Bundle;)V
-HSPLcom/velox/files/MainActivity;->openDirectory(Ljava/lang/String;Z)V
+HSPLcom/velox/files/MainActivity;->openDirectory(Ljava/lang/String;ZII)V
 HSPLcom/velox/files/nativecore/VeloxNative;-><clinit>()V
 HSPLcom/velox/files/nativecore/VeloxNative;->initEngine(Ljava/lang/String;Ljava/lang/String;)Z
 HSPLcom/velox/files/nativecore/VeloxNative;->openDirectory(Ljava/lang/String;IZZZ)J
@@ -76,3 +76,5 @@ Lcom/velox/files/viewer/MediaPlayerActivity;
 Lcom/velox/files/viewer/VeloxAudioService;
 Lcom/velox/files/util/VeloxVaultManager;
 Lcom/velox/files/util/PrivilegedAccessHelper;
+Lcom/velox/files/DashboardActivity;
+Lcom/velox/files/util/VeloxIndexWorker;

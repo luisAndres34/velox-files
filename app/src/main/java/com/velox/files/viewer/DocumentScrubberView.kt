@@ -33,21 +33,21 @@ class DocumentScrubberView(context: Context) : View(context) {
     private val verticalPad = 14f * density
 
     private val thumbPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF38BDF8.toInt()
+        color = com.velox.files.ui.FloatingPalette.ACCENT
     }
     private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0x338B949E
+        color = (com.velox.files.ui.FloatingPalette.TEXT_SECONDARY and 0x00FFFFFF) or 0x33000000
     }
     private val bubbleBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xEE161B22.toInt()
+        color = com.velox.files.ui.FloatingPalette.DOCK_ELEVATED
     }
     private val bubbleBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF38BDF8.toInt()
+        color = com.velox.files.ui.FloatingPalette.ACCENT
         style = Paint.Style.STROKE
         strokeWidth = 1.2f * density
     }
     private val bubbleTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFFF0F6FC.toInt()
+        color = com.velox.files.ui.FloatingPalette.TEXT_PRIMARY
         textSize = TypedValue.applyDimension(
             TypedValue.COMPLEX_UNIT_SP,
             12.5f,

@@ -238,8 +238,8 @@ class TrashActivity : AppCompatActivity() {
         }
     }
 
-    private fun deleteSelectedPermanently() {
-        val targets = entries.filter { it.id in selectedIds }
+    private fun deleteSelectedPermanently(overrideTargets: List<TrashEntry>? = null) {
+        val targets = overrideTargets ?: entries.filter { it.id in selectedIds }
         if (targets.isEmpty()) return
         FloatingMenuKit.showFloatingConfirm(
             context = this,
@@ -252,7 +252,11 @@ class TrashActivity : AppCompatActivity() {
             lifecycleScope.launch {
                 val count = withContext(Dispatchers.IO) { TrashManager.deletePermanently(targets) }
                 loadingBar.visibility = View.GONE
-                selectedIds.clear()
+                if (overrideTargets == null) {
+                    selectedIds.clear()
+                } else {
+                    targets.forEach { selectedIds.remove(it.id) }
+                }
                 Toast.makeText(this@TrashActivity, "Eliminados $count elemento(s)", Toast.LENGTH_SHORT).show()
                 reloadEntries()
             }
@@ -293,9 +297,7 @@ class TrashActivity : AppCompatActivity() {
             when (which) {
                 0 -> restoreEntries(listOf(entry))
                 1 -> {
-                    selectedIds.clear()
-                    selectedIds.add(entry.id)
-                    deleteSelectedPermanently()
+                    deleteSelectedPermanently(overrideTargets = listOf(entry))
                 }
             }
         }
@@ -314,7 +316,7 @@ class TrashActivity : AppCompatActivity() {
             bgPaint.color = if (isSelectedBadge) FloatingPalette.ACCENT else FloatingPalette.CHIP_BG
             val r = 11f * dp
             canvas.drawRoundRect(rect, r, r, bgPaint)
-            val tint = if (isSelectedBadge) 0xFF04131D.toInt() else FloatingPalette.ACCENT
+            val tint = if (isSelectedBadge) FloatingPalette.ON_ACCENT else FloatingPalette.ACCENT
             drawer.draw(canvas, rect, category, isDir, tint)
         }
     }
@@ -356,6 +358,7 @@ class TrashActivity : AppCompatActivity() {
             metaText.setTextColor(FloatingPalette.TEXT_SECONDARY)
             metaText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             metaText.maxLines = 1
+            metaText.ellipsize = TextUtils.TruncateAt.END
 
             col.addView(nameText)
             col.addView(originText)

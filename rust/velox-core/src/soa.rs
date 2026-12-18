@@ -831,12 +831,26 @@ impl DirectorySnapshot {
                         files.push(id);
                     }
                 }
+                let name_arena = &self.name_arena;
+                let name_offs = &self.name_offsets;
+                let name_lens = &self.name_lengths;
+                let cmp_name = |a: &u32, b: &u32| {
+                    let ia = *a as usize;
+                    let ib = *b as usize;
+                    let sa = &name_arena[name_offs[ia] as usize..name_offs[ia] as usize + name_lens[ia] as usize];
+                    let sb = &name_arena[name_offs[ib] as usize..name_offs[ib] as usize + name_lens[ib] as usize];
+                    cmp_ascii_ignore_case(sa, sb)
+                };
                 if sort_mode == SortMode::Size {
+                    dirs.sort_unstable_by(cmp_name);
+                    files.sort_unstable_by(cmp_name);
                     radsort::sort_by_key(&mut files, |&id| {
                         let v = sizes[id as usize];
                         if descending { u64::MAX - v } else { v }
                     });
                 } else {
+                    dirs.sort_unstable_by(cmp_name);
+                    files.sort_unstable_by(cmp_name);
                     radsort::sort_by_key(&mut dirs, |&id| {
                         let k = (mtimes[id as usize] as u64) ^ (1u64 << 63);
                         if descending { u64::MAX - k } else { k }

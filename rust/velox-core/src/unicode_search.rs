@@ -151,7 +151,11 @@ pub fn is_whole_word_bytes(data: &[u8], start: usize, end: usize) -> bool {
     let left_ok = if start == 0 {
         true
     } else {
-        let lo = start.saturating_sub(4);
+        // Walk back to the leading byte of the UTF-8 character immediately preceding `start`
+        let mut lo = start - 1;
+        while lo > 0 && (start - lo) < 4 && (data[lo] & 0xC0) == 0x80 {
+            lo -= 1;
+        }
         std::str::from_utf8(&data[lo..start])
             .ok()
             .and_then(|s| s.chars().next_back())
@@ -164,7 +168,20 @@ pub fn is_whole_word_bytes(data: &[u8], start: usize, end: usize) -> bool {
     if end >= data.len() {
         true
     } else {
-        let hi = (end + 4).min(data.len());
+        // Determine exact byte length of the UTF-8 character starting at `end`
+        let lead = data[end];
+        let char_len = if lead < 0x80 {
+            1
+        } else if lead & 0xE0 == 0xC0 {
+            2
+        } else if lead & 0xF0 == 0xE0 {
+            3
+        } else if lead & 0xF8 == 0xF0 {
+            4
+        } else {
+            1
+        };
+        let hi = (end + char_len).min(data.len());
         std::str::from_utf8(&data[end..hi])
             .ok()
             .and_then(|s| s.chars().next())

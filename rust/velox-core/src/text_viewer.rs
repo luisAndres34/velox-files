@@ -327,7 +327,31 @@ impl MappedDocument {
                 slice = &slice[..slice.len() - 1];
             }
             let clamped = if slice.len() > effective_cap {
-                &slice[..effective_cap]
+                let mut end = effective_cap;
+                // Avoid slicing in the middle of a multi-byte UTF-8 sequence (which would cause
+                // `from_utf8` to fail and misdecode the entire line as Windows-1252).
+                let mut start_of_last = end;
+                while start_of_last > 0 && (slice[start_of_last - 1] & 0xC0) == 0x80 {
+                    start_of_last -= 1;
+                }
+                if start_of_last > 0 {
+                    let lead = slice[start_of_last - 1];
+                    let expected_len = if lead < 0x80 {
+                        1
+                    } else if lead & 0xE0 == 0xC0 {
+                        2
+                    } else if lead & 0xF0 == 0xE0 {
+                        3
+                    } else if lead & 0xF8 == 0xF0 {
+                        4
+                    } else {
+                        1
+                    };
+                    if (start_of_last - 1) + expected_len > end {
+                        end = start_of_last - 1;
+                    }
+                }
+                &slice[..end]
             } else {
                 slice
             };
@@ -705,6 +729,9 @@ fn search_chunk_fast_literal<F: Fn() -> bool>(
     let mut hits = Vec::new();
     let mut cur_line = base_line;
     let mut cur_line_start = 0usize;
+    let mut last_u16_line = u64::MAX;
+    let mut last_u16_byte = 0usize;
+    let mut last_u16_col = 0u32;
     let mut iter_count = 0usize;
 
     for pos in finder.find_iter(slice) {
@@ -717,7 +744,18 @@ fn search_chunk_fast_literal<F: Fn() -> bool>(
             continue;
         }
         advance_line_cursor(slice, pos, &mut cur_line, &mut cur_line_start);
-        let (c0, c1) = utf16_col_span(&slice[cur_line_start..], pos - cur_line_start, end - cur_line_start);
+        let line_slice = &slice[cur_line_start..];
+        let rel_s = pos - cur_line_start;
+        let rel_e = end - cur_line_start;
+        let (c0, c1) = utf16_col_span_incremental(
+            line_slice,
+            cur_line,
+            rel_s,
+            rel_e,
+            &mut last_u16_line,
+            &mut last_u16_byte,
+            &mut last_u16_col,
+        );
         hits.push(TextSearchHit {
             byte_offset: (chunk_global_offset + pos) as u64,
             match_byte_len: needle.len() as u32,
@@ -796,6 +834,9 @@ fn search_chunk_regex<F: Fn() -> bool>(
     let mut hits = Vec::new();
     let mut cur_line = base_line;
     let mut cur_line_start = 0usize;
+    let mut last_u16_line = u64::MAX;
+    let mut last_u16_byte = 0usize;
+    let mut last_u16_col = 0u32;
     let mut iter_count = 0usize;
 
     for m in re.find_iter(slice) {
@@ -809,7 +850,18 @@ fn search_chunk_regex<F: Fn() -> bool>(
         let pos = m.start();
         let end = m.end();
         advance_line_cursor(slice, pos, &mut cur_line, &mut cur_line_start);
-        let (c0, c1) = utf16_col_span(&slice[cur_line_start..], pos - cur_line_start, end - cur_line_start);
+        let line_slice = &slice[cur_line_start..];
+        let rel_s = pos - cur_line_start;
+        let rel_e = end - cur_line_start;
+        let (c0, c1) = utf16_col_span_incremental(
+            line_slice,
+            cur_line,
+            rel_s,
+            rel_e,
+            &mut last_u16_line,
+            &mut last_u16_byte,
+            &mut last_u16_col,
+        );
         hits.push(TextSearchHit {
             byte_offset: (chunk_global_offset + pos) as u64,
             match_byte_len: (end - pos) as u32,
@@ -915,6 +967,38 @@ fn search_chunk_unicode<F: Fn() -> bool>(
                     }
                     let win_slice = &raw_line[win_start..win_end];
                     let line_str = String::from_utf8_lossy(win_slice);
+                    // Map byte offsets in `line_str` back to raw byte offsets in `win_slice`
+                    // when lossy replacement (1 invalid byte -> 3-byte U+FFFD) occurred.
+                    let lossy_to_raw: Option<Vec<usize>> = match &line_str {
+                        std::borrow::Cow::Borrowed(_) => None,
+                        std::borrow::Cow::Owned(owned) => {
+                            let mut map = Vec::with_capacity(owned.len() + 1);
+                            let mut raw_off = 0usize;
+                            for chunk in win_slice.utf8_chunks() {
+                                let v_len = chunk.valid().len();
+                                for i in 0..v_len {
+                                    map.push(raw_off + i);
+                                }
+                                raw_off += v_len;
+                                let inv_len = chunk.invalid().len();
+                                if inv_len > 0 {
+                                    // `from_utf8_lossy` replaces each invalid chunk with 3-byte U+FFFD
+                                    map.push(raw_off);
+                                    map.push(raw_off);
+                                    map.push(raw_off);
+                                    raw_off += inv_len;
+                                }
+                            }
+                            map.push(raw_off);
+                            Some(map)
+                        }
+                    };
+                    let map_to_raw = |lossy_off: usize| -> usize {
+                        match &lossy_to_raw {
+                            None => lossy_off.min(win_slice.len()),
+                            Some(m) => m.get(lossy_off).copied().unwrap_or(win_slice.len()),
+                        }
+                    };
                     let (norm_line, byte_map) =
                         normalize_with_byte_map(&line_str, case_sensitive, ignore_accents);
                     let norm_bytes = norm_line.as_bytes();
@@ -926,8 +1010,8 @@ fn search_chunk_unicode<F: Fn() -> bool>(
                         let n_start = search_from + rel;
                         let n_end = n_start + norm_needle.len();
                         if !whole_word || is_whole_word_match(&norm_line, n_start, n_end) {
-                            let orig_start = win_start + byte_map[n_start];
-                            let orig_end = win_start + byte_map[n_end];
+                            let orig_start = (win_start + map_to_raw(byte_map[n_start])).min(raw_line.len());
+                            let orig_end = (win_start + map_to_raw(byte_map[n_end])).clamp(orig_start, raw_line.len());
                             // Deduplicate hits that fall inside the overlap zone with the previous window
                             if orig_start >= prev_emitted_end {
                                 if orig_start > prefix_utf16_byte {
@@ -939,7 +1023,7 @@ fn search_chunk_unicode<F: Fn() -> bool>(
                                     prefix_utf16_byte = orig_start;
                                 }
                                 let match_u16 = String::from_utf8_lossy(
-                                    &raw_line[orig_start..orig_end.min(raw_line.len())],
+                                    &raw_line[orig_start..orig_end],
                                 )
                                 .encode_utf16()
                                 .count() as u32;
@@ -995,16 +1079,36 @@ fn advance_line_cursor(slice: &[u8], pos: usize, cur_line: &mut u64, cur_line_st
     }
 }
 
-/// Computes UTF-16 code unit offsets `(start, end)` within a line slice so Android Kotlin `String`
-/// indexing (`Canvas.drawText` / `Paint.measureText`) aligns with 100% precision even with emojis/accents!
+/// Incrementally computes UTF-16 code unit offsets `(start, end)` within a line slice in O(L)
+/// amortized time across matches on the same line, avoiding O(M·L) rescans on long lines.
 #[inline]
-fn utf16_col_span(line_bytes: &[u8], start_byte: usize, end_byte: usize) -> (u32, u32) {
+fn utf16_col_span_incremental(
+    line_bytes: &[u8],
+    cur_line: u64,
+    start_byte: usize,
+    end_byte: usize,
+    last_line: &mut u64,
+    last_byte: &mut usize,
+    last_col: &mut u32,
+) -> (u32, u32) {
     let s = start_byte.min(line_bytes.len());
     let e = end_byte.clamp(s, line_bytes.len());
-    let prefix = String::from_utf8_lossy(&line_bytes[..s]);
-    let matched = String::from_utf8_lossy(&line_bytes[s..e]);
-    let c0 = prefix.encode_utf16().count() as u32;
-    let c1 = c0 + matched.encode_utf16().count() as u32;
+    if *last_line != cur_line || s < *last_byte {
+        *last_line = cur_line;
+        *last_byte = 0;
+        *last_col = 0;
+    }
+    if s > *last_byte {
+        *last_col += String::from_utf8_lossy(&line_bytes[*last_byte..s])
+            .encode_utf16()
+            .count() as u32;
+        *last_byte = s;
+    }
+    let c0 = *last_col;
+    let c1 = c0
+        + String::from_utf8_lossy(&line_bytes[s..e])
+            .encode_utf16()
+            .count() as u32;
     (c0, c1)
 }
 

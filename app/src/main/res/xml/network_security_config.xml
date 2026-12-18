@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Allow cleartext HTTP for user-configured LAN WebDAV/NAS endpoints (RFC 1918 / .local).
+         WebDavRemoteClient enforces TLS-only when a profile enables TLS and strips Authorization on origin change. -->
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

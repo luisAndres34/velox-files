@@ -39,8 +39,12 @@ object FloatingPalette {
     var DOCK_BORDER = 0xFF364150.toInt()
     var DOCK_ACTIVE_BG = 0x2938BDF8
     var ACCENT = 0xFF38BDF8.toInt()
-    const val TEXT_PRIMARY = 0xFFF0F6FC.toInt()
-    const val TEXT_SECONDARY = 0xFF8B949E.toInt()
+    var TEXT_PRIMARY = 0xFFF0F6FC.toInt()
+    var TEXT_SECONDARY = 0xFF8B949E.toInt()
+    var DIVIDER = 0xFF1F2731.toInt()
+    var SELECTED_BG = 0xFF1C3144.toInt()
+    var ON_ACCENT = 0xFF04131D.toInt()
+    var isLightTheme = false
     const val DANGER = 0xFFF85149.toInt()
     const val SUCCESS = 0xFF3FB950.toInt()
     var CHIP_BG = 0xFF1F2630.toInt()
@@ -49,7 +53,23 @@ object FloatingPalette {
     fun applyTheme(context: Context) {
         val mode = com.velox.files.util.VeloxPrefs.themeMode(context)
         when (mode) {
+            com.velox.files.util.VeloxPrefs.THEME_LIGHT -> {
+                isLightTheme = true
+                BG = 0xFFF6F8FA.toInt()
+                SURFACE = 0xFFFFFFFF.toInt()
+                DOCK_BG = 0xF2FFFFFF.toInt()
+                DOCK_ELEVATED = 0xFAFFFFFF.toInt()
+                DOCK_BORDER = 0xFFD0D7DE.toInt()
+                CHIP_BG = 0xFFEAEFF5.toInt()
+                ACCENT = 0xFF0284C7.toInt()
+                TEXT_PRIMARY = 0xFF0F172A.toInt()
+                TEXT_SECONDARY = 0xFF475569.toInt()
+                DIVIDER = 0xFFE2E8F0.toInt()
+                SELECTED_BG = 0xFFDBEAFE.toInt()
+                ON_ACCENT = Color.WHITE
+            }
             com.velox.files.util.VeloxPrefs.THEME_AMOLED -> {
+                isLightTheme = false
                 BG = 0xFF000000.toInt()
                 SURFACE = 0xFF0A0D12.toInt()
                 DOCK_BG = 0xF00B0F14.toInt()
@@ -57,8 +77,14 @@ object FloatingPalette {
                 DOCK_BORDER = 0xFF28313D.toInt()
                 CHIP_BG = 0xFF141A22.toInt()
                 ACCENT = 0xFF38BDF8.toInt()
+                TEXT_PRIMARY = 0xFFF0F6FC.toInt()
+                TEXT_SECONDARY = 0xFF8B949E.toInt()
+                DIVIDER = 0xFF161B22.toInt()
+                SELECTED_BG = 0xFF132536.toInt()
+                ON_ACCENT = 0xFF04131D.toInt()
             }
             com.velox.files.util.VeloxPrefs.THEME_DYNAMIC -> {
+                isLightTheme = false
                 BG = 0xFF0D1117.toInt()
                 SURFACE = 0xFF161B22.toInt()
                 DOCK_BG = 0xEB161B22.toInt()
@@ -70,8 +96,14 @@ object FloatingPalette {
                 } else {
                     0xFF38BDF8.toInt()
                 }
+                TEXT_PRIMARY = 0xFFF0F6FC.toInt()
+                TEXT_SECONDARY = 0xFF8B949E.toInt()
+                DIVIDER = 0xFF1F2731.toInt()
+                SELECTED_BG = (ACCENT and 0x00FFFFFF) or 0x30000000
+                ON_ACCENT = 0xFF04131D.toInt()
             }
             else -> {
+                isLightTheme = false
                 BG = 0xFF0D1117.toInt()
                 SURFACE = 0xFF161B22.toInt()
                 DOCK_BG = 0xEB161B22.toInt()
@@ -79,6 +111,11 @@ object FloatingPalette {
                 DOCK_BORDER = 0xFF364150.toInt()
                 CHIP_BG = 0xFF1F2630.toInt()
                 ACCENT = 0xFF38BDF8.toInt()
+                TEXT_PRIMARY = 0xFFF0F6FC.toInt()
+                TEXT_SECONDARY = 0xFF8B949E.toInt()
+                DIVIDER = 0xFF1F2731.toInt()
+                SELECTED_BG = 0xFF1C3144.toInt()
+                ON_ACCENT = 0xFF04131D.toInt()
             }
         }
         DOCK_ACTIVE_BG = (ACCENT and 0x00FFFFFF) or 0x29000000
@@ -90,7 +127,8 @@ enum class FloatingIcon {
     HOME, SEARCH, SORT, NEW_FOLDER, MORE, BACK, SHARE, ROTATE, HEX, WRAP, JUMP,
     REFLOW, NOTES, VIEW_MODE, COPY, CUT, DELETE, RENAME, SELECT_ALL, CLOSE, PASTE,
     ZOOM_FIT, INFO, PREV, NEXT, LIST, FORMULA, UP,
-    GRID, THEME, ARCHIVE, ANALYZE, BOOKMARK, EDIT, TABS
+    GRID, THEME, ARCHIVE, ANALYZE, BOOKMARK, EDIT, TABS,
+    DUAL_PANE, SWAP, CROP, PRINT, PIP, SUBTITLE, UNDO, REDO
 }
 
 /**
@@ -442,6 +480,75 @@ class FloatingIconView(
                 path.lineTo(px(16f), py(16f))
                 canvas.drawPath(path, strokePaint)
             }
+            FloatingIcon.DUAL_PANE -> {
+                rectF.set(px(3.5f), py(4.5f), px(20.5f), py(19.5f))
+                canvas.drawRoundRect(rectF, 2.2f * s, 2.2f * s, strokePaint)
+                canvas.drawLine(px(12f), py(4.5f), px(12f), py(19.5f), strokePaint)
+            }
+            FloatingIcon.SWAP -> {
+                path.moveTo(px(4f), py(8.5f))
+                path.lineTo(px(19f), py(8.5f))
+                path.moveTo(px(15.5f), py(5f))
+                path.lineTo(px(19f), py(8.5f))
+                path.lineTo(px(15.5f), py(12f))
+                path.moveTo(px(20f), py(15.5f))
+                path.lineTo(px(5f), py(15.5f))
+                path.moveTo(px(8.5f), py(12f))
+                path.lineTo(px(5f), py(15.5f))
+                path.lineTo(px(8.5f), py(19f))
+                canvas.drawPath(path, strokePaint)
+            }
+            FloatingIcon.CROP -> {
+                path.moveTo(px(7f), py(3.5f))
+                path.lineTo(px(7f), py(17f))
+                path.lineTo(px(20.5f), py(17f))
+                path.moveTo(px(3.5f), py(7f))
+                path.lineTo(px(17f), py(7f))
+                path.lineTo(px(17f), py(20.5f))
+                canvas.drawPath(path, strokePaint)
+            }
+            FloatingIcon.PRINT -> {
+                rectF.set(px(6.5f), py(4f), px(17.5f), py(9f))
+                canvas.drawRect(rectF, strokePaint)
+                rectF.set(px(4f), py(9f), px(20f), py(16f))
+                canvas.drawRoundRect(rectF, 2f * s, 2f * s, strokePaint)
+                rectF.set(px(7f), py(14f), px(17f), py(20f))
+                canvas.drawRect(rectF, strokePaint)
+            }
+            FloatingIcon.PIP -> {
+                rectF.set(px(3.5f), py(5f), px(20.5f), py(19f))
+                canvas.drawRoundRect(rectF, 2.2f * s, 2.2f * s, strokePaint)
+                rectF.set(px(11.5f), py(11.5f), px(18.5f), py(17f))
+                canvas.drawRoundRect(rectF, 1.4f * s, 1.4f * s, fillPaint)
+            }
+            FloatingIcon.SUBTITLE -> {
+                rectF.set(px(3.5f), py(5.5f), px(20.5f), py(18.5f))
+                canvas.drawRoundRect(rectF, 2.2f * s, 2.2f * s, strokePaint)
+                canvas.drawLine(px(6.5f), py(13.5f), px(13.5f), py(13.5f), strokePaint)
+                canvas.drawLine(px(15.5f), py(13.5f), px(17.5f), py(13.5f), strokePaint)
+                canvas.drawLine(px(6.5f), py(16f), px(11f), py(16f), strokePaint)
+                canvas.drawLine(px(13f), py(16f), px(17.5f), py(16f), strokePaint)
+            }
+            FloatingIcon.UNDO -> {
+                path.moveTo(px(9f), py(7f))
+                path.lineTo(px(5f), py(11f))
+                path.lineTo(px(9f), py(15f))
+                path.moveTo(px(5.5f), py(11f))
+                path.lineTo(px(14.5f), py(11f))
+                path.quadTo(px(19f), py(11f), px(19f), py(15.5f))
+                path.quadTo(px(19f), py(19f), px(14.5f), py(19f))
+                canvas.drawPath(path, strokePaint)
+            }
+            FloatingIcon.REDO -> {
+                path.moveTo(px(15f), py(7f))
+                path.lineTo(px(19f), py(11f))
+                path.lineTo(px(15f), py(15f))
+                path.moveTo(px(18.5f), py(11f))
+                path.lineTo(px(9.5f), py(11f))
+                path.quadTo(px(5f), py(11f), px(5f), py(15.5f))
+                path.quadTo(px(5f), py(19f), px(9.5f), py(19f))
+                canvas.drawPath(path, strokePaint)
+            }
         }
     }
 }
@@ -504,7 +611,7 @@ class FloatingDockButton(
 
     fun setActive(active: Boolean) {
         val fill = if (active) FloatingPalette.DOCK_ACTIVE_BG else Color.TRANSPARENT
-        val stroke = if (active) 0x5538BDF8 else Color.TRANSPARENT
+        val stroke = if (active) ((FloatingPalette.ACCENT and 0x00FFFFFF) or 0x55000000) else Color.TRANSPARENT
         background = FloatingMenuKit.createInteractivePillDrawable(
             context,
             fill,
@@ -979,9 +1086,14 @@ fun View.setFloatingVisible(visible: Boolean, animate: Boolean = true, fromTop: 
 object FloatingMenuKit {
 
     fun enableVeloxEdgeToEdge(activity: ComponentActivity) {
+        val barStyle = if (FloatingPalette.isLightTheme) {
+            SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+        } else {
+            SystemBarStyle.dark(Color.TRANSPARENT)
+        }
         activity.enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
+            statusBarStyle = barStyle,
+            navigationBarStyle = barStyle
         )
     }
 
@@ -1014,7 +1126,9 @@ object FloatingMenuKit {
         onInsets: (top: Int, bottom: Int, imeBottom: Int) -> Unit
     ) {
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
-            val sys = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            val sys = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
             onInsets(sys.top, sys.bottom, maxOf(sys.bottom, ime.bottom))
             insets
@@ -1139,7 +1253,13 @@ object FloatingMenuKit {
             setPadding(0, dp(12), 0, dp(6))
         }
         contentBuilder(body, dialog)
-        val scroll = android.widget.ScrollView(context).apply {
+        val maxScrollH = (context.resources.displayMetrics.heightPixels * 0.62f).toInt().coerceAtLeast(dp(220))
+        val scroll = object : android.widget.ScrollView(context) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val cappedH = View.MeasureSpec.makeMeasureSpec(maxScrollH, View.MeasureSpec.AT_MOST)
+                super.onMeasure(widthMeasureSpec, cappedH)
+            }
+        }.apply {
             isVerticalScrollBarEnabled = true
             addView(body)
         }
@@ -1147,11 +1267,8 @@ object FloatingMenuKit {
             scroll,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                0,
-                1f
-            ).apply {
-                height = LinearLayout.LayoutParams.WRAP_CONTENT
-            }
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
         )
 
         if (positiveLabel != null || negativeLabel != null) {
@@ -1168,7 +1285,7 @@ object FloatingMenuKit {
             }
             if (positiveLabel != null) {
                 val fill = if (positiveDanger) FloatingPalette.DANGER else FloatingPalette.ACCENT
-                val txtCol = if (positiveDanger) 0xFFFFFFFF.toInt() else 0xFF04131D.toInt()
+                val txtCol = if (positiveDanger) 0xFFFFFFFF.toInt() else FloatingPalette.ON_ACCENT
                 val posBtn = makeDialogActionPill(context, positiveLabel, fill, txtCol) {
                     if (onPositive != null) onPositive(dialog) else dialog.dismiss()
                 }

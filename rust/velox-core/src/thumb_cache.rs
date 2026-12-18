@@ -165,8 +165,9 @@ impl ThumbnailCache {
 
         let key = Self::make_key(inode, mtime, size, target_px);
         let pending_copy = payload.clone();
-        if self.tx.try_send(WriterCmd::Put { key, payload }).is_ok() {
-            self.pending.write().insert(key, pending_copy);
+        self.pending.write().insert(key, pending_copy);
+        if self.tx.try_send(WriterCmd::Put { key, payload }).is_err() {
+            self.pending.write().remove(&key);
         }
         Ok(())
     }

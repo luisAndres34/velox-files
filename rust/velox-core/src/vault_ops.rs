@@ -240,7 +240,9 @@ pub fn vault_decrypt_file(src_path: &str, dst_path: &str, password: &str) -> io:
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp_path = format!("{dst_path}.vlxdec_{}", std::process::id());
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = format!("{dst_path}.vlxdec_{}_{seq}", std::process::id());
 
     let dec_res: io::Result<u64> = (|| {
         let mut writer = BufWriter::with_capacity(64 * 1024, File::create(&tmp_path)?);

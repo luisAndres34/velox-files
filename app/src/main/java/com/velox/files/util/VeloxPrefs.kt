@@ -21,10 +21,12 @@ object VeloxPrefs {
     private const val KEY_TEXT_RENDER_MD = "text_render_markdown"
     private const val KEY_TEXT_SYNTAX = "text_syntax_highlight"
     private const val KEY_PRIVILEGED_ACCESS = "privileged_android_data_access"
+    private const val KEY_VAULT_AUTOLOCK_SEC = "vault_auto_lock_seconds"
 
     const val THEME_DARK = 0
     const val THEME_AMOLED = 1
     const val THEME_DYNAMIC = 2
+    const val THEME_LIGHT = 3
 
     fun showPerfMetrics(context: Context): Boolean =
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -168,5 +170,15 @@ object VeloxPrefs {
     fun setPrivilegedAccessEnabled(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit().putBoolean(KEY_PRIVILEGED_ACCESS, enabled).apply()
+    }
+
+    /** Vault auto-lock timeout in seconds: 0 = immediate on exit, 120 = 2m (default), 300 = 5m, -1 = manual. */
+    fun vaultAutoLockSeconds(context: Context): Int =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getInt(KEY_VAULT_AUTOLOCK_SEC, 120)
+
+    fun setVaultAutoLockSeconds(context: Context, seconds: Int) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit().putInt(KEY_VAULT_AUTOLOCK_SEC, seconds).apply()
     }
 }

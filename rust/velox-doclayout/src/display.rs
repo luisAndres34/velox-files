@@ -553,7 +553,9 @@ impl DisplayDocument {
                             &mut local_hits,
                         );
                     }
-                    doc.search_scanned.fetch_add(1, Ordering::Relaxed);
+                    if doc.search_gen.load(Ordering::Acquire) == search_gen {
+                        doc.search_scanned.fetch_add(1, Ordering::Relaxed);
+                    }
                     (page_idx, local_hits)
                 })
                 .collect();
@@ -1003,6 +1005,29 @@ pub fn shape_text_run(
     let mut primary_glyphs: Vec<Glyph> = Vec::with_capacity(text.len());
     let mut fallback_runs: HashMap<usize, Vec<Glyph>> = HashMap::new();
 
+    // Pre-parse fallback FontRefs/Charmaps/GlyphMetrics ONCE per text run only if any glyph misses primary
+    let needs_fallback = text
+        .chars()
+        .any(|ch| !ch.is_whitespace() && primary_cm.map(ch).filter(|g| g.to_u32() != 0).is_none());
+    let parsed_fallbacks: Vec<(
+        usize,
+        skrifa::charmap::Charmap<'_>,
+        skrifa::metrics::GlyphMetrics<'_>,
+    )> = if needs_fallback {
+        let fbs = fallback_bytes_cache.get_or_insert_with(|| store.fallback_faces());
+        let sz = skrifa::instance::Size::new(font_size_pt);
+        let loc = skrifa::instance::LocationRef::default();
+        fbs.iter()
+            .enumerate()
+            .filter_map(|(idx, fb_bytes)| {
+                FontRef::from_index(fb_bytes.as_ref().as_ref(), 0)
+                    .ok()
+                    .map(|r| (idx, r.charmap(), r.glyph_metrics(sz, loc)))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut pen_x = x;
     for ch in text.chars() {
         let adv = if let Some(gid) = primary_cm.map(ch).filter(|g| g.to_u32() != 0) {
@@ -1019,26 +1044,17 @@ pub fn shape_text_run(
             let gid = primary_cm.map(' ').unwrap_or_default();
             primary_gm.advance_width(gid).unwrap_or(font_size_pt * 0.3)
         } else {
-            let fbs = fallback_bytes_cache.get_or_insert_with(|| store.fallback_faces());
             let mut resolved_adv = None;
-            for (fb_idx, fb_bytes) in fbs.iter().enumerate() {
-                if let Ok(fb_ref) = FontRef::from_index(fb_bytes.as_ref().as_ref(), 0) {
-                    if let Some(gid) = fb_ref.charmap().map(ch).filter(|g| g.to_u32() != 0) {
-                        let a = fb_ref
-                            .glyph_metrics(
-                                skrifa::instance::Size::new(font_size_pt),
-                                skrifa::instance::LocationRef::default(),
-                            )
-                            .advance_width(gid)
-                            .unwrap_or(font_size_pt * 0.6);
-                        fallback_runs.entry(fb_idx).or_default().push(Glyph {
-                            id: gid.to_u32(),
-                            x: pen_x,
-                            y: baseline_y,
-                        });
-                        resolved_adv = Some(a);
-                        break;
-                    }
+            for (fb_idx, fb_cm, fb_gm) in parsed_fallbacks.iter() {
+                if let Some(gid) = fb_cm.map(ch).filter(|g| g.to_u32() != 0) {
+                    let a = fb_gm.advance_width(gid).unwrap_or(font_size_pt * 0.6);
+                    fallback_runs.entry(*fb_idx).or_default().push(Glyph {
+                        id: gid.to_u32(),
+                        x: pen_x,
+                        y: baseline_y,
+                    });
+                    resolved_adv = Some(a);
+                    break;
                 }
             }
             resolved_adv.unwrap_or_else(|| {
@@ -1159,11 +1175,17 @@ pub fn decode_raster_to_pixmap(bytes: &[u8]) -> Option<Arc<Pixmap>> {
         let mut decoder = png::Decoder::new(Cursor::new(bytes));
         decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
         if let Ok(mut reader) = decoder.read_info() {
-            if let Some(buf_size) = reader.output_buffer_size() {
-                if buf_size <= 256 * 1024 * 1024 {
-                    let mut buf = vec![0u8; buf_size];
-                    if let Ok(info) = reader.next_frame(&mut buf) {
-                        if info.width > 0 && info.height > 0 && info.width <= 8192 && info.height <= 8192 {
+            let header_info = reader.info();
+            if header_info.width > 0
+                && header_info.height > 0
+                && header_info.width <= 8192
+                && header_info.height <= 8192
+            {
+                if let Some(buf_size) = reader.output_buffer_size() {
+                    if buf_size <= 256 * 1024 * 1024 {
+                        let mut buf = vec![0u8; buf_size];
+                        if let Ok(info) = reader.next_frame(&mut buf) {
+                            if info.width > 0 && info.height > 0 && info.width <= 8192 && info.height <= 8192 {
                             let w = info.width as u16;
                             let h = info.height as u16;
                             let raw = &buf[..info.buffer_size()];
@@ -1201,6 +1223,7 @@ pub fn decode_raster_to_pixmap(bytes: &[u8]) -> Option<Arc<Pixmap>> {
             }
         }
     }
+    }
 
     // Fallback: WebP / GIF / BMP / ICO via `image` crate
     if let Ok(dyn_img) = image::load_from_memory(bytes) {
@@ -1227,18 +1250,51 @@ fn downscale_rgba_if_needed(rgba: Vec<u8>, w: u32, h: u32, max_dim: u32) -> (Vec
     } else {
         (((w as u64 * max_dim as u64) / h as u64).max(1) as u32, max_dim)
     };
-    let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
-    let src_stride = (w as usize) * 4;
-    let dst_stride = (dst_w as usize) * 4;
-    for y in 0..dst_h as usize {
-        let sy = (y * h as usize) / dst_h as usize;
-        let src_row = &rgba[sy * src_stride..(sy + 1) * src_stride];
-        let dst_row = &mut out[y * dst_stride..(y + 1) * dst_stride];
-        for x in 0..dst_w as usize {
-            let sx = (x * w as usize) / dst_w as usize;
-            let sp = sx * 4;
-            let dp = x * 4;
-            dst_row[dp..dp + 4].copy_from_slice(&src_row[sp..sp + 4]);
+    let ow = w as usize;
+    let oh = h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let mut out = vec![0u8; dw * dh * 4];
+    let src_stride = ow * 4;
+    let dst_stride = dw * 4;
+
+    // Fast integer box-average downscaling eliminates aliasing on embedded tables/diagrams/text
+    for dy in 0..dh {
+        let sy0 = (dy * oh) / dh;
+        let sy1 = (((dy + 1) * oh + dh - 1) / dh).clamp(sy0 + 1, oh);
+        let step_y = ((sy1 - sy0) / 4).max(1);
+        let dst_row = &mut out[dy * dst_stride..(dy + 1) * dst_stride];
+        for dx in 0..dw {
+            let sx0 = (dx * ow) / dw;
+            let sx1 = (((dx + 1) * ow + dw - 1) / dw).clamp(sx0 + 1, ow);
+            let step_x = ((sx1 - sx0) / 4).max(1);
+            let mut r = 0u32;
+            let mut g = 0u32;
+            let mut b = 0u32;
+            let mut a = 0u32;
+            let mut count = 0u32;
+            let mut sy = sy0;
+            while sy < sy1 {
+                let row_off = sy * src_stride;
+                let mut sx = sx0;
+                while sx < sx1 {
+                    let sp = row_off + sx * 4;
+                    r += rgba[sp] as u32;
+                    g += rgba[sp + 1] as u32;
+                    b += rgba[sp + 2] as u32;
+                    a += rgba[sp + 3] as u32;
+                    count += 1;
+                    sx += step_x;
+                }
+                sy += step_y;
+            }
+            let dp = dx * 4;
+            if count > 0 {
+                dst_row[dp] = (r / count) as u8;
+                dst_row[dp + 1] = (g / count) as u8;
+                dst_row[dp + 2] = (b / count) as u8;
+                dst_row[dp + 3] = (a / count) as u8;
+            }
         }
     }
     (out, dst_w, dst_h)

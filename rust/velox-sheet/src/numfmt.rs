@@ -6,10 +6,14 @@ pub fn format_excel_serial_date(serial: f64, is_1904: bool, has_date: bool, has_
     if !serial.is_finite() {
         return String::new();
     }
-    let whole_days = serial.floor() as i64;
+    let mut whole_days = serial.floor() as i64;
     let frac = (serial - serial.floor()).clamp(0.0, 0.999999);
-    let total_secs = (frac * 86_400.0).round() as i64;
-    let hh = (total_secs / 3600) % 24;
+    let mut total_secs = (frac * 86_400.0).round() as i64;
+    if total_secs >= 86_400 {
+        total_secs -= 86_400;
+        whole_days += 1;
+    }
+    let hh = total_secs / 3600;
     let mm = (total_secs % 3600) / 60;
     let ss = total_secs % 60;
 

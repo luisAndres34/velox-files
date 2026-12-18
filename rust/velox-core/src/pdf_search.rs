@@ -299,8 +299,23 @@ pub(crate) fn decode_pdf_text_string(bytes: &[u8]) -> Option<String> {
     if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
         return Some(String::from_utf8_lossy(&bytes[3..]).into_owned());
     }
-    // PDFDocEncoding / Latin-1 fallback
-    Some(bytes.iter().map(|&b| b as char).collect())
+    // PDFDocEncoding: 0x80..=0x9F maps to specific Unicode punctuation/symbols, not C1 controls
+    const PDF_DOC_80_9F: [char; 32] = [
+        '\u{2022}', '\u{2020}', '\u{2021}', '\u{2026}', '\u{2014}', '\u{2013}', '\u{0192}', '\u{2044}',
+        '\u{2039}', '\u{203A}', '\u{2212}', '\u{2030}', '\u{201E}', '\u{201C}', '\u{201D}', '\u{2018}',
+        '\u{2019}', '\u{201A}', '\u{2122}', '\u{FB01}', '\u{FB02}', '\u{0141}', '\u{0152}', '\u{0160}',
+        '\u{0178}', '\u{017D}', '\u{0131}', '\u{0142}', '\u{0153}', '\u{0161}', '\u{017E}', '\u{FFFD}',
+    ];
+    Some(
+        bytes
+            .iter()
+            .map(|&b| match b {
+                0x80..=0x9F => PDF_DOC_80_9F[(b - 0x80) as usize],
+                0xA0 => '\u{20AC}',
+                _ => b as char,
+            })
+            .collect(),
+    )
 }
 
 /// Extracts a complete reading-order `PageTextIndex` reusing a caller-supplied `InterpreterCache`
@@ -329,13 +344,25 @@ pub fn extract_page_text(page: &Page<'_>) -> PageTextIndex {
 }
 
 fn group_glyphs_into_lines(mut glyphs: Vec<ExtractedGlyph>) -> Vec<(f32, f32, Vec<ExtractedGlyph>)> {
+    // Sort by baseline_y first so grouping only scans nearby recent lines (O(G log G) instead of O(G*L))
+    glyphs.sort_by(|a, b| a.baseline_y.total_cmp(&b.baseline_y));
     let mut lines: Vec<(f32, f32, Vec<ExtractedGlyph>)> = Vec::new(); // (avg_baseline_y, avg_h, glyphs)
     for g in glyphs.drain(..) {
         let tol = (g.height * 0.48).max(3.5);
-        if let Some(line) = lines
-            .iter_mut()
-            .find(|(ly, lh, _)| (*ly - g.baseline_y).abs() <= tol.max(*lh * 0.48))
-        {
+        let mut matched_idx = None;
+        for idx in (0..lines.len()).rev() {
+            let (ly, lh, _) = &lines[idx];
+            let max_tol = tol.max(*lh * 0.48);
+            if (g.baseline_y - *ly).abs() <= max_tol {
+                matched_idx = Some(idx);
+                break;
+            }
+            if g.baseline_y - *ly > max_tol * 2.5 {
+                break;
+            }
+        }
+        if let Some(idx) = matched_idx {
+            let line = &mut lines[idx];
             let n = line.2.len() as f32;
             line.0 = (line.0 * n + g.baseline_y) / (n + 1.0);
             line.1 = (line.1 * n + g.height) / (n + 1.0);

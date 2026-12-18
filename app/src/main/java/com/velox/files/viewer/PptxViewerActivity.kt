@@ -102,6 +102,7 @@ class PptxViewerActivity : AppCompatActivity() {
     private fun Int.dpPx(): Int = (this * dp).toInt()
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        FloatingPalette.applyTheme(this)
         FloatingMenuKit.enableVeloxEdgeToEdge(this)
         super.onCreate(savedInstanceState)
         FloatingMenuKit.installViewerBackHandler(this)
@@ -459,7 +460,7 @@ class PptxViewerActivity : AppCompatActivity() {
                 finish()
                 return@launch
             }
-            if (password.isNotEmpty()) {
+            if (password.isNotEmpty() || intent.getBooleanExtra(DocumentRouterActivity.EXTRA_WAS_ENCRYPTED, false)) {
                 window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
             }
             docId = id
@@ -478,6 +479,7 @@ class PptxViewerActivity : AppCompatActivity() {
                     if (VeloxNative.renderOfficeFullPageIntoBitmap(id, pageIndex, w, h, bmp)) {
                         return bmp
                     }
+                    bmp.recycle()
                     return null
                 }
 
@@ -498,6 +500,7 @@ class PptxViewerActivity : AppCompatActivity() {
                     ) {
                         return bmp
                     }
+                    bmp.recycle()
                     return null
                 }
 

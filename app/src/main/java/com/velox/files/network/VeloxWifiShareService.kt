@@ -112,14 +112,18 @@ object WifiShareController {
     internal fun pollStats() {
         val cur = _state.value
         if (!cur.running || cur.serverId == 0L) return
-        val stats = VeloxNative.getWifiServerStats(cur.serverId) ?: return
+        val expectedId = cur.serverId
+        val stats = VeloxNative.getWifiServerStats(expectedId) ?: return
         if (stats.size >= 4) {
-            _state.value = cur.copy(
-                requests = stats[0],
-                bytesSent = stats[1],
-                bytesReceived = stats[2],
-                running = stats[3] == 1L
-            )
+            val latest = _state.value
+            if (latest.serverId == expectedId && latest.running) {
+                _state.value = latest.copy(
+                    requests = stats[0],
+                    bytesSent = stats[1],
+                    bytesReceived = stats[2],
+                    running = stats[3] == 1L
+                )
+            }
         }
     }
 }

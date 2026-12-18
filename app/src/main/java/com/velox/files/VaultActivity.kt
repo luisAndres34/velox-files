@@ -68,8 +68,10 @@ class VaultActivity : AppCompatActivity() {
 
     private var items: List<VaultItem> = emptyList()
     private var pendingImportPath: String? = null
+    private var launchingExternalPicker = false
 
     private val addFilePicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        launchingExternalPicker = false
         val u = uri ?: return@registerForActivityResult
         importFromUri(u)
     }
@@ -82,7 +84,7 @@ class VaultActivity : AppCompatActivity() {
         pendingImportPath = intent.getStringExtra(EXTRA_PENDING_IMPORT_PATH)
         buildUi()
 
-        if (VeloxVaultManager.isUnlocked()) {
+        if (VeloxVaultManager.isUnlocked(this)) {
             showUnlockedVault()
             consumePendingImport()
         } else {
@@ -93,8 +95,24 @@ class VaultActivity : AppCompatActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (vaultContentFrame.visibility == View.VISIBLE && !VeloxVaultManager.isUnlocked(this)) {
+            Toast.makeText(this, "Bóveda bloqueada automáticamente por inactividad", Toast.LENGTH_SHORT).show()
+            showLockScreen()
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations && !launchingExternalPicker) {
+            VeloxVaultManager.onVaultBackgrounded()
+        }
+    }
+
     override fun onDestroy() {
         if (!isChangingConfigurations) {
+            VeloxVaultManager.onVaultBackgrounded()
             VeloxVaultManager.wipePreviews(this)
         }
         super.onDestroy()
@@ -139,7 +157,10 @@ class VaultActivity : AppCompatActivity() {
             visibility = View.GONE
         }
         bottomDock = FloatingDock(this).apply {
-            addAction(FloatingIcon.NEW_FOLDER, "Añadir") { addFilePicker.launch(arrayOf("*/*")) }
+            addAction(FloatingIcon.NEW_FOLDER, "Añadir") {
+                launchingExternalPicker = true
+                addFilePicker.launch(arrayOf("*/*"))
+            }
             addAction(FloatingIcon.INFO, "Biometría") { toggleBiometricSetting() }
             addAction(FloatingIcon.CLOSE, "Bloquear", FloatingPalette.DANGER) {
                 VeloxVaultManager.lockVault(this@VaultActivity)
@@ -259,7 +280,7 @@ class VaultActivity : AppCompatActivity() {
 
         val submitBtn = TextView(this).apply {
             text = if (initialized) "Desbloquear" else "Crear Bóveda"
-            setTextColor(0xFF04131D.toInt())
+            setTextColor(FloatingPalette.ON_ACCENT)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER

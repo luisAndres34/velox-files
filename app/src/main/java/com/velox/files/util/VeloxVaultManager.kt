@@ -58,6 +58,9 @@ object VeloxVaultManager {
     @Volatile
     private var unlockedPassword: String? = null
 
+    @Volatile
+    private var backgroundedAtMs: Long = 0L
+
     fun vaultDir(context: Context): File = File(context.filesDir, "velox_vault").apply { mkdirs() }
 
     fun previewDir(context: Context): File = File(context.cacheDir, "velox_vault_preview").apply { mkdirs() }
@@ -69,8 +72,41 @@ object VeloxVaultManager {
 
     fun isUnlocked(): Boolean = unlockedPassword != null
 
+    /** Checks configurable auto-lock timeout before reporting unlocked state. */
+    fun isUnlocked(context: Context): Boolean {
+        checkAutoLock(context)
+        return unlockedPassword != null
+    }
+
+    /** Marks the timestamp when the user leaves/backgrounds the Vault UI. */
+    fun onVaultBackgrounded() {
+        if (unlockedPassword != null && backgroundedAtMs == 0L) {
+            backgroundedAtMs = android.os.SystemClock.elapsedRealtime()
+        }
+    }
+
+    /** Clears background timer on foreground entry after verifying timeout has not elapsed. */
+    fun checkAutoLock(context: Context): Boolean {
+        val pw = unlockedPassword ?: return false
+        val bgAt = backgroundedAtMs
+        if (bgAt <= 0L) return true
+        val timeoutSec = VeloxPrefs.vaultAutoLockSeconds(context)
+        if (timeoutSec < 0) {
+            backgroundedAtMs = 0L
+            return true
+        }
+        val elapsedMs = android.os.SystemClock.elapsedRealtime() - bgAt
+        if (timeoutSec == 0 || elapsedMs >= timeoutSec * 1000L) {
+            lockVault(context)
+            return false
+        }
+        backgroundedAtMs = 0L
+        return pw.isNotEmpty()
+    }
+
     fun lockVault(context: Context) {
         unlockedPassword = null
+        backgroundedAtMs = 0L
         wipePreviews(context)
     }
 
@@ -99,6 +135,7 @@ object VeloxVaultManager {
             .putString(KEY_VERIFIER, Base64.encodeToString(verifier, Base64.NO_WRAP))
             .apply()
         unlockedPassword = password
+        backgroundedAtMs = 0L
         return true
     }
 
@@ -111,6 +148,7 @@ object VeloxVaultManager {
         val actual = computeVerifier(password, salt)
         if (!MessageDigest.isEqual(expected, actual)) return false
         unlockedPassword = password
+        backgroundedAtMs = 0L
         return true
     }
 
@@ -281,8 +319,12 @@ object VeloxVaultManager {
         }
         val dir = vaultDir(context)
         val tmp = File(dir, "$INDEX_FILE.tmp")
+        val target = File(dir, INDEX_FILE)
         tmp.writeText(arr.toString(), Charsets.UTF_8)
-        tmp.renameTo(File(dir, INDEX_FILE))
+        if (!tmp.renameTo(target)) {
+            tmp.copyTo(target, overwrite = true)
+            tmp.delete()
+        }
     }
 
     fun encryptIntoVault(context: Context, srcPath: String, deleteOriginal: Boolean): VaultItem? = synchronized(lock) {

@@ -76,7 +76,8 @@ class DiffActivity : AppCompatActivity() {
 
         pathA = intent.getStringExtra(EXTRA_PATH_A).orEmpty()
         pathB = intent.getStringExtra(EXTRA_PATH_B).orEmpty()
-        isDirMode = intent.getBooleanExtra(EXTRA_IS_DIR, File(pathA).isDirectory && File(pathB).isDirectory)
+        val hasDirExtra = intent.hasExtra(EXTRA_IS_DIR)
+        isDirMode = if (hasDirExtra) intent.getBooleanExtra(EXTRA_IS_DIR, false) else false
 
         if (pathA.isEmpty() || pathB.isEmpty()) {
             Toast.makeText(this, "Selecciona dos elementos para comparar", Toast.LENGTH_SHORT).show()
@@ -84,8 +85,18 @@ class DiffActivity : AppCompatActivity() {
             return
         }
 
-        buildUi()
-        runDiff()
+        if (hasDirExtra) {
+            buildUi()
+            runDiff()
+        } else {
+            lifecycleScope.launch {
+                isDirMode = withContext(Dispatchers.IO) {
+                    File(pathA).isDirectory && File(pathB).isDirectory
+                }
+                buildUi()
+                runDiff()
+            }
+        }
     }
 
     private fun buildUi() {
@@ -176,7 +187,7 @@ class DiffActivity : AppCompatActivity() {
             text = label
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(if (active) 0xFF04131D.toInt() else FloatingPalette.TEXT_PRIMARY)
+            setTextColor(if (active) FloatingPalette.ON_ACCENT else FloatingPalette.TEXT_PRIMARY)
             setPadding(11.dpPx(), 6.dpPx(), 11.dpPx(), 6.dpPx())
             background = FloatingMenuKit.createInteractivePillDrawable(
                 this@DiffActivity,
@@ -309,12 +320,19 @@ class DiffActivity : AppCompatActivity() {
         recyclerView.adapter = DirDiffAdapter(filtered)
     }
 
+    private inner class TextDiffHolder(
+        val row: LinearLayout,
+        val numTv: TextView,
+        val signTv: TextView,
+        val bodyTv: TextView
+    ) : RecyclerView.ViewHolder(row)
+
     private inner class TextDiffAdapter(private val rows: List<TextDiffRow>) :
-        RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+        RecyclerView.Adapter<TextDiffHolder>() {
 
         override fun getItemCount(): Int = rows.size
 
-        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): TextDiffHolder {
             val row = LinearLayout(this@DiffActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 setPadding(6.dpPx(), 2.dpPx(), 8.dpPx(), 2.dpPx())
@@ -324,7 +342,6 @@ class DiffActivity : AppCompatActivity() {
                 )
             }
             val numTv = TextView(this@DiffActivity).apply {
-                tag = "num"
                 typeface = Typeface.MONOSPACE
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 setTextColor(FloatingPalette.TEXT_SECONDARY)
@@ -334,13 +351,11 @@ class DiffActivity : AppCompatActivity() {
                 }
             }
             val signTv = TextView(this@DiffActivity).apply {
-                tag = "sign"
                 typeface = Typeface.MONOSPACE
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 layoutParams = LinearLayout.LayoutParams(14.dpPx(), ViewGroup.LayoutParams.WRAP_CONTENT)
             }
             val bodyTv = TextView(this@DiffActivity).apply {
-                tag = "body"
                 typeface = Typeface.MONOSPACE
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 setTextColor(FloatingPalette.TEXT_PRIMARY)
@@ -349,34 +364,29 @@ class DiffActivity : AppCompatActivity() {
             row.addView(numTv)
             row.addView(signTv)
             row.addView(bodyTv)
-            return object : RecyclerView.ViewHolder(row) {}
+            return TextDiffHolder(row, numTv, signTv, bodyTv)
         }
 
-        override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
+        override fun onBindViewHolder(holder: TextDiffHolder, position: Int) {
             val r = rows[position]
-            val row = holder.itemView as LinearLayout
-            val numTv = row.findViewWithTag<TextView>("num")
-            val signTv = row.findViewWithTag<TextView>("sign")
-            val bodyTv = row.findViewWithTag<TextView>("body")
-
             val aStr = if (r.lineA > 0) r.lineA.toString() else ""
             val bStr = if (r.lineB > 0) r.lineB.toString() else ""
-            numTv.text = "$aStr:$bStr"
-            signTv.text = if (r.op == '=') " " else r.op.toString()
-            bodyTv.text = r.text
+            holder.numTv.text = "$aStr:$bStr"
+            holder.signTv.text = if (r.op == '=') " " else r.op.toString()
+            holder.bodyTv.text = r.text
 
             when (r.op) {
                 '+' -> {
-                    row.setBackgroundColor(0x223FB950)
-                    signTv.setTextColor(0xFF3FB950.toInt())
+                    holder.row.setBackgroundColor(0x223FB950)
+                    holder.signTv.setTextColor(0xFF3FB950.toInt())
                 }
                 '-' -> {
-                    row.setBackgroundColor(0x26F85149)
-                    signTv.setTextColor(0xFFF85149.toInt())
+                    holder.row.setBackgroundColor(0x26F85149)
+                    holder.signTv.setTextColor(0xFFF85149.toInt())
                 }
                 else -> {
-                    row.setBackgroundColor(Color.TRANSPARENT)
-                    signTv.setTextColor(FloatingPalette.TEXT_SECONDARY)
+                    holder.row.setBackgroundColor(Color.TRANSPARENT)
+                    holder.signTv.setTextColor(FloatingPalette.TEXT_SECONDARY)
                 }
             }
         }

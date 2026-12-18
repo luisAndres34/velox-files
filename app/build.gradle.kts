@@ -13,7 +13,7 @@ android {
     defaultConfig {
         applicationId = "com.velox.files"
         minSdk = 26
-        targetSdk = 37
+        targetSdk = 36
         versionCode = 1
         versionName = "1.0.0"
 
@@ -195,4 +195,9 @@ dependencies {
     implementation("com.github.mwiede:jsch:2.28.9")
     // Velox Vault biometric unlock
     implementation("androidx.biometric:biometric:1.1.0")
+    // Shizuku Binder IPC for Android/data & Android/obb without Root
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
+    // Periodic background Tantivy search auto-indexing
+    implementation("androidx.work:work-runtime-ktx:2.11.2")
 }

@@ -166,6 +166,7 @@ pub fn decode_image_or_thumb(
     }
 
     let mut file = file;
+    let _ = std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0));
     let mut raw = Vec::with_capacity(size as usize);
     file.read_to_end(&mut raw)?;
 
@@ -466,6 +467,26 @@ pub fn apply_exif_orientation(rgba: Vec<u8>, w: u32, h: u32, orientation: u16) -
     (dw as u32, dh as u32, out)
 }
 
+const MAX_DECODED_RGBA_BYTES: u64 = 256 * 1024 * 1024;
+
+#[inline]
+fn check_image_dimensions(w: u32, h: u32) -> io::Result<()> {
+    if w == 0 || h == 0 || w > 32768 || h > 32768 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Image dimensions exceed safe limits",
+        ));
+    }
+    let rgba_bytes = (w as u64).saturating_mul(h as u64).saturating_mul(4);
+    if rgba_bytes > MAX_DECODED_RGBA_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Decoded image exceeds maximum pixel budget",
+        ));
+    }
+    Ok(())
+}
+
 fn decode_jpeg_zune(raw: &[u8], max_dim: u32) -> io::Result<DecodedImage> {
     use std::io::Cursor;
     use zune_jpeg::zune_core::colorspace::ColorSpace;
@@ -475,15 +496,18 @@ fn decode_jpeg_zune(raw: &[u8], max_dim: u32) -> io::Result<DecodedImage> {
     let orientation = extract_exif_orientation(&raw[..raw.len().min(65536)]);
     let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
     let mut decoder = JpegDecoder::new_with_options(Cursor::new(raw), options);
-    let pixels = decoder
-        .decode()
+    decoder
+        .decode_headers()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
     let info = decoder
         .info()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Missing JPEG header"))?;
-
     let raw_w = info.width as u32;
     let raw_h = info.height as u32;
+    check_image_dimensions(raw_w, raw_h)?;
+    let pixels = decoder
+        .decode()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
     let (w0, h0, scaled) = maybe_downscale_rgba(pixels, raw_w, raw_h, max_dim);
     let (w, h, rgba) = apply_exif_orientation(scaled, w0, h0, orientation);
     let (orig_w, orig_h) = if matches!(orientation, 5 | 6 | 7 | 8) {
@@ -509,9 +533,10 @@ fn decode_png_fast(raw: &[u8], max_dim: u32) -> io::Result<DecodedImage> {
     let mut reader = decoder
         .read_info()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    check_image_dimensions(reader.info().width, reader.info().height)?;
     let buf_size = reader
         .output_buffer_size()
-        .filter(|&sz| sz <= 256 * 1024 * 1024)
+        .filter(|&sz| sz as u64 <= MAX_DECODED_RGBA_BYTES)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid PNG buffer size"))?;
     let mut buf = vec![0u8; buf_size];
     let info = reader
@@ -569,6 +594,13 @@ fn decode_png_fast(raw: &[u8], max_dim: u32) -> io::Result<DecodedImage> {
 }
 
 fn decode_generic_image(raw: &[u8], max_dim: u32) -> io::Result<DecodedImage> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(raw))
+        .with_guessed_format()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    let (dim_w, dim_h) = reader
+        .into_dimensions()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    check_image_dimensions(dim_w, dim_h)?;
     let dyn_img = image::load_from_memory(raw)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
     let orig_w = dyn_img.width();
@@ -605,21 +637,20 @@ pub fn maybe_downscale_rgba(
     };
 
     let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
-    let x_ratio = (orig_w as f32) / (dst_w as f32);
-    let y_ratio = (orig_h as f32) / (dst_h as f32);
     let ow = orig_w as usize;
     let oh = orig_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
 
-    for dy in 0..dst_h as usize {
-        let sy0 = ((dy as f32) * y_ratio) as usize;
-        let sy1 = (((dy + 1) as f32) * y_ratio).ceil() as usize;
-        let sy1 = sy1.clamp(sy0 + 1, oh);
-        let row_out = dy * (dst_w as usize) * 4;
+    for dy in 0..dh {
+        let sy0 = (dy * oh) / dh;
+        let sy1 = (((dy + 1) * oh + dh - 1) / dh).clamp(sy0 + 1, oh);
+        let row_out = dy * dw * 4;
+        let step_y = ((sy1 - sy0) / 4).max(1);
 
-        for dx in 0..dst_w as usize {
-            let sx0 = ((dx as f32) * x_ratio) as usize;
-            let sx1 = (((dx + 1) as f32) * x_ratio).ceil() as usize;
-            let sx1 = sx1.clamp(sx0 + 1, ow);
+        for dx in 0..dw {
+            let sx0 = (dx * ow) / dw;
+            let sx1 = (((dx + 1) * ow + dw - 1) / dw).clamp(sx0 + 1, ow);
 
             let mut r = 0u32;
             let mut g = 0u32;
@@ -627,7 +658,6 @@ pub fn maybe_downscale_rgba(
             let mut a = 0u32;
             let mut count = 0u32;
 
-            let step_y = ((sy1 - sy0) / 4).max(1);
             let step_x = ((sx1 - sx0) / 4).max(1);
             let mut sy = sy0;
             while sy < sy1 {
@@ -1088,6 +1118,10 @@ pub mod android_ndk_decode {
             }
 
             let header = get_header(decoder);
+            if header.is_null() {
+                delete(decoder);
+                return None;
+            }
             let orig_w = get_w(header).max(1) as u32;
             let orig_h = get_h(header).max(1) as u32;
 
@@ -1107,8 +1141,13 @@ pub mod android_ndk_decode {
                 (orig_w, orig_h)
             };
 
-            let _ = set_fmt(decoder, ANDROID_BITMAP_FORMAT_RGBA_8888);
-            let _ = set_size(decoder, dst_w as i32, dst_h as i32);
+            if super::check_image_dimensions(dst_w, dst_h).is_err()
+                || set_fmt(decoder, ANDROID_BITMAP_FORMAT_RGBA_8888) != 0
+                || set_size(decoder, dst_w as i32, dst_h as i32) != 0
+            {
+                delete(decoder);
+                return None;
+            }
 
             let desc = AHardwareBuffer_Desc {
                 width: dst_w,
@@ -1263,6 +1302,10 @@ pub mod android_ndk_decode {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "AImageDecoder failed"));
             }
             let header = get_header(decoder);
+            if header.is_null() {
+                delete(decoder);
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "Null AImageDecoder header"));
+            }
             let orig_w = get_w(header).max(1) as u32;
             let orig_h = get_h(header).max(1) as u32;
             let (dst_w, dst_h) = if max_dim > 0 && (orig_w > max_dim || orig_h > max_dim) {
@@ -1275,8 +1318,16 @@ pub mod android_ndk_decode {
                 (orig_w, orig_h)
             };
 
-            let _ = set_fmt(decoder, ANDROID_BITMAP_FORMAT_RGBA_8888);
-            let _ = set_size(decoder, dst_w as i32, dst_h as i32);
+            if super::check_image_dimensions(dst_w, dst_h).is_err()
+                || set_fmt(decoder, ANDROID_BITMAP_FORMAT_RGBA_8888) != 0
+                || set_size(decoder, dst_w as i32, dst_h as i32) != 0
+            {
+                delete(decoder);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "AImageDecoder rejected format or target size",
+                ));
+            }
             let stride = (dst_w as usize) * 4;
             let mut rgba = vec![0u8; stride * (dst_h as usize)];
             let rc = decode(decoder, rgba.as_mut_ptr() as *mut c_void, stride, rgba.len());

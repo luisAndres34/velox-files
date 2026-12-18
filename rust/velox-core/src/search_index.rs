@@ -350,19 +350,29 @@ impl GlobalSearchIndex {
         let mut subqueries: Vec<(Occur, Box<dyn Query>)> = Vec::new();
 
         for word in q.split_whitespace() {
-            if word.len() < 2 {
+            let char_count = word.chars().count();
+            if char_count < 2 {
                 continue;
             }
-            let token_len = word.len().min(6);
-            let gram = &word[..token_len];
+            let prefix_end = word
+                .char_indices()
+                .nth(6)
+                .map(|(i, _)| i)
+                .unwrap_or(word.len());
+            let gram = &word[..prefix_end];
             let term = Term::from_field_text(self.f_name, gram);
             subqueries.push((
                 Occur::Must,
                 Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
             ));
             // Add trailing n-gram for longer queries to sharpen precision
-            if word.len() > 6 {
-                let tail_gram = &word[word.len() - 6..];
+            if char_count > 6 {
+                let tail_start = word
+                    .char_indices()
+                    .nth(char_count - 6)
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                let tail_gram = &word[tail_start..];
                 let term2 = Term::from_field_text(self.f_name, tail_gram);
                 subqueries.push((
                     Occur::Must,
@@ -411,27 +421,14 @@ impl GlobalSearchIndex {
                 .get_first(self.f_category)
                 .and_then(|v| v.as_u64())
                 .unwrap_or(8) as u8;
-            let mut size = doc
+            let size = doc
                 .get_first(self.f_size)
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
-            let mut mtime = doc
+            let mtime = doc
                 .get_first(self.f_mtime)
                 .and_then(|v| v.as_i64())
                 .unwrap_or(0);
-
-            // Lazily enrich visible top hits with live metadata
-            if let Ok(meta) = std::fs::symlink_metadata(&path) {
-                if !is_dir {
-                    size = meta.len();
-                }
-                mtime = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(mtime);
-            }
 
             results.push(GlobalSearchHit {
                 path,
@@ -443,6 +440,43 @@ impl GlobalSearchIndex {
             });
             if results.len() >= limit {
                 break;
+            }
+        }
+
+        // Enrich visible top hits with live metadata in parallel across UFS_IO_POOL
+        if results.len() > 8 {
+            let live_meta = crate::pool::UFS_IO_POOL.scope_batch(results.len(), |i| {
+                let hit = &results[i];
+                std::fs::symlink_metadata(&hit.path).ok().map(|meta| {
+                    let sz = if hit.is_dir { hit.size } else { meta.len() };
+                    let mt = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(hit.mtime);
+                    (sz, mt)
+                })
+            });
+            for (hit, meta_opt) in results.iter_mut().zip(live_meta.into_iter()) {
+                if let Some((sz, mt)) = meta_opt {
+                    hit.size = sz;
+                    hit.mtime = mt;
+                }
+            }
+        } else {
+            for hit in &mut results {
+                if let Ok(meta) = std::fs::symlink_metadata(&hit.path) {
+                    if !hit.is_dir {
+                        hit.size = meta.len();
+                    }
+                    hit.mtime = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(hit.mtime);
+                }
             }
         }
         results

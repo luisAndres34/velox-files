@@ -120,7 +120,8 @@ class FastTextCanvasView(context: Context) : View(context) {
         object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(detector: ScaleGestureDetector): Boolean {
                 val oldLineH = lineHeightPx
-                val focusedLine = scrollLine + (detector.focusY / oldLineH)
+                val relFocusY = (detector.focusY - paddingTop).coerceAtLeast(0f)
+                val focusedLine = scrollLine + (relFocusY / oldLineH)
                 fontSizeSp = (fontSizeSp * detector.scaleFactor).coerceIn(8.5f, 26f)
                 applyFontMetrics()
                 wrapSegLru.clear()
@@ -130,7 +131,7 @@ class FastTextCanvasView(context: Context) : View(context) {
                     wrapSubLineOffset = wrapSubLineOffset.coerceIn(0.0, (segCount - 1).coerceAtLeast(0).toDouble())
                 } else {
                     val maxRow = maxScrollRow()
-                    scrollLine = (focusedLine - (detector.focusY / lineHeightPx)).coerceIn(0.0, maxRow)
+                    scrollLine = (focusedLine - (relFocusY / lineHeightPx)).coerceIn(0.0, maxRow)
                 }
                 notifyScrollPosition()
                 invalidate()
@@ -154,8 +155,31 @@ class FastTextCanvasView(context: Context) : View(context) {
 
             override fun onLongPress(e: MotionEvent) {
                 if (hexMode || docId == 0L) return
-                val row = (floor(scrollLine).toLong() + (e.y / lineHeightPx).toLong())
-                    .coerceIn(0L, (totalLines - 1L).coerceAtLeast(0L))
+                val relY = (e.y - paddingTop).coerceAtLeast(0f)
+                val row = if (wordWrap) {
+                    val startSubInt = floor(wrapSubLineOffset).toInt().coerceAtLeast(0)
+                    val subFracPx = ((wrapSubLineOffset - startSubInt) * lineHeightPx).toFloat()
+                    var curY = -subFracPx
+                    var lineNum = floor(scrollLine).toLong().coerceAtLeast(0L)
+                    val textW = currentTextAreaWidth()
+                    var hitRow = lineNum
+                    while (lineNum < totalLines) {
+                        val segCount = (getWrappedSegmentsForLine(lineNum, textW).size / 2).coerceAtLeast(1)
+                        val firstSeg = if (lineNum == floor(scrollLine).toLong()) startSubInt.coerceIn(0, segCount - 1) else 0
+                        val visSegs = (segCount - firstSeg).coerceAtLeast(1)
+                        val nextY = curY + visSegs * lineHeightPx
+                        hitRow = lineNum
+                        if (relY < nextY) break
+                        curY = nextY
+                        lineNum++
+                    }
+                    hitRow.coerceIn(0L, (totalLines - 1L).coerceAtLeast(0L))
+                } else {
+                    val firstRow = floor(scrollLine).toLong().coerceAtLeast(0L)
+                    val fracOffsetPx = ((scrollLine - firstRow) * lineHeightPx).toFloat()
+                    (firstRow + floor(((relY + fracOffsetPx) / lineHeightPx).toDouble()).toLong())
+                        .coerceIn(0L, (totalLines - 1L).coerceAtLeast(0L))
+                }
                 val line = ensureLineInCache(row)
                 if (line.isNotEmpty()) {
                     highlightedRow = row
@@ -559,8 +583,9 @@ class FastTextCanvasView(context: Context) : View(context) {
     }
 
     private fun visibleRowCount(): Int {
-        if (height <= 0) return 40
-        return ceil(height / lineHeightPx).toInt() + 2
+        val availH = (height - paddingTop - paddingBottom).coerceAtLeast(0)
+        if (availH <= 0) return 40
+        return ceil(availH / lineHeightPx).toInt() + 2
     }
 
     private fun computeGutterWidth(): Float {
@@ -688,8 +713,9 @@ class FastTextCanvasView(context: Context) : View(context) {
         val textAreaLeft = gutterWidth + 8f * density
         val textAreaWidth = (w - textAreaLeft - 12f * density).coerceAtLeast(60f * density)
 
+        val padTop = paddingTop.toFloat()
         val save = canvas.save()
-        canvas.clipRect(gutterWidth, 0f, w, h)
+        canvas.clipRect(gutterWidth, padTop, w, h)
 
         if (wordWrap) {
             drawWrappedLines(
@@ -705,7 +731,7 @@ class FastTextCanvasView(context: Context) : View(context) {
         for (i in 0 until visCount) {
             val lineNum = firstRow + i
             if (lineNum >= totalLines) break
-            val topY = i * lineHeightPx - fracOffsetPx
+            val topY = padTop + i * lineHeightPx - fracOffsetPx
             if (lineNum == highlightedRow) {
                 canvas.drawRect(gutterWidth, topY, w, topY + lineHeightPx, highlightRowPaint)
             }
@@ -753,11 +779,13 @@ class FastTextCanvasView(context: Context) : View(context) {
 
         // Draw line numbers in gutter only when enabled
         if (showLineNumbers && gutterWidth > 0f) {
+            val gutterSave = canvas.save()
+            canvas.clipRect(0f, padTop, gutterWidth, h)
             gutterTextPaint.textAlign = Paint.Align.RIGHT
             for (i in 0 until visCount) {
                 val lineNum = firstRow + i
                 if (lineNum >= totalLines) break
-                val topY = i * lineHeightPx - fracOffsetPx
+                val topY = padTop + i * lineHeightPx - fracOffsetPx
                 canvas.drawText(
                     (lineNum + 1L).toString(),
                     gutterWidth - 6f * density,
@@ -765,6 +793,7 @@ class FastTextCanvasView(context: Context) : View(context) {
                     gutterTextPaint
                 )
             }
+            canvas.restoreToCount(gutterSave)
         }
     }
 
@@ -787,7 +816,7 @@ class FastTextCanvasView(context: Context) : View(context) {
     ) {
         val startSubInt = floor(wrapSubLineOffset).toInt().coerceAtLeast(0)
         val subFracPx = ((wrapSubLineOffset - startSubInt) * lineHeightPx).toFloat()
-        var curY = -subFracPx
+        var curY = paddingTop.toFloat() - subFracPx
         var lineNum = firstRow
         val gutterPairs = ArrayList<Pair<Long, Float>>(64)
 
@@ -942,10 +971,13 @@ class FastTextCanvasView(context: Context) : View(context) {
         val hexColX = padL + hexOffsetColW
         val asciiX = hexColX + hexDataColW
 
+        val padTop = paddingTop.toFloat()
+        val hexSave = canvas.save()
+        canvas.clipRect(0f, padTop, w, h)
         for (i in 0 until visCount) {
             val row = firstRow + i
             if (row >= total) break
-            val topY = i * lineHeightPx - fracOffsetPx
+            val topY = padTop + i * lineHeightPx - fracOffsetPx
             if (row == highlightedRow) {
                 canvas.drawRect(0f, topY, w, topY + lineHeightPx, highlightRowPaint)
             }
@@ -987,5 +1019,6 @@ class FastTextCanvasView(context: Context) : View(context) {
             }
             canvas.drawText(hexLineBuilder, 0, hexLineBuilder.length, asciiX, topY + baselineOffset, hexAsciiPaint)
         }
+        canvas.restoreToCount(hexSave)
     }
 }

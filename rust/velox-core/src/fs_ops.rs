@@ -71,12 +71,68 @@ pub fn delete_entry(path: &str) -> io::Result<()> {
     }
 }
 
+/// Canonicalizes a path even when its leaf (or trailing components) does not yet exist on disk.
+fn canonicalize_best_effort(path: &Path) -> Option<std::path::PathBuf> {
+    if let Ok(c) = fs::canonicalize(path) {
+        return Some(c);
+    }
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        suffix.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(mut base) = fs::canonicalize(parent) {
+            for comp in suffix.into_iter().rev() {
+                base.push(comp);
+            }
+            return Some(base);
+        }
+        cur = parent;
+    }
+    None
+}
+
+/// Returns `true` if `dst` is the same path as `src` or a descendant inside `src`.
+fn is_same_or_descendant(src: &Path, dst: &Path) -> bool {
+    let (Some(c_src), Some(c_dst)) = (
+        canonicalize_best_effort(src),
+        canonicalize_best_effort(dst),
+    ) else {
+        return false;
+    };
+    c_dst == c_src || c_dst.starts_with(&c_src)
+}
+
 /// Copies a file or directory recursively. On Linux/Android uses kernel `copy_file_range`
 /// for zero-copy same-filesystem transfers, with automatic fallback to buffered copy.
 pub fn copy_entry(src: &str, dst: &str) -> io::Result<u64> {
     let src_path = Path::new(src);
     let dst_path = Path::new(dst);
+    if is_same_or_descendant(src_path, dst_path) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Destination cannot be the same as or inside the source",
+        ));
+    }
     let meta = fs::symlink_metadata(src_path)?;
+    if meta.file_type().is_symlink() {
+        #[cfg(unix)]
+        {
+            let target = fs::read_link(src_path)?;
+            let _ = fs::remove_file(dst_path);
+            std::os::unix::fs::symlink(target, dst_path)?;
+            return Ok(0);
+        }
+        #[cfg(not(unix))]
+        {
+            return Ok(0);
+        }
+    }
     if meta.is_dir() {
         fs::create_dir_all(dst_path)?;
         let mut total = 0u64;
@@ -96,11 +152,35 @@ pub fn copy_entry(src: &str, dst: &str) -> io::Result<u64> {
 }
 
 pub fn move_entry(src: &str, dst: &str) -> io::Result<()> {
+    let src_path = Path::new(src);
+    let dst_path = Path::new(dst);
+    if let (Some(c_src), Some(c_dst)) = (
+        canonicalize_best_effort(src_path),
+        canonicalize_best_effort(dst_path),
+    ) {
+        if c_src == c_dst {
+            return Ok(());
+        }
+        if c_dst.starts_with(&c_src) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Cannot move directory into itself",
+            ));
+        }
+    }
     match fs::rename(src, dst) {
         Ok(()) => Ok(()),
-        Err(_) => {
-            copy_entry(src, dst)?;
-            delete_entry(src)
+        Err(e) => {
+            #[cfg(unix)]
+            let is_exdev = e.raw_os_error() == Some(libc::EXDEV);
+            #[cfg(not(unix))]
+            let is_exdev = e.kind() == io::ErrorKind::CrossesDevices;
+            if is_exdev {
+                copy_entry(src, dst)?;
+                delete_entry(src)
+            } else {
+                Err(e)
+            }
         }
     }
 }
@@ -329,10 +409,32 @@ pub fn copy_entry_with_progress_full(
         return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
     }
     let src_path = Path::new(src);
+    if is_same_or_descendant(src_path, Path::new(dst)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Destination cannot be the same as or inside the source",
+        ));
+    }
     let Some(target_dst) = resolve_conflict_path(Path::new(dst), conflict_mode) else {
-        return Ok(0);
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "Skipped"));
     };
     let meta = fs::symlink_metadata(src_path)?;
+    if meta.file_type().is_symlink() {
+        #[cfg(unix)]
+        {
+            let target = fs::read_link(src_path)?;
+            let _ = fs::remove_file(&target_dst);
+            std::os::unix::fs::symlink(target, &target_dst)?;
+            if let Some(fd) = files_done {
+                fd.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(0);
+        }
+        #[cfg(not(unix))]
+        {
+            return Ok(0);
+        }
+    }
     if meta.is_dir() {
         fs::create_dir_all(&target_dst)?;
         let mut total = 0u64;
@@ -343,14 +445,18 @@ pub fn copy_entry_with_progress_full(
             let item = item?;
             let child_src = item.path();
             let child_dst = target_dst.join(item.file_name());
-            total += copy_entry_with_progress_full(
+            match copy_entry_with_progress_full(
                 &child_src.to_string_lossy(),
                 &child_dst.to_string_lossy(),
                 conflict_mode,
                 cancel,
                 bytes_done,
                 files_done,
-            )?;
+            ) {
+                Ok(n) => total += n,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
         }
         Ok(total)
     } else {
@@ -565,201 +671,306 @@ pub struct StorageAnalysisReport {
 pub fn analyze_storage(root: &str, top_limit: usize) -> io::Result<StorageAnalysisReport> {
     use std::cmp::Reverse;
     use std::collections::{BinaryHeap, HashMap};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
+    const MAX_SCAN: usize = 150_000;
+    const MAX_EMPTY_DIRS: usize = 300;
+
+    #[derive(Default)]
+    struct PartialAnalysis {
+        total_files: u64,
+        total_dirs: u64,
+        total_bytes: u64,
+        top_folders_map: HashMap<String, u64>,
+        largest_heap: BinaryHeap<Reverse<(u64, String)>>,
+        by_size: HashMap<u64, Vec<String>>,
+        empty_dirs: Vec<String>,
+        orphan_apks: Vec<(u64, String)>,
+    }
+
+    let walk_analyze_subtree = |initial: Vec<(std::path::PathBuf, Option<String>)>,
+                                visited: &AtomicUsize|
+     -> PartialAnalysis {
+        let mut part = PartialAnalysis {
+            largest_heap: BinaryHeap::with_capacity(top_limit + 1),
+            ..Default::default()
+        };
+        let mut stack = initial;
+
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        let mut raw_buf: Vec<std::mem::MaybeUninit<u8>> =
+            vec![std::mem::MaybeUninit::uninit(); 64 * 1024];
+
+        while let Some((dir, top_bucket)) = stack.pop() {
+            if visited.load(Ordering::Relaxed) > MAX_SCAN {
+                break;
+            }
+            let mut dir_has_children = false;
+
+            #[cfg(any(target_os = "android", target_os = "linux"))]
+            {
+                use rustix::fd::AsFd;
+                use rustix::fs::{open, statat, AtFlags, FileType, Mode, OFlags, RawDir};
+                let Ok(fd) = open(
+                    &dir,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                    Mode::empty(),
+                ) else {
+                    continue;
+                };
+                let dir_str = dir.to_string_lossy();
+                let dir_base = dir_str.trim_end_matches('/');
+                let mut stat_targets: Vec<(std::ffi::CString, String, bool, bool)> = Vec::new();
+                {
+                    let mut raw_dir = RawDir::new(fd.as_fd(), &mut raw_buf);
+                    while let Some(entry_res) = raw_dir.next() {
+                        if visited.fetch_add(1, Ordering::Relaxed) > MAX_SCAN {
+                            break;
+                        }
+                        let Ok(entry) = entry_res else { break };
+                        let name_c = entry.file_name();
+                        let name_bytes = name_c.to_bytes();
+                        if name_bytes.is_empty() || name_bytes == b"." || name_bytes == b".." {
+                            continue;
+                        }
+                        dir_has_children = true;
+                        if name_bytes == b".velox_trash" {
+                            continue;
+                        }
+                        let ft = entry.file_type();
+                        if ft == FileType::Symlink {
+                            continue;
+                        }
+                        let name_str = String::from_utf8_lossy(name_bytes);
+                        let mut p_str = String::with_capacity(dir_base.len() + 1 + name_str.len());
+                        p_str.push_str(dir_base);
+                        p_str.push('/');
+                        p_str.push_str(&name_str);
+
+                        if ft == FileType::Directory {
+                            part.total_dirs += 1;
+                            let bucket = top_bucket.clone().unwrap_or_else(|| p_str.clone());
+                            stack.push((std::path::PathBuf::from(p_str), Some(bucket)));
+                        } else if ft == FileType::RegularFile || ft == FileType::Unknown {
+                            let is_apk =
+                                crate::soa::classify_category(name_bytes, crate::soa::FTYPE_FILE)
+                                    == crate::soa::CAT_APK;
+                            if let Ok(c_owned) = std::ffi::CString::new(name_bytes) {
+                                stat_targets.push((c_owned, p_str, ft == FileType::Unknown, is_apk));
+                            }
+                        }
+                    }
+                }
+
+                let dfd = fd.as_fd();
+                let stat_one = |idx: usize| -> (bool, bool, u64) {
+                    let (ref c_name, _, is_unknown, _) = stat_targets[idx];
+                    match statat(dfd, c_name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW) {
+                        Ok(st) => {
+                            if is_unknown {
+                                let m = (st.st_mode as u32) & 0o170000;
+                                (m == 0o040000, m == 0o100000, st.st_size as u64)
+                            } else {
+                                (false, true, st.st_size as u64)
+                            }
+                        }
+                        Err(_) => (false, !is_unknown, 0),
+                    }
+                };
+
+                let results: Vec<(bool, bool, u64)> = if stat_targets.len() > 64 {
+                    crate::pool::UFS_IO_POOL.scope_batch(stat_targets.len(), stat_one)
+                } else {
+                    (0..stat_targets.len()).map(stat_one).collect()
+                };
+
+                for ((_, p_str, _, is_apk), (is_dir, is_file, sz)) in
+                    stat_targets.into_iter().zip(results.into_iter())
+                {
+                    if is_dir {
+                        part.total_dirs += 1;
+                        let bucket = top_bucket.clone().unwrap_or_else(|| p_str.clone());
+                        stack.push((std::path::PathBuf::from(p_str), Some(bucket)));
+                    } else if is_file {
+                        part.total_files += 1;
+                        part.total_bytes = part.total_bytes.saturating_add(sz);
+                        if let Some(ref b) = top_bucket {
+                            *part.top_folders_map.entry(b.clone()).or_insert(0) += sz;
+                        }
+                        if is_apk {
+                            part.orphan_apks.push((sz, p_str.clone()));
+                        }
+                        if sz > 0 {
+                            if part.largest_heap.len() < top_limit {
+                                part.largest_heap.push(Reverse((sz, p_str.clone())));
+                            } else if let Some(Reverse((min_sz, _))) = part.largest_heap.peek() {
+                                if sz > *min_sz {
+                                    part.largest_heap.pop();
+                                    part.largest_heap.push(Reverse((sz, p_str.clone())));
+                                }
+                            }
+                        }
+                        if sz >= 64 * 1024 {
+                            part.by_size.entry(sz).or_default().push(p_str);
+                        }
+                    }
+                }
+            }
+            #[cfg(not(any(target_os = "android", target_os = "linux")))]
+            {
+                let Ok(rd) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                for item in rd.flatten() {
+                    if visited.fetch_add(1, Ordering::Relaxed) > MAX_SCAN {
+                        break;
+                    }
+                    dir_has_children = true;
+                    let fname = item.file_name();
+                    if fname == ".velox_trash" {
+                        continue;
+                    }
+                    let Ok(ft) = item.file_type() else { continue };
+                    if ft.is_symlink() {
+                        continue;
+                    }
+                    let p = item.path();
+                    let p_str = p.to_string_lossy().into_owned();
+                    if ft.is_dir() {
+                        part.total_dirs += 1;
+                        let bucket = top_bucket.clone().unwrap_or_else(|| p_str.clone());
+                        stack.push((p, Some(bucket)));
+                    } else if ft.is_file() {
+                        let sz = item.metadata().map(|m| m.len()).unwrap_or(0);
+                        part.total_files += 1;
+                        part.total_bytes = part.total_bytes.saturating_add(sz);
+                        if let Some(ref b) = top_bucket {
+                            *part.top_folders_map.entry(b.clone()).or_insert(0) += sz;
+                        }
+                        let nb = fname.to_string_lossy();
+                        if crate::soa::classify_category(nb.as_bytes(), crate::soa::FTYPE_FILE)
+                            == crate::soa::CAT_APK
+                        {
+                            part.orphan_apks.push((sz, p_str.clone()));
+                        }
+                        if sz > 0 {
+                            if part.largest_heap.len() < top_limit {
+                                part.largest_heap.push(Reverse((sz, p_str.clone())));
+                            } else if let Some(Reverse((min_sz, _))) = part.largest_heap.peek() {
+                                if sz > *min_sz {
+                                    part.largest_heap.pop();
+                                    part.largest_heap.push(Reverse((sz, p_str.clone())));
+                                }
+                            }
+                        }
+                        if sz >= 64 * 1024 {
+                            part.by_size.entry(sz).or_default().push(p_str);
+                        }
+                    }
+                }
+            }
+
+            if !dir_has_children && top_bucket.is_some() && part.empty_dirs.len() < MAX_EMPTY_DIRS {
+                part.empty_dirs.push(dir.to_string_lossy().into_owned());
+            }
+        }
+        part
+    };
+
+    // Split root's immediate children so every top-level subtree (DCIM, Download, Android, Documents...)
+    // scans concurrently across all 6 UFS worker threads!
     let root_path = Path::new(root);
+    let visited = AtomicUsize::new(0);
+    let mut top_subdirs: Vec<(std::path::PathBuf, Option<String>)> = Vec::new();
     let mut total_files = 0u64;
     let mut total_dirs = 0u64;
     let mut total_bytes = 0u64;
     let mut top_folders_map: HashMap<String, u64> = HashMap::new();
-    let mut largest_heap: BinaryHeap<Reverse<(u64, String)>> = BinaryHeap::with_capacity(top_limit + 1);
+    let mut largest_heap: BinaryHeap<Reverse<(u64, String)>> =
+        BinaryHeap::with_capacity(top_limit + 1);
     let mut by_size: HashMap<u64, Vec<String>> = HashMap::new();
     let mut empty_dirs: Vec<String> = Vec::new();
     let mut orphan_apks: Vec<(u64, String)> = Vec::new();
 
-    let mut stack: Vec<(std::path::PathBuf, Option<String>)> = vec![(root_path.to_path_buf(), None)];
-    let mut visited = 0usize;
-    const MAX_SCAN: usize = 150_000;
-    const MAX_EMPTY_DIRS: usize = 300;
-
-    #[cfg(any(target_os = "android", target_os = "linux"))]
-    let mut raw_buf: Vec<std::mem::MaybeUninit<u8>> =
-        vec![std::mem::MaybeUninit::uninit(); 64 * 1024];
-
-    while let Some((dir, top_bucket)) = stack.pop() {
-        let mut dir_has_children = false;
-
-        #[cfg(any(target_os = "android", target_os = "linux"))]
-        {
-            use rustix::fd::AsFd;
-            use rustix::fs::{open, statat, AtFlags, FileType, Mode, OFlags, RawDir};
-            let Ok(fd) = open(
-                &dir,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                Mode::empty(),
-            ) else {
+    if let Ok(rd) = fs::read_dir(root_path) {
+        for item in rd.flatten() {
+            visited.fetch_add(1, Ordering::Relaxed);
+            let fname = item.file_name();
+            if fname == ".velox_trash" {
                 continue;
-            };
-            let dir_str = dir.to_string_lossy();
-            let dir_base = dir_str.trim_end_matches('/');
-            // Batch RawDir entries per folder so large directories (> 64 files, e.g. DCIM/Camera)
-            // execute `statat` concurrently across `UFS_IO_POOL` instead of serially!
-            let mut stat_targets: Vec<(std::ffi::CString, String, bool, bool)> = Vec::new();
-            {
-                let mut raw_dir = RawDir::new(fd.as_fd(), &mut raw_buf);
-                while let Some(entry_res) = raw_dir.next() {
-                    visited += 1;
-                    if visited > MAX_SCAN {
-                        break;
-                    }
-                    let Ok(entry) = entry_res else { break };
-                    let name_c = entry.file_name();
-                    let name_bytes = name_c.to_bytes();
-                    if name_bytes.is_empty() || name_bytes == b"." || name_bytes == b".." {
-                        continue;
-                    }
-                    dir_has_children = true;
-                    if name_bytes == b".velox_trash" {
-                        continue;
-                    }
-                    let ft = entry.file_type();
-                    if ft == FileType::Symlink {
-                        continue;
-                    }
-                    let name_str = String::from_utf8_lossy(name_bytes);
-                    let mut p_str = String::with_capacity(dir_base.len() + 1 + name_str.len());
-                    p_str.push_str(dir_base);
-                    p_str.push('/');
-                    p_str.push_str(&name_str);
-
-                    if ft == FileType::Directory {
-                        total_dirs += 1;
-                        let bucket = top_bucket.clone().unwrap_or_else(|| p_str.clone());
-                        stack.push((std::path::PathBuf::from(p_str), Some(bucket)));
-                    } else if ft == FileType::RegularFile || ft == FileType::Unknown {
-                        let is_apk = crate::soa::classify_category(name_bytes, crate::soa::FTYPE_FILE)
-                            == crate::soa::CAT_APK;
-                        if let Ok(c_owned) = std::ffi::CString::new(name_bytes) {
-                            stat_targets.push((c_owned, p_str, ft == FileType::Unknown, is_apk));
-                        }
-                    }
-                }
             }
-
-            let dfd = fd.as_fd();
-            let stat_one = |idx: usize| -> (bool, bool, u64) {
-                let (ref c_name, _, is_unknown, _) = stat_targets[idx];
-                match statat(dfd, c_name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW) {
-                    Ok(st) => {
-                        if is_unknown {
-                            let m = (st.st_mode as u32) & 0o170000;
-                            (m == 0o040000, m == 0o100000, st.st_size as u64)
-                        } else {
-                            (false, true, st.st_size as u64)
-                        }
-                    }
-                    Err(_) => (false, !is_unknown, 0),
-                }
-            };
-
-            let results: Vec<(bool, bool, u64)> = if stat_targets.len() > 64 {
-                crate::pool::UFS_IO_POOL.scope_batch(stat_targets.len(), stat_one)
-            } else {
-                (0..stat_targets.len()).map(stat_one).collect()
-            };
-
-            for ((_, p_str, _, is_apk), (is_dir, is_file, sz)) in
-                stat_targets.into_iter().zip(results.into_iter())
-            {
-                if is_dir {
-                    total_dirs += 1;
-                    let bucket = top_bucket.clone().unwrap_or_else(|| p_str.clone());
-                    stack.push((std::path::PathBuf::from(p_str), Some(bucket)));
-                } else if is_file {
-                    total_files += 1;
-                    total_bytes = total_bytes.saturating_add(sz);
-                    if let Some(ref b) = top_bucket {
-                        *top_folders_map.entry(b.clone()).or_insert(0) += sz;
-                    }
-                    if is_apk {
-                        orphan_apks.push((sz, p_str.clone()));
-                    }
-                    if sz > 0 {
-                        if largest_heap.len() < top_limit {
-                            largest_heap.push(Reverse((sz, p_str.clone())));
-                        } else if let Some(Reverse((min_sz, _))) = largest_heap.peek() {
-                            if sz > *min_sz {
-                                largest_heap.pop();
-                                largest_heap.push(Reverse((sz, p_str.clone())));
-                            }
-                        }
-                    }
-                    if sz >= 64 * 1024 {
-                        by_size.entry(sz).or_default().push(p_str);
-                    }
-                }
-            }
-        }
-        #[cfg(not(any(target_os = "android", target_os = "linux")))]
-        {
-            let Ok(rd) = fs::read_dir(&dir) else {
+            let Ok(ft) = item.file_type() else { continue };
+            if ft.is_symlink() {
                 continue;
-            };
-            for item in rd.flatten() {
-                visited += 1;
-                if visited > MAX_SCAN {
-                    break;
+            }
+            let p = item.path();
+            let p_str = p.to_string_lossy().into_owned();
+            if ft.is_dir() {
+                total_dirs += 1;
+                top_subdirs.push((p, Some(p_str)));
+            } else if ft.is_file() {
+                let sz = item.metadata().map(|m| m.len()).unwrap_or(0);
+                total_files += 1;
+                total_bytes = total_bytes.saturating_add(sz);
+                let nb = fname.to_string_lossy();
+                if crate::soa::classify_category(nb.as_bytes(), crate::soa::FTYPE_FILE)
+                    == crate::soa::CAT_APK
+                {
+                    orphan_apks.push((sz, p_str.clone()));
                 }
-                dir_has_children = true;
-                let fname = item.file_name();
-                if fname == ".velox_trash" {
-                    continue;
-                }
-                let Ok(ft) = item.file_type() else { continue };
-                if ft.is_symlink() {
-                    continue;
-                }
-                let p = item.path();
-                let p_str = p.to_string_lossy().into_owned();
-                if ft.is_dir() {
-                    total_dirs += 1;
-                    let bucket = top_bucket.clone().unwrap_or_else(|| p_str.clone());
-                    stack.push((p, Some(bucket)));
-                } else if ft.is_file() {
-                    let sz = item.metadata().map(|m| m.len()).unwrap_or(0);
-                    total_files += 1;
-                    total_bytes = total_bytes.saturating_add(sz);
-                    if let Some(ref b) = top_bucket {
-                        *top_folders_map.entry(b.clone()).or_insert(0) += sz;
-                    }
-                    let nb = fname.to_string_lossy();
-                    if crate::soa::classify_category(nb.as_bytes(), crate::soa::FTYPE_FILE)
-                        == crate::soa::CAT_APK
-                    {
-                        orphan_apks.push((sz, p_str.clone()));
-                    }
-                    if sz > 0 {
-                        if largest_heap.len() < top_limit {
+                if sz > 0 {
+                    if largest_heap.len() < top_limit {
+                        largest_heap.push(Reverse((sz, p_str.clone())));
+                    } else if let Some(Reverse((min_sz, _))) = largest_heap.peek() {
+                        if sz > *min_sz {
+                            largest_heap.pop();
                             largest_heap.push(Reverse((sz, p_str.clone())));
-                        } else if let Some(Reverse((min_sz, _))) = largest_heap.peek() {
-                            if sz > *min_sz {
-                                largest_heap.pop();
-                                largest_heap.push(Reverse((sz, p_str.clone())));
-                            }
                         }
                     }
-                    if sz >= 64 * 1024 {
-                        by_size.entry(sz).or_default().push(p_str);
-                    }
+                }
+                if sz >= 64 * 1024 {
+                    by_size.entry(sz).or_default().push(p_str);
                 }
             }
         }
+    }
 
-        if !dir_has_children && top_bucket.is_some() && empty_dirs.len() < MAX_EMPTY_DIRS {
-            empty_dirs.push(dir.to_string_lossy().into_owned());
+    let partials = if top_subdirs.len() > 1 {
+        crate::pool::UFS_IO_POOL.scope_batch(top_subdirs.len(), |idx| {
+            walk_analyze_subtree(vec![top_subdirs[idx].clone()], &visited)
+        })
+    } else if !top_subdirs.is_empty() {
+        vec![walk_analyze_subtree(top_subdirs, &visited)]
+    } else {
+        Vec::new()
+    };
+
+    for part in partials {
+        total_files += part.total_files;
+        total_dirs += part.total_dirs;
+        total_bytes = total_bytes.saturating_add(part.total_bytes);
+        for (k, v) in part.top_folders_map {
+            *top_folders_map.entry(k).or_insert(0) += v;
         }
-        if visited > MAX_SCAN {
-            break;
+        for Reverse((sz, p)) in part.largest_heap {
+            if largest_heap.len() < top_limit {
+                largest_heap.push(Reverse((sz, p)));
+            } else if let Some(Reverse((min_sz, _))) = largest_heap.peek() {
+                if sz > *min_sz {
+                    largest_heap.pop();
+                    largest_heap.push(Reverse((sz, p)));
+                }
+            }
         }
+        for (sz, paths) in part.by_size {
+            by_size.entry(sz).or_default().extend(paths);
+        }
+        for ed in part.empty_dirs {
+            if empty_dirs.len() < MAX_EMPTY_DIRS {
+                empty_dirs.push(ed);
+            }
+        }
+        orphan_apks.extend(part.orphan_apks);
     }
 
     let mut top_folders: Vec<(u64, String)> = top_folders_map
@@ -885,151 +1096,212 @@ fn now_unix_secs() -> i64 {
 /// Scans `root` recursively (parallel `statat` on `UFS_IO_POOL`) to compute per-category counts,
 /// byte totals, and recent-7-day file stats for the Inicio Dashboard.
 pub fn scan_storage_categories(root: &str) -> io::Result<CategorySummary> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     let mut summary = CategorySummary::default();
     let recent_cutoff = now_unix_secs().saturating_sub(7 * 86_400);
-    let mut stack: Vec<std::path::PathBuf> = vec![Path::new(root).to_path_buf()];
-    let mut visited = 0usize;
+    let visited = AtomicUsize::new(0);
     const MAX_SCAN: usize = 150_000;
 
-    #[cfg(any(target_os = "android", target_os = "linux"))]
-    let mut raw_buf: Vec<std::mem::MaybeUninit<u8>> =
-        vec![std::mem::MaybeUninit::uninit(); 64 * 1024];
+    let walk_cat_subtree = |start_dir: std::path::PathBuf| -> CategorySummary {
+        let mut local = CategorySummary::default();
+        let mut stack = vec![start_dir];
 
-    while let Some(dir) = stack.pop() {
         #[cfg(any(target_os = "android", target_os = "linux"))]
-        {
-            use rustix::fd::AsFd;
-            use rustix::fs::{open, statat, AtFlags, FileType, Mode, OFlags, RawDir};
-            let Ok(fd) = open(
-                &dir,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                Mode::empty(),
-            ) else {
-                continue;
-            };
-            let dir_str = dir.to_string_lossy();
-            let dir_base = dir_str.trim_end_matches('/');
-            let mut stat_targets: Vec<(std::ffi::CString, String, bool, usize)> = Vec::new();
-            {
-                let mut raw_dir = RawDir::new(fd.as_fd(), &mut raw_buf);
-                while let Some(entry_res) = raw_dir.next() {
-                    visited += 1;
-                    if visited > MAX_SCAN {
-                        break;
-                    }
-                    let Ok(entry) = entry_res else { break };
-                    let nb = entry.file_name().to_bytes();
-                    if nb.is_empty() || nb == b"." || nb == b".." {
-                        continue;
-                    }
-                    let ft = entry.file_type();
-                    if ft == FileType::Symlink {
-                        continue;
-                    }
-                    let name_str = String::from_utf8_lossy(nb);
-                    let mut p_str = String::with_capacity(dir_base.len() + 1 + name_str.len());
-                    p_str.push_str(dir_base);
-                    p_str.push('/');
-                    p_str.push_str(&name_str);
+        let mut raw_buf: Vec<std::mem::MaybeUninit<u8>> =
+            vec![std::mem::MaybeUninit::uninit(); 64 * 1024];
 
-                    if ft == FileType::Directory {
-                        if !should_skip_category_dir(nb, &p_str) {
+        while let Some(dir) = stack.pop() {
+            if visited.load(Ordering::Relaxed) > MAX_SCAN {
+                break;
+            }
+            #[cfg(any(target_os = "android", target_os = "linux"))]
+            {
+                use rustix::fd::AsFd;
+                use rustix::fs::{open, statat, AtFlags, FileType, Mode, OFlags, RawDir};
+                let Ok(fd) = open(
+                    &dir,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                    Mode::empty(),
+                ) else {
+                    continue;
+                };
+                let dir_str = dir.to_string_lossy();
+                let dir_base = dir_str.trim_end_matches('/');
+                let mut stat_targets: Vec<(std::ffi::CString, String, bool, usize)> = Vec::new();
+                {
+                    let mut raw_dir = RawDir::new(fd.as_fd(), &mut raw_buf);
+                    while let Some(entry_res) = raw_dir.next() {
+                        if visited.fetch_add(1, Ordering::Relaxed) > MAX_SCAN {
+                            break;
+                        }
+                        let Ok(entry) = entry_res else { break };
+                        let nb = entry.file_name().to_bytes();
+                        if nb.is_empty() || nb == b"." || nb == b".." {
+                            continue;
+                        }
+                        let ft = entry.file_type();
+                        if ft == FileType::Symlink {
+                            continue;
+                        }
+                        let name_str = String::from_utf8_lossy(nb);
+                        let mut p_str = String::with_capacity(dir_base.len() + 1 + name_str.len());
+                        p_str.push_str(dir_base);
+                        p_str.push('/');
+                        p_str.push_str(&name_str);
+
+                        if ft == FileType::Directory {
+                            if !should_skip_category_dir(nb, &p_str) {
+                                stack.push(std::path::PathBuf::from(p_str));
+                            }
+                        } else if ft == FileType::RegularFile || ft == FileType::Unknown {
+                            let cat = crate::soa::classify_category(nb, crate::soa::FTYPE_FILE);
+                            let bucket = category_to_bucket(cat);
+                            if let Ok(c_owned) = std::ffi::CString::new(nb) {
+                                stat_targets.push((c_owned, p_str, ft == FileType::Unknown, bucket));
+                            }
+                        }
+                    }
+                }
+
+                let dfd = fd.as_fd();
+                let stat_one = |idx: usize| -> (bool, bool, u64, i64) {
+                    let (ref c_name, _, is_unknown, _) = stat_targets[idx];
+                    match statat(dfd, c_name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW) {
+                        Ok(st) => {
+                            if is_unknown {
+                                let m = (st.st_mode as u32) & 0o170000;
+                                (m == 0o040000, m == 0o100000, st.st_size as u64, st.st_mtime as i64)
+                            } else {
+                                (false, true, st.st_size as u64, st.st_mtime as i64)
+                            }
+                        }
+                        Err(_) => (false, !is_unknown, 0, 0),
+                    }
+                };
+
+                let results: Vec<(bool, bool, u64, i64)> = if stat_targets.len() > 64 {
+                    crate::pool::UFS_IO_POOL.scope_batch(stat_targets.len(), stat_one)
+                } else {
+                    (0..stat_targets.len()).map(stat_one).collect()
+                };
+
+                for ((c_name, p_str, _, bucket), (is_dir, is_file, sz, mtime)) in
+                    stat_targets.into_iter().zip(results.into_iter())
+                {
+                    if is_dir {
+                        if !should_skip_category_dir(c_name.as_bytes(), &p_str) {
                             stack.push(std::path::PathBuf::from(p_str));
                         }
-                    } else if ft == FileType::RegularFile || ft == FileType::Unknown {
+                    } else if is_file {
+                        local.counts[bucket] += 1;
+                        local.bytes[bucket] = local.bytes[bucket].saturating_add(sz);
+                        if mtime >= recent_cutoff {
+                            local.recent_7d_count += 1;
+                            local.recent_7d_bytes = local.recent_7d_bytes.saturating_add(sz);
+                        }
+                    }
+                }
+            }
+            #[cfg(not(any(target_os = "android", target_os = "linux")))]
+            {
+                let Ok(rd) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                for item in rd.flatten() {
+                    if visited.fetch_add(1, Ordering::Relaxed) > MAX_SCAN {
+                        break;
+                    }
+                    let Ok(ft) = item.file_type() else { continue };
+                    if ft.is_symlink() {
+                        continue;
+                    }
+                    let p = item.path();
+                    let p_str = p.to_string_lossy().into_owned();
+                    let fname = item.file_name();
+                    let nb_cow = fname.to_string_lossy();
+                    let nb = nb_cow.as_bytes();
+                    if ft.is_dir() {
+                        if !should_skip_category_dir(nb, &p_str) {
+                            stack.push(p);
+                        }
+                    } else if ft.is_file() {
                         let cat = crate::soa::classify_category(nb, crate::soa::FTYPE_FILE);
                         let bucket = category_to_bucket(cat);
-                        if let Ok(c_owned) = std::ffi::CString::new(nb) {
-                            stat_targets.push((c_owned, p_str, ft == FileType::Unknown, bucket));
+                        let meta = item.metadata().ok();
+                        let sz = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                        let mtime = meta
+                            .and_then(|m| m.modified().ok())
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        local.counts[bucket] += 1;
+                        local.bytes[bucket] = local.bytes[bucket].saturating_add(sz);
+                        if mtime >= recent_cutoff {
+                            local.recent_7d_count += 1;
+                            local.recent_7d_bytes = local.recent_7d_bytes.saturating_add(sz);
                         }
-                    }
-                }
-            }
-
-            let dfd = fd.as_fd();
-            let stat_one = |idx: usize| -> (bool, bool, u64, i64) {
-                let (ref c_name, _, is_unknown, _) = stat_targets[idx];
-                match statat(dfd, c_name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW) {
-                    Ok(st) => {
-                        if is_unknown {
-                            let m = (st.st_mode as u32) & 0o170000;
-                            (m == 0o040000, m == 0o100000, st.st_size as u64, st.st_mtime as i64)
-                        } else {
-                            (false, true, st.st_size as u64, st.st_mtime as i64)
-                        }
-                    }
-                    Err(_) => (false, !is_unknown, 0, 0),
-                }
-            };
-
-            let results: Vec<(bool, bool, u64, i64)> = if stat_targets.len() > 64 {
-                crate::pool::UFS_IO_POOL.scope_batch(stat_targets.len(), stat_one)
-            } else {
-                (0..stat_targets.len()).map(stat_one).collect()
-            };
-
-            for ((c_name, p_str, _, bucket), (is_dir, is_file, sz, mtime)) in
-                stat_targets.into_iter().zip(results.into_iter())
-            {
-                if is_dir {
-                    if !should_skip_category_dir(c_name.as_bytes(), &p_str) {
-                        stack.push(std::path::PathBuf::from(p_str));
-                    }
-                } else if is_file {
-                    summary.counts[bucket] += 1;
-                    summary.bytes[bucket] = summary.bytes[bucket].saturating_add(sz);
-                    if mtime >= recent_cutoff {
-                        summary.recent_7d_count += 1;
-                        summary.recent_7d_bytes = summary.recent_7d_bytes.saturating_add(sz);
                     }
                 }
             }
         }
-        #[cfg(not(any(target_os = "android", target_os = "linux")))]
-        {
-            let Ok(rd) = fs::read_dir(&dir) else {
+        local
+    };
+
+    let mut top_subdirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(rd) = fs::read_dir(root) {
+        for item in rd.flatten() {
+            visited.fetch_add(1, Ordering::Relaxed);
+            let Ok(ft) = item.file_type() else { continue };
+            if ft.is_symlink() {
                 continue;
-            };
-            for item in rd.flatten() {
-                visited += 1;
-                if visited > MAX_SCAN {
-                    break;
+            }
+            let p = item.path();
+            let p_str = p.to_string_lossy().into_owned();
+            let fname = item.file_name();
+            let nb_cow = fname.to_string_lossy();
+            let nb = nb_cow.as_bytes();
+            if ft.is_dir() {
+                if !should_skip_category_dir(nb, &p_str) {
+                    top_subdirs.push(p);
                 }
-                let Ok(ft) = item.file_type() else { continue };
-                if ft.is_symlink() {
-                    continue;
-                }
-                let p = item.path();
-                let p_str = p.to_string_lossy().into_owned();
-                let fname = item.file_name();
-                let nb_cow = fname.to_string_lossy();
-                let nb = nb_cow.as_bytes();
-                if ft.is_dir() {
-                    if !should_skip_category_dir(nb, &p_str) {
-                        stack.push(p);
-                    }
-                } else if ft.is_file() {
-                    let cat = crate::soa::classify_category(nb, crate::soa::FTYPE_FILE);
-                    let bucket = category_to_bucket(cat);
-                    let meta = item.metadata().ok();
-                    let sz = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-                    let mtime = meta
-                        .and_then(|m| m.modified().ok())
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs() as i64)
-                        .unwrap_or(0);
-                    summary.counts[bucket] += 1;
-                    summary.bytes[bucket] = summary.bytes[bucket].saturating_add(sz);
-                    if mtime >= recent_cutoff {
-                        summary.recent_7d_count += 1;
-                        summary.recent_7d_bytes = summary.recent_7d_bytes.saturating_add(sz);
-                    }
+            } else if ft.is_file() {
+                let cat = crate::soa::classify_category(nb, crate::soa::FTYPE_FILE);
+                let bucket = category_to_bucket(cat);
+                let meta = item.metadata().ok();
+                let sz = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                let mtime = meta
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                summary.counts[bucket] += 1;
+                summary.bytes[bucket] = summary.bytes[bucket].saturating_add(sz);
+                if mtime >= recent_cutoff {
+                    summary.recent_7d_count += 1;
+                    summary.recent_7d_bytes = summary.recent_7d_bytes.saturating_add(sz);
                 }
             }
         }
-        if visited > MAX_SCAN {
-            break;
+    }
+
+    let partials = if top_subdirs.len() > 1 {
+        crate::pool::UFS_IO_POOL.scope_batch(top_subdirs.len(), |idx| {
+            walk_cat_subtree(top_subdirs[idx].clone())
+        })
+    } else if !top_subdirs.is_empty() {
+        vec![walk_cat_subtree(top_subdirs.remove(0))]
+    } else {
+        Vec::new()
+    };
+
+    for p in partials {
+        for i in 0..7 {
+            summary.counts[i] += p.counts[i];
+            summary.bytes[i] = summary.bytes[i].saturating_add(p.bytes[i]);
         }
+        summary.recent_7d_count += p.recent_7d_count;
+        summary.recent_7d_bytes = summary.recent_7d_bytes.saturating_add(p.recent_7d_bytes);
     }
 
     Ok(summary)
@@ -1043,166 +1315,224 @@ pub fn list_category_files(
     recent_days: u32,
     limit: usize,
 ) -> io::Result<Vec<(i64, u64, u8, String)>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     let recent_cutoff = if filter_bucket < 0 {
         now_unix_secs().saturating_sub(recent_days.max(1) as i64 * 86_400)
     } else {
         i64::MIN
     };
     let mut matches: Vec<(i64, u64, u8, String)> = Vec::new();
-    let mut stack: Vec<std::path::PathBuf> = vec![Path::new(root).to_path_buf()];
-    let mut visited = 0usize;
+    let visited = AtomicUsize::new(0);
     const MAX_SCAN: usize = 150_000;
 
-    #[cfg(any(target_os = "android", target_os = "linux"))]
-    let mut raw_buf: Vec<std::mem::MaybeUninit<u8>> =
-        vec![std::mem::MaybeUninit::uninit(); 64 * 1024];
+    let walk_list_subtree = |start_dir: std::path::PathBuf| -> Vec<(i64, u64, u8, String)> {
+        let mut local: Vec<(i64, u64, u8, String)> = Vec::new();
+        let mut stack = vec![start_dir];
 
-    while let Some(dir) = stack.pop() {
         #[cfg(any(target_os = "android", target_os = "linux"))]
-        {
-            use rustix::fd::AsFd;
-            use rustix::fs::{open, statat, AtFlags, FileType, Mode, OFlags, RawDir};
-            let Ok(fd) = open(
-                &dir,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                Mode::empty(),
-            ) else {
-                continue;
-            };
-            let dir_str = dir.to_string_lossy();
-            let dir_base = dir_str.trim_end_matches('/');
-            let mut stat_targets: Vec<(std::ffi::CString, String, bool, u8, bool)> = Vec::new();
-            {
-                let mut raw_dir = RawDir::new(fd.as_fd(), &mut raw_buf);
-                while let Some(entry_res) = raw_dir.next() {
-                    visited += 1;
-                    if visited > MAX_SCAN {
-                        break;
-                    }
-                    let Ok(entry) = entry_res else { break };
-                    let nb = entry.file_name().to_bytes();
-                    if nb.is_empty() || nb == b"." || nb == b".." {
-                        continue;
-                    }
-                    let ft = entry.file_type();
-                    if ft == FileType::Symlink {
-                        continue;
-                    }
-                    let name_str = String::from_utf8_lossy(nb);
-                    let mut p_str = String::with_capacity(dir_base.len() + 1 + name_str.len());
-                    p_str.push_str(dir_base);
-                    p_str.push('/');
-                    p_str.push_str(&name_str);
+        let mut raw_buf: Vec<std::mem::MaybeUninit<u8>> =
+            vec![std::mem::MaybeUninit::uninit(); 64 * 1024];
 
-                    if ft == FileType::Directory {
-                        if !should_skip_category_dir(nb, &p_str) {
+        while let Some(dir) = stack.pop() {
+            if visited.load(Ordering::Relaxed) > MAX_SCAN {
+                break;
+            }
+            #[cfg(any(target_os = "android", target_os = "linux"))]
+            {
+                use rustix::fd::AsFd;
+                use rustix::fs::{open, statat, AtFlags, FileType, Mode, OFlags, RawDir};
+                let Ok(fd) = open(
+                    &dir,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                    Mode::empty(),
+                ) else {
+                    continue;
+                };
+                let dir_str = dir.to_string_lossy();
+                let dir_base = dir_str.trim_end_matches('/');
+                let mut stat_targets: Vec<(std::ffi::CString, String, bool, u8, bool)> = Vec::new();
+                {
+                    let mut raw_dir = RawDir::new(fd.as_fd(), &mut raw_buf);
+                    while let Some(entry_res) = raw_dir.next() {
+                        if visited.fetch_add(1, Ordering::Relaxed) > MAX_SCAN {
+                            break;
+                        }
+                        let Ok(entry) = entry_res else { break };
+                        let nb = entry.file_name().to_bytes();
+                        if nb.is_empty() || nb == b"." || nb == b".." {
+                            continue;
+                        }
+                        let ft = entry.file_type();
+                        if ft == FileType::Symlink {
+                            continue;
+                        }
+                        let name_str = String::from_utf8_lossy(nb);
+                        let mut p_str = String::with_capacity(dir_base.len() + 1 + name_str.len());
+                        p_str.push_str(dir_base);
+                        p_str.push('/');
+                        p_str.push_str(&name_str);
+
+                        if ft == FileType::Directory {
+                            if !should_skip_category_dir(nb, &p_str) {
+                                stack.push(std::path::PathBuf::from(p_str));
+                            }
+                        } else if ft == FileType::RegularFile || ft == FileType::Unknown {
+                            if filter_bucket < 0 && nb.first() == Some(&b'.') {
+                                continue;
+                            }
+                            let cat = crate::soa::classify_category(nb, crate::soa::FTYPE_FILE);
+                            let bucket = category_to_bucket(cat) as i32;
+                            let wants_file = filter_bucket < 0 || bucket == filter_bucket;
+                            if wants_file || ft == FileType::Unknown {
+                                if let Ok(c_owned) = std::ffi::CString::new(nb) {
+                                    stat_targets.push((
+                                        c_owned,
+                                        p_str,
+                                        ft == FileType::Unknown,
+                                        cat,
+                                        wants_file,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let dfd = fd.as_fd();
+                let stat_one = |idx: usize| -> (bool, bool, u64, i64) {
+                    let (ref c_name, _, is_unknown, _, _) = stat_targets[idx];
+                    match statat(dfd, c_name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW) {
+                        Ok(st) => {
+                            if is_unknown {
+                                let m = (st.st_mode as u32) & 0o170000;
+                                (m == 0o040000, m == 0o100000, st.st_size as u64, st.st_mtime as i64)
+                            } else {
+                                (false, true, st.st_size as u64, st.st_mtime as i64)
+                            }
+                        }
+                        Err(_) => (false, !is_unknown, 0, 0),
+                    }
+                };
+
+                let results: Vec<(bool, bool, u64, i64)> = if stat_targets.len() > 64 {
+                    crate::pool::UFS_IO_POOL.scope_batch(stat_targets.len(), stat_one)
+                } else {
+                    (0..stat_targets.len()).map(stat_one).collect()
+                };
+
+                for ((c_name, p_str, _, cat, wants_file), (is_dir, is_file, sz, mtime)) in
+                    stat_targets.into_iter().zip(results.into_iter())
+                {
+                    if is_dir {
+                        if !should_skip_category_dir(c_name.as_bytes(), &p_str) {
                             stack.push(std::path::PathBuf::from(p_str));
                         }
-                    } else if ft == FileType::RegularFile || ft == FileType::Unknown {
-                        // Skip hidden files for Recents so system dot-files don't clutter recent list
+                    } else if is_file && wants_file && mtime >= recent_cutoff {
+                        local.push((mtime, sz, cat, p_str));
+                    }
+                }
+            }
+            #[cfg(not(any(target_os = "android", target_os = "linux")))]
+            {
+                let Ok(rd) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                for item in rd.flatten() {
+                    if visited.fetch_add(1, Ordering::Relaxed) > MAX_SCAN {
+                        break;
+                    }
+                    let Ok(ft) = item.file_type() else { continue };
+                    if ft.is_symlink() {
+                        continue;
+                    }
+                    let p = item.path();
+                    let p_str = p.to_string_lossy().into_owned();
+                    let fname = item.file_name();
+                    let nb_cow = fname.to_string_lossy();
+                    let nb = nb_cow.as_bytes();
+                    if ft.is_dir() {
+                        if !should_skip_category_dir(nb, &p_str) {
+                            stack.push(p);
+                        }
+                    } else if ft.is_file() {
                         if filter_bucket < 0 && nb.first() == Some(&b'.') {
                             continue;
                         }
                         let cat = crate::soa::classify_category(nb, crate::soa::FTYPE_FILE);
                         let bucket = category_to_bucket(cat) as i32;
-                        let wants_file = filter_bucket < 0 || bucket == filter_bucket;
-                        if wants_file || ft == FileType::Unknown {
-                            if let Ok(c_owned) = std::ffi::CString::new(nb) {
-                                stat_targets.push((
-                                    c_owned,
-                                    p_str,
-                                    ft == FileType::Unknown,
-                                    cat,
-                                    wants_file,
-                                ));
-                            }
+                        if filter_bucket >= 0 && bucket != filter_bucket {
+                            continue;
+                        }
+                        let meta = item.metadata().ok();
+                        let sz = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                        let mtime = meta
+                            .and_then(|m| m.modified().ok())
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        if mtime >= recent_cutoff {
+                            local.push((mtime, sz, cat, p_str));
                         }
                     }
                 }
             }
+        }
+        local
+    };
 
-            let dfd = fd.as_fd();
-            let stat_one = |idx: usize| -> (bool, bool, u64, i64) {
-                let (ref c_name, _, is_unknown, _, _) = stat_targets[idx];
-                match statat(dfd, c_name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW) {
-                    Ok(st) => {
-                        if is_unknown {
-                            let m = (st.st_mode as u32) & 0o170000;
-                            (m == 0o040000, m == 0o100000, st.st_size as u64, st.st_mtime as i64)
-                        } else {
-                            (false, true, st.st_size as u64, st.st_mtime as i64)
-                        }
-                    }
-                    Err(_) => (false, !is_unknown, 0, 0),
+    let mut top_subdirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(rd) = fs::read_dir(root) {
+        for item in rd.flatten() {
+            visited.fetch_add(1, Ordering::Relaxed);
+            let Ok(ft) = item.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
+            let p = item.path();
+            let p_str = p.to_string_lossy().into_owned();
+            let fname = item.file_name();
+            let nb_cow = fname.to_string_lossy();
+            let nb = nb_cow.as_bytes();
+            if ft.is_dir() {
+                if !should_skip_category_dir(nb, &p_str) {
+                    top_subdirs.push(p);
                 }
-            };
-
-            let results: Vec<(bool, bool, u64, i64)> = if stat_targets.len() > 64 {
-                crate::pool::UFS_IO_POOL.scope_batch(stat_targets.len(), stat_one)
-            } else {
-                (0..stat_targets.len()).map(stat_one).collect()
-            };
-
-            for ((c_name, p_str, _, cat, wants_file), (is_dir, is_file, sz, mtime)) in
-                stat_targets.into_iter().zip(results.into_iter())
-            {
-                if is_dir {
-                    if !should_skip_category_dir(c_name.as_bytes(), &p_str) {
-                        stack.push(std::path::PathBuf::from(p_str));
-                    }
-                } else if is_file && wants_file && mtime >= recent_cutoff {
+            } else if ft.is_file() {
+                if filter_bucket < 0 && nb.first() == Some(&b'.') {
+                    continue;
+                }
+                let cat = crate::soa::classify_category(nb, crate::soa::FTYPE_FILE);
+                let bucket = category_to_bucket(cat) as i32;
+                if filter_bucket >= 0 && bucket != filter_bucket {
+                    continue;
+                }
+                let meta = item.metadata().ok();
+                let sz = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                let mtime = meta
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                if mtime >= recent_cutoff {
                     matches.push((mtime, sz, cat, p_str));
                 }
             }
         }
-        #[cfg(not(any(target_os = "android", target_os = "linux")))]
-        {
-            let Ok(rd) = fs::read_dir(&dir) else {
-                continue;
-            };
-            for item in rd.flatten() {
-                visited += 1;
-                if visited > MAX_SCAN {
-                    break;
-                }
-                let Ok(ft) = item.file_type() else { continue };
-                if ft.is_symlink() {
-                    continue;
-                }
-                let p = item.path();
-                let p_str = p.to_string_lossy().into_owned();
-                let fname = item.file_name();
-                let nb_cow = fname.to_string_lossy();
-                let nb = nb_cow.as_bytes();
-                if ft.is_dir() {
-                    if !should_skip_category_dir(nb, &p_str) {
-                        stack.push(p);
-                    }
-                } else if ft.is_file() {
-                    if filter_bucket < 0 && nb.first() == Some(&b'.') {
-                        continue;
-                    }
-                    let cat = crate::soa::classify_category(nb, crate::soa::FTYPE_FILE);
-                    let bucket = category_to_bucket(cat) as i32;
-                    if filter_bucket >= 0 && bucket != filter_bucket {
-                        continue;
-                    }
-                    let meta = item.metadata().ok();
-                    let sz = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-                    let mtime = meta
-                        .and_then(|m| m.modified().ok())
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs() as i64)
-                        .unwrap_or(0);
-                    if mtime >= recent_cutoff {
-                        matches.push((mtime, sz, cat, p_str));
-                    }
-                }
-            }
-        }
-        if visited > MAX_SCAN {
-            break;
-        }
+    }
+
+    let partials = if top_subdirs.len() > 1 {
+        crate::pool::UFS_IO_POOL.scope_batch(top_subdirs.len(), |idx| {
+            walk_list_subtree(top_subdirs[idx].clone())
+        })
+    } else if !top_subdirs.is_empty() {
+        vec![walk_list_subtree(top_subdirs.remove(0))]
+    } else {
+        Vec::new()
+    };
+
+    for part in partials {
+        matches.extend(part);
     }
 
     matches.sort_unstable_by(|a, b| b.0.cmp(&a.0));

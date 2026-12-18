@@ -32,6 +32,7 @@ struct DirectorySession {
     snap: Mutex<DirectorySnapshot>,
     cancelled: AtomicBool,
     scan_complete: AtomicBool,
+    stat_running: AtomicBool,
     revision: AtomicU64,
 }
 
@@ -165,6 +166,7 @@ fn read_string_array<'local>(
             if let Some(s) = get_string(env, &elem) {
                 out.push(s);
             }
+            env.delete_local_ref(elem);
         }
     }
     out
@@ -176,11 +178,14 @@ fn make_string_array(env: &mut Env<'_>, items: &[String]) -> jobjectArray {
         return std::ptr::null_mut();
     };
     let Ok(arr) = JObjectArray::<JString>::new(env, items.len(), &empty) else {
+        env.delete_local_ref(empty);
         return std::ptr::null_mut();
     };
+    env.delete_local_ref(empty);
     for (i, s) in items.iter().enumerate() {
         if let Ok(js) = env.new_string(s) {
             let _ = arr.set_element(env, i, &js);
+            env.delete_local_ref(js);
         }
     }
     arr.into_raw()
@@ -378,6 +383,7 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_openDirectory
             snap: Mutex::new(snap),
             cancelled: AtomicBool::new(false),
             scan_complete: AtomicBool::new(!needs_bg),
+            stat_running: AtomicBool::new(needs_bg_stat),
             revision: AtomicU64::new(1),
         });
 
@@ -386,9 +392,24 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_openDirectory
 
         if needs_bg {
             let bg_session = Arc::clone(&session);
-            let _ = std::thread::Builder::new()
+            if std::thread::Builder::new()
                 .name("velox-dir-stream".to_string())
                 .spawn(move || {
+                    struct StreamStatGuard {
+                        session: Arc<DirectorySession>,
+                        clear_stat: bool,
+                    }
+                    impl Drop for StreamStatGuard {
+                        fn drop(&mut self) {
+                            if self.clear_stat {
+                                self.session.stat_running.store(false, Ordering::Release);
+                            }
+                        }
+                    }
+                    let _stat_guard = StreamStatGuard {
+                        session: Arc::clone(&bg_session),
+                        clear_stat: needs_bg_stat,
+                    };
                     let t0 = std::time::Instant::now();
                     let mut last_sort_publish = std::time::Instant::now();
                     let mut dirty = false;
@@ -470,7 +491,14 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_openDirectory
 
                     bg_session.scan_complete.store(true, Ordering::Release);
                     bg_session.revision.fetch_add(1, Ordering::Release);
-                });
+                })
+                .is_err()
+            {
+                if needs_bg_stat {
+                    session.stat_running.store(false, Ordering::Release);
+                }
+                session.scan_complete.store(true, Ordering::Release);
+            }
         }
 
         id
@@ -540,18 +568,31 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_sortAndFilter
         };
         session.revision.fetch_add(1, Ordering::Release);
 
-        // If user switched to Size/Mtime sort and pending entries exist, stat lock-free in background
+        // If user switched to Size/Mtime sort and pending entries exist, stat lock-free in background.
+        // Guard with `stat_running` so rapid typing/sorting never spawns duplicate stat workers.
         if matches!(mode, SortMode::Size | SortMode::Mtime) {
             let has_pending = {
                 let snap = session.snap.lock();
                 !snap.collect_pending_batch(1).2.is_empty()
             };
-            if has_pending {
+            if has_pending
+                && session
+                    .stat_running
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
                 session.scan_complete.store(false, Ordering::Release);
                 let bg_session = Arc::clone(&session);
-                let _ = std::thread::Builder::new()
+                if std::thread::Builder::new()
                     .name("velox-dir-stat".to_string())
                     .spawn(move || {
+                        struct StatGuard(Arc<DirectorySession>);
+                        impl Drop for StatGuard {
+                            fn drop(&mut self) {
+                                self.0.stat_running.store(false, Ordering::Release);
+                            }
+                        }
+                        let _guard = StatGuard(Arc::clone(&bg_session));
                         let mut last_sort_publish = std::time::Instant::now();
                         let mut dirty = false;
                         loop {
@@ -587,7 +628,11 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_sortAndFilter
                         }
                         bg_session.scan_complete.store(true, Ordering::Release);
                         bg_session.revision.fetch_add(1, Ordering::Release);
-                    });
+                    })
+                    .is_err()
+                {
+                    session.stat_running.store(false, Ordering::Release);
+                }
             }
         }
         vis
@@ -703,7 +748,7 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_decodeThumbIn
             let Some(p) = get_string(env, &path) else {
                 return 0;
             };
-            let cache = get_or_init_thumb_cache();
+            let cache = if use_cache { get_or_init_thumb_cache() } else { None };
             let Ok(img) = image_decoder::decode_image_or_thumb(
                 &p,
                 max_dim.max(0) as u32,
@@ -911,9 +956,12 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getVisibleWin
         let Some(session) = REGISTRY.dirs.read().get(&session_id).cloned() else {
             return std::ptr::null_mut();
         };
-        let mut snap = session.snap.lock();
-        let slice = snap.pack_visible_window_slice(start.max(0) as usize, count.max(0) as usize);
-        alloc_jvm_direct_buffer(env, slice)
+        let buf = {
+            let mut snap = session.snap.lock();
+            snap.pack_visible_window_slice(start.max(0) as usize, count.max(0) as usize)
+                .to_vec()
+        };
+        alloc_jvm_direct_buffer(env, &buf)
     })
 }
 
@@ -1381,7 +1429,7 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_decodeImageRg
         let Some(p) = get_string(env, &path) else {
             return std::ptr::null_mut();
         };
-        let cache = get_or_init_thumb_cache();
+        let cache = if use_cache { get_or_init_thumb_cache() } else { None };
         let Ok(img) = image_decoder::decode_image_or_thumb(
             &p,
             max_dim.max(0) as u32,
@@ -1447,6 +1495,9 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_decodeImageHa
     #[cfg(target_os = "android")]
     {
         return with_env_safe(unowned_env, |env| {
+            if out_meta.is_null() || out_meta.len(env).unwrap_or(0) < 4 {
+                return std::ptr::null_mut();
+            }
             let Some(p) = get_string(env, &path) else {
                 return std::ptr::null_mut();
             };
@@ -1460,7 +1511,7 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_decodeImageHa
             };
             if let Some((java_hb, w, h, ow, oh)) = res {
                 let meta = [w as jint, h as jint, ow as jint, oh as jint];
-                let _ = env.set_int_array_region(&out_meta, 0, &meta);
+                let _ = out_meta.set_region(env, 0, &meta);
                 return java_hb;
             }
             std::ptr::null_mut()
@@ -1487,6 +1538,9 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_decodeImageFd
     #[cfg(target_os = "android")]
     {
         return with_env_safe(unowned_env, |env| {
+            if out_meta.is_null() || out_meta.len(env).unwrap_or(0) < 4 {
+                return std::ptr::null_mut();
+            }
             let raw_env = env.get_raw();
             let res = unsafe {
                 image_decoder::android_ndk_decode::decode_fd_to_hardware_buffer(
@@ -1497,7 +1551,7 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_decodeImageFd
             };
             if let Some((java_hb, w, h, ow, oh)) = res {
                 let meta = [w as jint, h as jint, ow as jint, oh as jint];
-                let _ = env.set_int_array_region(&out_meta, 0, &meta);
+                let _ = out_meta.set_region(env, 0, &meta);
                 return java_hb;
             }
             std::ptr::null_mut()
@@ -2146,11 +2200,14 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_stageDecryptT
         match velox_doclayout::decrypt_ooxml_to_mapped(mapped.as_bytes(), &pw, cdir.as_deref()) {
             Ok(dec) => {
                 let kind = velox_doclayout::sniff_bytes(dec.as_bytes(), &hint) as jlong;
-                REGISTRY
-                    .staged_files
-                    .write()
-                    .insert(token, (Arc::new(dec), hint));
-                make_long_array(env, &[kind, token])
+                let mut guard = REGISTRY.staged_files.write();
+                if let Some(slot) = guard.get_mut(&token) {
+                    *slot = (Arc::new(dec), hint);
+                    make_long_array(env, &[kind, token])
+                } else {
+                    // Token was released concurrently; drop `dec` cleanly instead of leaking it.
+                    make_long_array(env, &[-1, token])
+                }
             }
             Err(velox_doclayout::DecryptError::WrongPassword) => make_long_array(env, &[-2, token]),
             Err(_) => make_long_array(env, &[-1, token]),
@@ -2195,10 +2252,14 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_getStagedBack
         let path_str = materialized
             .backing_path()
             .map(|p| p.to_string_lossy().into_owned());
-        REGISTRY
-            .staged_files
-            .write()
-            .insert(token, (Arc::new(materialized), hint));
+        {
+            let mut guard = REGISTRY.staged_files.write();
+            if let Some(slot) = guard.get_mut(&token) {
+                *slot = (Arc::new(materialized), hint);
+            } else {
+                return std::ptr::null_mut();
+            }
+        }
         match path_str {
             Some(s) => new_jstring(env, &s),
             None => std::ptr::null_mut(),
@@ -3200,17 +3261,7 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_compressPaths
         let Some(dz) = get_string(env, &dest_zip) else {
             return std::ptr::null_mut();
         };
-        let Ok(len) = src_paths.len(env) else {
-            return std::ptr::null_mut();
-        };
-        let mut paths = Vec::with_capacity(len);
-        for i in 0..len {
-            if let Ok(elem) = src_paths.get_element(env, i) {
-                if let Some(s) = get_string(env, &elem) {
-                    paths.push(s);
-                }
-            }
-        }
+        let paths = read_string_array(env, &src_paths);
         let cancel = AtomicBool::new(false);
         match crate::archive_ops::compress_paths_to_zip(&paths, &dz, &cancel) {
             Ok((files, bytes)) => make_long_array(env, &[files as jlong, bytes as jlong]),
@@ -3235,18 +3286,7 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_extractArchiv
             return std::ptr::null_mut();
         };
         let strip = get_string(env, &strip_prefix).unwrap_or_default();
-        let mut prefixes = Vec::new();
-        if !inner_prefixes.is_null() {
-            if let Ok(len) = inner_prefixes.len(env) {
-                for i in 0..len {
-                    if let Ok(elem) = inner_prefixes.get_element(env, i) {
-                        if let Some(s) = get_string(env, &elem) {
-                            prefixes.push(s);
-                        }
-                    }
-                }
-            }
-        }
+        let prefixes = read_string_array(env, &inner_prefixes);
         let cancel = AtomicBool::new(false);
         let strip_opt = if strip.is_empty() { None } else { Some(strip.as_str()) };
         match crate::archive_ops::extract_archive_entries(&ap, &prefixes, strip_opt, &dd, &cancel) {
@@ -3267,18 +3307,7 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_deleteZipEntr
         let Some(zp) = get_string(env, &zip_path) else {
             return -1;
         };
-        let mut prefixes = Vec::new();
-        if !inner_prefixes.is_null() {
-            if let Ok(len) = inner_prefixes.len(env) {
-                for i in 0..len {
-                    if let Ok(elem) = inner_prefixes.get_element(env, i) {
-                        if let Some(s) = get_string(env, &elem) {
-                            prefixes.push(s);
-                        }
-                    }
-                }
-            }
-        }
+        let prefixes = read_string_array(env, &inner_prefixes);
         let cancel = AtomicBool::new(false);
         match crate::archive_ops::delete_zip_entries(&zp, &prefixes, &cancel) {
             Ok(removed) => removed as jlong,
@@ -3302,17 +3331,7 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_compressPaths
         let Some(dp) = get_string(env, &dest_path) else {
             return std::ptr::null_mut();
         };
-        let Ok(len) = src_paths.len(env) else {
-            return std::ptr::null_mut();
-        };
-        let mut paths = Vec::with_capacity(len);
-        for i in 0..len {
-            if let Ok(elem) = src_paths.get_element(env, i) {
-                if let Some(s) = get_string(env, &elem) {
-                    paths.push(s);
-                }
-            }
-        }
+        let paths = read_string_array(env, &src_paths);
         let cancel = AtomicBool::new(false);
         match crate::archive_ops::compress_paths(
             &paths,
@@ -3360,6 +3379,7 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_copyEntrySafe
         let progress = AtomicU64::new(0);
         match fs_ops::copy_entry_with_progress(&s, &d, conflict_mode.clamp(0, 2) as u8, &cancel, &progress) {
             Ok(bytes) => bytes as jlong,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => -3,
             Err(_) => -1,
         }
     })
@@ -3508,6 +3528,7 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_copyEntryWith
         ) {
             Ok(bytes) => bytes as jlong,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => -2,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => -3,
             Err(_) => -1,
         }
     })
@@ -4071,7 +4092,7 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_listSiblingIm
                 let mut raw_dir = RawDir::new(fd.as_fd(), &mut raw_buf);
                 while let Some(entry_res) = raw_dir.next() {
                     let Ok(entry) = entry_res else { break };
-                    if entry.file_type() != FileType::RegularFile {
+                    if !matches!(entry.file_type(), FileType::RegularFile | FileType::Unknown) {
                         continue;
                     }
                     let nb = entry.file_name().to_bytes();
@@ -4157,7 +4178,7 @@ pub extern "system" fn Java_com_velox_files_nativecore_VeloxNative_grepFolderCon
         };
         let rows: Vec<String> = hits
             .into_iter()
-            .map(|(line_no, snippet, path)| format!("{line_no}|{snippet}|{path}"))
+            .map(|(line_no, snippet, path)| format!("{line_no}\u{001F}{path}\u{001F}{snippet}"))
             .collect();
         make_string_array(env, &rows)
     })

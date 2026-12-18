@@ -77,6 +77,9 @@ opt-level = 3
 [profile.release.package.lzma-rust2]
 opt-level = 3
 
+[profile.release.package.rars]
+opt-level = 3
+
 [profile.release-with-debug]
 inherits = "release"
 debug = true

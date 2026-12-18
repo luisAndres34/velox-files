@@ -6,6 +6,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import com.velox.files.nativecore.VeloxNative
+import com.velox.files.util.VeloxIndexWorker
 import com.velox.files.util.VeloxVaultManager
 import java.io.File
 import java.util.concurrent.atomic.AtomicLong
@@ -22,6 +23,8 @@ class VeloxApplication : Application() {
         VeloxNative.initEngine(thumbDir.absolutePath, indexDir.absolutePath)
         // Guarantee no decrypted Vault temporary previews survive a force-close or process kill
         VeloxVaultManager.wipePreviews(this)
+        // Schedule periodic background Tantivy auto-indexing (every 6h when battery is not low)
+        VeloxIndexWorker.schedulePeriodicIndexing(this)
 
         // Observe MediaStore external changes alongside rustix::fs::inotify for global index freshness
         val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {

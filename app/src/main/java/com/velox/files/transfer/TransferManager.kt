@@ -401,8 +401,16 @@ object TransferManager {
             val name = File(src).name
             val dst = if (op.destDir.endsWith('/')) "${op.destDir}$name" else "${op.destDir}/$name"
             if (src == dst) continue
+            // Prevent copying or moving a directory into itself / a descendant
+            val isSelfOrDescendant = runCatching {
+                val cSrc = File(src).canonicalPath.trimEnd('/')
+                val cDst = File(op.destDir).canonicalPath.trimEnd('/')
+                cDst == cSrc || cDst.startsWith("$cSrc/")
+            }.getOrDefault(false)
+            if (isSelfOrDescendant) continue
             val existedBefore = File(dst).exists()
 
+            var skippedByConflict = false
             val success = if (op.isMove && (op.conflictMode == 0 || !existedBefore)) {
                 VeloxNative.moveEntry(src, dst)
             } else {
@@ -411,20 +419,26 @@ object TransferManager {
                     cancelled = true
                     break
                 }
-                if (res >= 0L) {
+                if (res == -3L) {
+                    // Conflict mode "Skip": destination exists, DO NOT delete source!
+                    skippedByConflict = true
+                    false
+                } else if (res >= 0L) {
                     copiedBytes += res
                     if (op.isMove) VeloxNative.deleteEntry(src) else true
                 } else {
                     false
                 }
             }
-            if (success) {
+            if (success && !skippedByConflict) {
                 okCount++
                 if (op.isMove) {
                     removed.add(src)
                     if (!existedBefore && File(dst).exists()) movedPairs.add(src to dst)
                 }
-                upserted.add(dst)
+                if (op.conflictMode != 1 || !existedBefore) {
+                    upserted.add(dst)
+                }
             }
         }
 

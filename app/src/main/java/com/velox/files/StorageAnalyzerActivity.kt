@@ -283,14 +283,17 @@ class StorageAnalyzerActivity : AppCompatActivity() {
         runAnalysis()
     }
 
+    private var analysisJob: kotlinx.coroutines.Job? = null
+
     private fun runAnalysis() {
+        analysisJob?.cancel()
         loadingBar.visibility = View.VISIBLE
         emptyText.visibility = View.GONE
         selectedPaths.clear()
         updateSelectionUi()
         summaryHeadline.text = "Escaneando con Rust (SHA-256)…"
 
-        lifecycleScope.launch {
+        analysisJob = lifecycleScope.launch {
             val rows = withContext(Dispatchers.IO) {
                 VeloxNative.analyzeStorage(rootPath, 30)
             }
@@ -378,7 +381,7 @@ class StorageAnalyzerActivity : AppCompatActivity() {
             val active = id == activeTab
             val chip = TextView(this).apply {
                 text = label
-                setTextColor(if (active) 0xFF04131D.toInt() else FloatingPalette.TEXT_PRIMARY)
+                setTextColor(if (active) FloatingPalette.ON_ACCENT else FloatingPalette.TEXT_PRIMARY)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
                 typeface = if (active) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
                 setPadding(14.dpPx(), 7.dpPx(), 14.dpPx(), 7.dpPx())
@@ -465,9 +468,7 @@ class StorageAnalyzerActivity : AppCompatActivity() {
                             buttonLabel = "Limpiar todas",
                             danger = true
                         ) {
-                            selectedPaths.clear()
-                            emptyDirs.forEach { selectedPaths[it] = 0L }
-                            confirmDeleteSelected()
+                            confirmDeleteSelected(overrideTargets = emptyDirs.associateWith { 0L })
                         }
                     )
                 }
@@ -508,10 +509,11 @@ class StorageAnalyzerActivity : AppCompatActivity() {
         selectionDock.visibility = if (count > 0) View.VISIBLE else View.GONE
     }
 
-    private fun confirmDeleteSelected() {
-        val paths = selectedPaths.keys.toList()
+    private fun confirmDeleteSelected(overrideTargets: Map<String, Long>? = null) {
+        val targetMap = overrideTargets ?: selectedPaths
+        val paths = targetMap.keys.toList()
         if (paths.isEmpty()) return
-        val bytes = selectedPaths.values.sum()
+        val bytes = targetMap.values.sum()
         val useTrash = VeloxPrefs.useTrash(this) && activeTab != TAB_EMPTY
         val sizeSuffix = if (bytes > 0L) " (${Formatters.formatBytes(bytes)})" else ""
 
@@ -528,8 +530,8 @@ class StorageAnalyzerActivity : AppCompatActivity() {
         ) {
             loadingBar.visibility = View.VISIBLE
             lifecycleScope.launch {
-                val deletedCount = withContext(Dispatchers.IO) {
-                    if (useTrash) {
+                val (deletedCount, removedSet) = withContext(Dispatchers.IO) {
+                    val count = if (useTrash) {
                         TrashManager.moveToTrash(paths)
                     } else {
                         val removed = paths.filter { VeloxNative.deleteEntry(it) }
@@ -538,9 +540,9 @@ class StorageAnalyzerActivity : AppCompatActivity() {
                         }
                         removed.size
                     }
+                    count to paths.filter { !File(it).exists() }.toHashSet()
                 }
                 loadingBar.visibility = View.GONE
-                val removedSet = paths.filter { !File(it).exists() }.toHashSet()
                 largestFiles.removeAll { it.path in removedSet }
                 apkFiles.removeAll { it.path in removedSet }
                 emptyDirs.removeAll { it in removedSet }
@@ -550,7 +552,11 @@ class StorageAnalyzerActivity : AppCompatActivity() {
                     g.paths.removeAll { it in removedSet }
                     if (g.paths.size < 2) iter.remove()
                 }
-                selectedPaths.clear()
+                if (overrideTargets == null) {
+                    selectedPaths.clear()
+                } else {
+                    selectedPaths.keys.removeAll(removedSet)
+                }
                 updateSelectionUi()
                 refreshSummaryAndChart()
                 rebuildTabs()
@@ -621,7 +627,7 @@ class StorageAnalyzerActivity : AppCompatActivity() {
             rect.set(0f, 0f, width.toFloat(), height.toFloat())
             bgPaint.color = if (isSelectedBadge) FloatingPalette.ACCENT else FloatingPalette.CHIP_BG
             canvas.drawRoundRect(rect, 11f * dp, 11f * dp, bgPaint)
-            val tint = if (isSelectedBadge) 0xFF04131D.toInt() else accentColor
+            val tint = if (isSelectedBadge) FloatingPalette.ON_ACCENT else accentColor
             drawer.draw(canvas, rect, category, isDir, tint)
         }
     }
@@ -843,7 +849,7 @@ class StorageAnalyzerActivity : AppCompatActivity() {
                     h.subTv.text = row.subtitle
                     h.btn.text = row.buttonLabel
                     val fill = if (row.danger) FloatingPalette.DANGER else FloatingPalette.ACCENT
-                    h.btn.setTextColor(if (row.danger) Color.WHITE else 0xFF04131D.toInt())
+                    h.btn.setTextColor(if (row.danger) Color.WHITE else FloatingPalette.ON_ACCENT)
                     h.btn.background = FloatingMenuKit.createInteractivePillDrawable(
                         this@StorageAnalyzerActivity, fill, Color.TRANSPARENT, radiusDp = 14f, strokeDp = 0f
                     )

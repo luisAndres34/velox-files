@@ -107,6 +107,7 @@ class SheetViewerActivity : AppCompatActivity() {
     private fun Int.dpPx(): Int = (this * dp).toInt()
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        FloatingPalette.applyTheme(this)
         FloatingMenuKit.enableVeloxEdgeToEdge(this)
         super.onCreate(savedInstanceState)
         FloatingMenuKit.installViewerBackHandler(this)
@@ -410,7 +411,7 @@ class SheetViewerActivity : AppCompatActivity() {
                 finish()
                 return@launch
             }
-            if (password.isNotEmpty()) {
+            if (password.isNotEmpty() || intent.getBooleanExtra(DocumentRouterActivity.EXTRA_WAS_ENCRYPTED, false)) {
                 window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
             }
             wbId = id

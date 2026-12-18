@@ -361,8 +361,9 @@ class FileListAdapter(
         holder.boundFullPath = fullPath
         holder.boundIsGlobal = false
 
+        val thumbPx = if (gridMode) 256 else 128
         val wantsThumb = !isDir && supportsThumb(category)
-        val cachedThumb = if (wantsThumb) ThumbnailLoader.getCached(fullPath) else null
+        val cachedThumb = if (wantsThumb) ThumbnailLoader.getCached(fullPath, thumbPx) else null
         val isSel = selectedIds.contains(entryId)
 
         holder.rowView?.bind(
@@ -392,7 +393,12 @@ class FileListAdapter(
             inSelectionMode = selectionMode
         )
         if (wantsThumb && cachedThumb == null) {
-            ThumbnailLoader.requestSmartThumbnail(holder.itemRoot.context, fullPath, category) { loadedPath, bmp ->
+            ThumbnailLoader.requestSmartThumbnail(
+                holder.itemRoot.context,
+                fullPath,
+                category,
+                thumbPx
+            ) { loadedPath, bmp ->
                 holder.rowView?.setThumbnailIfMatching(loadedPath, bmp)
                 holder.gridView?.setThumbnailIfMatching(loadedPath, bmp)
             }

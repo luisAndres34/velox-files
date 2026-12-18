@@ -28,6 +28,7 @@ class DocumentRouterActivity : AppCompatActivity() {
         const val EXTRA_PATH = "extra_path"
         const val EXTRA_STAGED_TOKEN = "extra_staged_token"
         const val EXTRA_DISPLAY_NAME = "extra_display_name"
+        const val EXTRA_WAS_ENCRYPTED = "extra_was_encrypted"
     }
 
     private val ioExecutor = Executors.newSingleThreadExecutor()
@@ -105,7 +106,7 @@ class DocumentRouterActivity : AppCompatActivity() {
                     if (decryptedKind == -2) {
                         promptEncryptedPassword(src, isRetry = true)
                     } else if (decryptedKind > 0) {
-                        dispatchKind(decryptedKind, src.displayName)
+                        dispatchKind(decryptedKind, src.displayName, wasEncrypted = true)
                     } else {
                         Toast.makeText(
                             this,
@@ -119,7 +120,7 @@ class DocumentRouterActivity : AppCompatActivity() {
         }
     }
 
-    private fun dispatchKind(kind: Int, displayName: String) {
+    private fun dispatchKind(kind: Int, displayName: String, wasEncrypted: Boolean = false) {
         val targetClass: Class<*> = when (kind) {
             VeloxNative.SNIFF_PDF -> PdfViewerActivity::class.java
             VeloxNative.SNIFF_IMAGE -> ImageViewerActivity::class.java
@@ -143,6 +144,9 @@ class DocumentRouterActivity : AppCompatActivity() {
             opened?.path?.let { putExtra(EXTRA_PATH, it) }
             putExtra(EXTRA_STAGED_TOKEN, token)
             putExtra(EXTRA_DISPLAY_NAME, displayName)
+            if (wasEncrypted) {
+                putExtra(EXTRA_WAS_ENCRYPTED, true)
+            }
             if (kind == VeloxNative.SNIFF_SHEET_CSV) {
                 putExtra(SheetViewerActivity.EXTRA_FORCE_CSV, true)
             }
@@ -159,12 +163,20 @@ class DocumentRouterActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        if (!handedOff && stagedToken > 0L) {
+        if (!handedOff && !isChangingConfigurations && stagedToken > 0L) {
             VeloxNative.releaseStagedToken(stagedToken)
             stagedToken = 0L
         }
-        opened?.close()
+        val toClose = opened
         opened = null
         ioExecutor.shutdownNow()
+        if (toClose != null) {
+            Thread {
+                runCatching {
+                    ioExecutor.awaitTermination(500, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    toClose.close()
+                }
+            }.apply { isDaemon = true; start() }
+        }
     }
 }

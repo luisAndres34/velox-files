@@ -141,36 +141,58 @@ class FastSheetCanvasView(context: Context) : View(context) {
     private var reusableViewportBuf: ByteBuffer =
         ByteBuffer.allocateDirect(128 * 1024).order(ByteOrder.LITTLE_ENDIAN)
 
-    // Reusable Paints & Rects
-    private val bgPaint = Paint().apply { color = 0xFF0D1117.toInt() }
-    private val cellBgPaint = Paint().apply { color = 0xFF111720.toInt() }
+    // Non-blocking background window prefetch buffer (prevents UI jank on huge sheets)
+    private var prefetchExecutor: java.util.concurrent.ExecutorService = createPrefetchExecutor()
+    private val prefetchLock = Any()
+    private var prefetchBuf: ByteBuffer =
+        ByteBuffer.allocateDirect(128 * 1024).order(ByteOrder.LITTLE_ENDIAN)
+    private var prefetchValidBytes: Int = 0
+    private var prefetchFirstRow: Int = -1
+    private var prefetchRowCount: Int = 0
+    private var prefetchFirstCol: Int = -1
+    private var prefetchColCount: Int = 0
+    @Volatile
+    private var sheetGen: Long = 0L
+    @Volatile
+    private var prefetchInFlight: Boolean = false
+
+    private fun createPrefetchExecutor(): java.util.concurrent.ExecutorService =
+        java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "velox-sheet-prefetch").apply { isDaemon = true }
+        }
+
+    // Reusable Paints & Rects synced with FloatingPalette
+    private val bgPaint = Paint().apply { color = com.velox.files.ui.FloatingPalette.BG }
+    private val cellBgPaint = Paint().apply { color = com.velox.files.ui.FloatingPalette.SURFACE }
     private val fillPaint = Paint()
     private val gridLinePaint = Paint().apply {
-        color = 0xFF212936.toInt()
+        color = com.velox.files.ui.FloatingPalette.DIVIDER
         strokeWidth = max(1f, 0.75f * density)
     }
     private val freezeDividerPaint = Paint().apply {
-        color = 0xFF38BDF8.toInt()
+        color = com.velox.files.ui.FloatingPalette.ACCENT
         strokeWidth = max(1.5f, 1.5f * density)
     }
-    private val headerBgPaint = Paint().apply { color = 0xFF161D28.toInt() }
-    private val headerActiveBgPaint = Paint().apply { color = 0xFF1E3248.toInt() }
+    private val headerBgPaint = Paint().apply { color = com.velox.files.ui.FloatingPalette.CHIP_BG }
+    private val headerActiveBgPaint = Paint().apply { color = com.velox.files.ui.FloatingPalette.SELECTED_BG }
     private val headerTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF8B949E.toInt()
+        color = com.velox.files.ui.FloatingPalette.TEXT_SECONDARY
         textAlign = Paint.Align.CENTER
         typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
     }
     private val cellTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFFE6EDF3.toInt()
+        color = com.velox.files.ui.FloatingPalette.TEXT_PRIMARY
     }
     private val regularTf = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
     private val boldTf = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
     private val italicTf = Typeface.create(Typeface.SANS_SERIF, Typeface.ITALIC)
     private val boldItalicTf = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD_ITALIC)
 
-    private val selFillPaint = Paint().apply { color = 0x2638BDF8 }
+    private val selFillPaint = Paint().apply {
+        color = (com.velox.files.ui.FloatingPalette.ACCENT and 0x00FFFFFF) or 0x26000000
+    }
     private val selStrokePaint = Paint().apply {
-        color = 0xFF38BDF8.toInt()
+        color = com.velox.files.ui.FloatingPalette.ACCENT
         style = Paint.Style.STROKE
         strokeWidth = 2f * density
     }
@@ -340,8 +362,8 @@ class FastSheetCanvasView(context: Context) : View(context) {
         val cellY = rowTopUnscaled(r) * zoom
         val availW = (width - rowHeaderW() - frozenColsWidth()).coerceAtLeast(100f)
         val availH = (height - colHeaderH() - frozenRowsHeight()).coerceAtLeast(100f)
-        scrollX = cellX - availW * 0.35f
-        scrollY = cellY - availH * 0.35f
+        scrollX = if (c < freezeCols) 0f else cellX - frozenColsWidth() - availW * 0.35f
+        scrollY = if (r < freezeRows) 0f else cellY - frozenRowsHeight() - availH * 0.35f
         clampScroll()
         invalidateWindowCache()
         notifyRowScroll()
@@ -359,6 +381,14 @@ class FastSheetCanvasView(context: Context) : View(context) {
     fun invalidateWindowCache() {
         winFirstRow = -1
         winFirstCol = -1
+        synchronized(prefetchLock) {
+            sheetGen++
+            prefetchValidBytes = 0
+            prefetchFirstRow = -1
+            prefetchFirstCol = -1
+            prefetchRowCount = 0
+            prefetchColCount = 0
+        }
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -490,6 +520,63 @@ class FastSheetCanvasView(context: Context) : View(context) {
         return Pair(row.coerceIn(0, maxRows - 1), col.coerceIn(0, maxCols - 1))
     }
 
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        if (prefetchExecutor.isShutdown) {
+            prefetchExecutor = createPrefetchExecutor()
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        super.onDetachedFromWindow()
+        prefetchExecutor.shutdownNow()
+    }
+
+    private fun scheduleAsyncPrefetch(targetRow: Int, targetRows: Int, targetCol: Int, targetCols: Int) {
+        val p = provider ?: return
+        if (prefetchInFlight || prefetchExecutor.isShutdown) return
+        val r0 = targetRow.coerceIn(0, (maxRows - 1).coerceAtLeast(0))
+        val c0 = targetCol.coerceIn(0, (maxCols - 1).coerceAtLeast(0))
+        val expectedGen: Long
+        synchronized(prefetchLock) {
+            expectedGen = sheetGen
+            if (prefetchValidBytes > 0 &&
+                r0 >= prefetchFirstRow && r0 + targetRows <= prefetchFirstRow + prefetchRowCount &&
+                c0 >= prefetchFirstCol && c0 + targetCols <= prefetchFirstCol + prefetchColCount
+            ) {
+                return
+            }
+        }
+        prefetchInFlight = true
+        try {
+            prefetchExecutor.execute {
+                try {
+                    synchronized(prefetchLock) {
+                        if (sheetGen != expectedGen) return@execute
+                        var written = p.fillViewportBuffer(r0, targetRows, c0, targetCols, prefetchBuf)
+                        if (written < 0) {
+                            val needed = (-written).coerceAtLeast(128 * 1024)
+                            prefetchBuf = ByteBuffer.allocateDirect(needed + 32 * 1024).order(ByteOrder.LITTLE_ENDIAN)
+                            written = p.fillViewportBuffer(r0, targetRows, c0, targetCols, prefetchBuf)
+                        }
+                        if (written > 0 && sheetGen == expectedGen) {
+                            prefetchValidBytes = written
+                            prefetchFirstRow = r0
+                            prefetchRowCount = targetRows
+                            prefetchFirstCol = c0
+                            prefetchColCount = targetCols
+                        }
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    prefetchInFlight = false
+                }
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            prefetchInFlight = false
+        }
+    }
+
     private fun ensureWindow(firstRow: Int, rowCount: Int, firstCol: Int, colCount: Int) {
         val reqRows = min(rowCount, 512)
         val reqCols = min(colCount, 128)
@@ -499,10 +586,47 @@ class FastSheetCanvasView(context: Context) : View(context) {
             firstCol >= winFirstCol &&
             firstCol + reqCols <= winFirstCol + winColCount
         ) {
+            // Proactively prefetch next window in background when approaching edge!
+            val nearBottom = (winFirstRow + winRowCount) - (firstRow + reqRows) < 16
+            val nearTop = firstRow > 0 && (firstRow - winFirstRow) < 10
+            val nearRight = (winFirstCol + winColCount) - (firstCol + reqCols) < 4
+            if (nearBottom || nearTop || nearRight) {
+                val padR = max(reqRows + 32, 80).coerceAtMost(512)
+                val padC = max(reqCols + 10, 28).coerceAtMost(128)
+                val nextR = when {
+                    nearBottom -> (firstRow + reqRows / 2).coerceAtLeast(0)
+                    nearTop -> (firstRow - padR / 2).coerceAtLeast(0)
+                    else -> (firstRow - 8).coerceAtLeast(0)
+                }
+                val nextC = if (nearRight) (firstCol + reqCols / 2).coerceAtLeast(0) else (firstCol - 3).coerceAtLeast(0)
+                scheduleAsyncPrefetch(nextR, padR, nextC, padC)
+            }
             return
         }
-        val padRows = max(reqRows + 24, 64).coerceAtMost(512)
-        val padCols = max(reqCols + 8, 24).coerceAtMost(128)
+
+        // Check if our background-prefetched buffer already covers the requested viewport!
+        val usedPrefetch = synchronized(prefetchLock) {
+            if (prefetchValidBytes > 0 &&
+                firstRow >= prefetchFirstRow &&
+                firstRow + reqRows <= prefetchFirstRow + prefetchRowCount &&
+                firstCol >= prefetchFirstCol &&
+                firstCol + reqCols <= prefetchFirstCol + prefetchColCount
+            ) {
+                unpackDirectBuffer(prefetchBuf, prefetchValidBytes)
+                winFirstRow = prefetchFirstRow
+                winRowCount = prefetchRowCount
+                winFirstCol = prefetchFirstCol
+                winColCount = prefetchColCount
+                prefetchValidBytes = 0
+                true
+            } else {
+                false
+            }
+        }
+        if (usedPrefetch) return
+
+        val padRows = max(reqRows + 32, 80).coerceAtMost(512)
+        val padCols = max(reqCols + 10, 28).coerceAtMost(128)
         val fetchR = if (reqRows + 16 > 512) firstRow else (firstRow - 8).coerceAtLeast(0)
         val fetchC = if (reqCols + 6 > 128) firstCol else (firstCol - 3).coerceAtLeast(0)
 
@@ -540,6 +664,14 @@ class FastSheetCanvasView(context: Context) : View(context) {
         }
         val nCells = buf.getInt(4).coerceAtLeast(0)
         val nMerges = buf.getInt(8).coerceAtLeast(0)
+        val requiredBytes = HEADER_BYTES.toLong() +
+            nCells.toLong() * CELL_STRIDE +
+            nMerges.toLong() * MERGE_STRIDE
+        if (requiredBytes > validBytes.toLong() || validBytes > buf.capacity()) {
+            cellCount = 0
+            mergeCount = 0
+            return
+        }
 
         if (cellRows.size < nCells) {
             val cap = max(nCells, cellRows.size * 2)
@@ -576,7 +708,7 @@ class FastSheetCanvasView(context: Context) : View(context) {
             cellTextColors[i] = buf.getInt(off + 20)
             cellFillColors[i] = buf.getInt(off + 24)
 
-            if (strLen > 0 && strOff + strLen <= validBytes) {
+            if (strLen > 0 && strOff >= HEADER_BYTES && strOff.toLong() + strLen.toLong() <= validBytes.toLong()) {
                 if (utf8Scratch.size < strLen) {
                     utf8Scratch = ByteArray(max(strLen, utf8Scratch.size * 2))
                 }
@@ -638,12 +770,14 @@ class FastSheetCanvasView(context: Context) : View(context) {
 
         val firstR = firstVisibleRow(scrollY / zoom)
         val firstC = firstVisibleCol(scrollX / zoom)
-        val visRows = ceil(((h - cHead) / (defaultRowH * zoom)).toDouble()).toInt() + 6
-        val visCols = ceil(((w - rHead) / (defaultColW * zoom)).toDouble()).toInt() + 4
+        // Compute exact last visible row/col from actual cumulative heights/widths (supports narrow rows/cols)
+        val bottomYUnscaled = (scrollY + (h - cHead).coerceAtLeast(0f)) / zoom
+        val rightXUnscaled = (scrollX + (w - rHead).coerceAtLeast(0f)) / zoom
+        val lastR = min(maxRows - 1, firstVisibleRow(bottomYUnscaled) + 4)
+        val lastC = min(maxCols - 1, firstVisibleCol(rightXUnscaled) + 3)
+        val visRows = (lastR - firstR + 1).coerceIn(1, 512)
+        val visCols = (lastC - firstC + 1).coerceIn(1, 128)
         ensureWindow(firstR, visRows, firstC, visCols)
-
-        val lastR = min(maxRows - 1, firstR + visRows)
-        val lastC = min(maxCols - 1, firstC + visCols)
 
         cellTextPaint.textSize = TypedValue.applyDimension(
             TypedValue.COMPLEX_UNIT_SP,
@@ -809,11 +943,19 @@ class FastSheetCanvasView(context: Context) : View(context) {
                     else -> regularTf
                 }
                 val txtCol = cellTextColors[i]
+                val lightTheme = com.velox.files.ui.FloatingPalette.isLightTheme
                 cellTextPaint.color = if (txtCol != 0) {
-                    // Ensure dark text remains legible if cell has dark default bg
-                    if (fillArgb == 0 && isVeryDark(txtCol)) 0xFFE6EDF3.toInt() else txtCol
+                    when {
+                        fillArgb == 0 && !lightTheme && isVeryDark(txtCol) -> 0xFFE6EDF3.toInt()
+                        fillArgb == 0 && lightTheme && isVeryLight(txtCol) -> 0xFF0F172A.toInt()
+                        else -> txtCol
+                    }
                 } else {
-                    if (fillArgb != 0 && !isVeryDark(fillArgb)) 0xFF111827.toInt() else 0xFFE6EDF3.toInt()
+                    if (fillArgb != 0) {
+                        if (isVeryDark(fillArgb)) 0xFFE6EDF3.toInt() else 0xFF111827.toInt()
+                    } else {
+                        com.velox.files.ui.FloatingPalette.TEXT_PRIMARY
+                    }
                 }
 
                 val maxW = (cx1 - cx0 - padX * 2f).coerceAtLeast(4f)
@@ -885,7 +1027,7 @@ class FastSheetCanvasView(context: Context) : View(context) {
             val x1 = x0 + colWidthUnscaled(c) * zoom
             canvas.drawRect(x0, 0f, x1, cHead, if (c == selectedCol) headerActiveBgPaint else headerBgPaint)
             canvas.drawLine(x1, 0f, x1, cHead, gridLinePaint)
-            headerTextPaint.color = if (c == selectedCol) 0xFF38BDF8.toInt() else 0xFF8B949E.toInt()
+            headerTextPaint.color = if (c == selectedCol) com.velox.files.ui.FloatingPalette.ACCENT else com.velox.files.ui.FloatingPalette.TEXT_SECONDARY
             canvas.drawText(colToLetters(c), (x0 + x1) * 0.5f, textY, headerTextPaint)
         }
         canvas.restore()
@@ -899,7 +1041,7 @@ class FastSheetCanvasView(context: Context) : View(context) {
                 val x1 = x0 + colWidthUnscaled(c) * zoom
                 canvas.drawRect(x0, 0f, x1, cHead, if (c == selectedCol) headerActiveBgPaint else headerBgPaint)
                 canvas.drawLine(x1, 0f, x1, cHead, gridLinePaint)
-                headerTextPaint.color = if (c == selectedCol) 0xFF38BDF8.toInt() else 0xFF8B949E.toInt()
+                headerTextPaint.color = if (c == selectedCol) com.velox.files.ui.FloatingPalette.ACCENT else com.velox.files.ui.FloatingPalette.TEXT_SECONDARY
                 canvas.drawText(colToLetters(c), (x0 + x1) * 0.5f, textY, headerTextPaint)
             }
             canvas.restore()
@@ -925,7 +1067,7 @@ class FastSheetCanvasView(context: Context) : View(context) {
             val y1 = y0 + rowHeightUnscaled(r) * zoom
             canvas.drawRect(0f, y0, rHead, y1, if (r == selectedRow) headerActiveBgPaint else headerBgPaint)
             canvas.drawLine(0f, y1, rHead, y1, gridLinePaint)
-            headerTextPaint.color = if (r == selectedRow) 0xFF38BDF8.toInt() else 0xFF8B949E.toInt()
+            headerTextPaint.color = if (r == selectedRow) com.velox.files.ui.FloatingPalette.ACCENT else com.velox.files.ui.FloatingPalette.TEXT_SECONDARY
             canvas.drawText("${r + 1}", rHead * 0.5f, (y0 + y1) * 0.5f + baseOff, headerTextPaint)
         }
         canvas.restore()
@@ -939,7 +1081,7 @@ class FastSheetCanvasView(context: Context) : View(context) {
                 val y1 = y0 + rowHeightUnscaled(r) * zoom
                 canvas.drawRect(0f, y0, rHead, y1, if (r == selectedRow) headerActiveBgPaint else headerBgPaint)
                 canvas.drawLine(0f, y1, rHead, y1, gridLinePaint)
-                headerTextPaint.color = if (r == selectedRow) 0xFF38BDF8.toInt() else 0xFF8B949E.toInt()
+                headerTextPaint.color = if (r == selectedRow) com.velox.files.ui.FloatingPalette.ACCENT else com.velox.files.ui.FloatingPalette.TEXT_SECONDARY
                 canvas.drawText("${r + 1}", rHead * 0.5f, (y0 + y1) * 0.5f + baseOff, headerTextPaint)
             }
             canvas.restore()
@@ -951,5 +1093,12 @@ class FastSheetCanvasView(context: Context) : View(context) {
         val g = (argb ushr 8) and 0xFF
         val b = argb and 0xFF
         return (0.299 * r + 0.587 * g + 0.114 * b) < 72.0
+    }
+
+    private fun isVeryLight(argb: Int): Boolean {
+        val r = (argb ushr 16) and 0xFF
+        val g = (argb ushr 8) and 0xFF
+        val b = argb and 0xFF
+        return (0.299 * r + 0.587 * g + 0.114 * b) > 205.0
     }
 }
